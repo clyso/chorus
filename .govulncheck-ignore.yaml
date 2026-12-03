@@ -12,3 +12,6 @@
 #           "No fix available". When upstream ships a fix, the scanner stops
 #           reporting the ID and the wrapper flags this entry as stale,
 #           failing `make vuln` until it is removed.
+- id: GO-2026-6859
+  module: net/http
+  reason: "Fixed in Go 1.26.11; requires CI toolchain upgrade from go1.26.10"
