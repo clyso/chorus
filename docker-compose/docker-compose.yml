@@ -24,6 +24,11 @@ services:
       context: ../
       args:
         SERVICE: worker
+    environment:
+      # SSE-C customer key (base64 256-bit). Read from the host environment and
+      # held only in memory by the worker; never written to disk. Leave unset
+      # for SSE-S3/KMS (transparent, storage-side).
+      - CHORUS_SSE_CUSTOMER_KEY=${CHORUS_SSE_CUSTOMER_KEY:-}
     volumes:
       - type: bind
         # worker-specific config
