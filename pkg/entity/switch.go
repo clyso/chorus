@@ -176,7 +176,9 @@ func (s *ReplicationSwitchInfo) IsTimeToStart() (bool, error) {
 	// calculate next tick after last cron execution
 	prevStart, hadStart := s.GetLastStartAt()
 	if hadStart {
-		nextTick, err := gronx.NextTickAfter(cron, prevStart.Add(time.Second), true) // add sec to avoid same tick
+		// non-inclusive: skip the tick of the last start. gronx matches 5-field
+		// expressions at minute precision, so prevStart+1s would hit the same tick.
+		nextTick, err := gronx.NextTickAfter(cron, prevStart, false)
 		if err != nil {
 			return false, err
 		}
@@ -184,7 +186,9 @@ func (s *ReplicationSwitchInfo) IsTimeToStart() (bool, error) {
 		return nextTick.Compare(TimeNow()) <= 0, nil
 	}
 	// if it is first execution, calculate next tick from switch creation time
-	nextTick, err := gronx.NextTickAfter(cron, s.CreatedAt, true)
+	// first tick at or after creation, with second precision: inclusive mode would
+	// match the creation minute itself for 5-field expressions.
+	nextTick, err := gronx.NextTickAfter(cron, s.CreatedAt.Add(-time.Second), false)
 	if err != nil {
 		return false, err
 	}
