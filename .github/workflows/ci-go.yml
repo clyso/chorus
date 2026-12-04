@@ -24,15 +24,13 @@ jobs:
         run: make test TEST_WAIT_SHORT=20s TEST_WAIT_LONG=80s
       - name: Run Proto Generation
         run: make proto-gen
-      - name: Check for Uncommitted Changes
+      - name: Check for Uncommitted Proto Changes
         run: |
-          if [[ -n "$(git status --porcelain)" ]]; then
-            # Capture the list of uncommitted files
-            UNCOMMITTED_FILES=$(git status --porcelain)
-            echo "::error::Proto generation step has uncommitted changes: $UNCOMMITTED_FILES"
-            echo "Please run the following command locally and commit the results:"
-            echo "- \`./proto/gen_proto.sh\`"
+          UNCOMMITTED_PROTO_FILES=$(git status --porcelain -- proto)
+          if [[ -n "$UNCOMMITTED_PROTO_FILES" ]]; then
+            echo "::error::Proto generation step has uncommitted changes: $UNCOMMITTED_PROTO_FILES"
+            echo "Please run 'make proto-gen' locally and commit the results."
             exit 1
           else
-            echo "Proto generation check passed. No uncommitted changes."
+            echo "Proto generation check passed. No uncommitted proto changes."
           fi

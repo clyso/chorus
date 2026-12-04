@@ -27,6 +27,7 @@ import (
 	awss3 "github.com/aws/aws-sdk-go/service/s3"
 	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -108,13 +109,33 @@ type S3CopySvc struct {
 	credsSvc       objstore.CredsService
 	clientRegistry objstore.Clients
 	metricsSvc     metrics.WorkerService
+	// sourceSSE is the SSE-C descriptor used when reading source objects.
+	// nil when SSE-C is not configured.
+	sourceSSE encrypt.ServerSide
+	// targetSSE is the SSE descriptor used when writing target objects.
+	// When sourceSSE is set, target objects are written with SSE-S3 so the
+	// target storage wraps the DEK with its own KEK; nil otherwise.
+	targetSSE encrypt.ServerSide
+	// sseErr holds a configuration error from sseFromEnv so it can be
+	// surfaced on the first copy instead of crashing worker startup.
+	sseErr error
 }
 
 func NewS3CopySvc(credsSvc objstore.CredsService, clientRegistry objstore.Clients, metricsSvc metrics.WorkerService) *S3CopySvc {
+	srcSSE, sseErr := sseFromEnv()
+	var tgtSSE encrypt.ServerSide
+	if sseErr == nil && srcSSE != nil {
+		// Re-encrypt SSE-C source data under SSE-S3 on the target so the
+		// target KEK (external key manager) owns the DEK.
+		tgtSSE = encrypt.NewSSE()
+	}
 	return &S3CopySvc{
 		credsSvc:       credsSvc,
 		clientRegistry: clientRegistry,
 		metricsSvc:     metricsSvc,
+		sourceSSE:      srcSSE,
+		targetSSE:      tgtSSE,
+		sseErr:         sseErr,
 	}
 }
 
@@ -143,11 +164,16 @@ func (r *S3CopySvc) GetVersionInfo(ctx context.Context, user string, to File) ([
 }
 
 func (r *S3CopySvc) GetLastMigratedVersionInfo(ctx context.Context, user string, to File) (entity.ObjectVersionInfo, error) {
+	if r.sseErr != nil {
+		return entity.ObjectVersionInfo{}, r.sseErr
+	}
 	toClient, err := r.clientRegistry.AsS3(ctx, to.Storage, user)
 	if err != nil {
 		return entity.ObjectVersionInfo{}, fmt.Errorf("unable to get to client: %w", err)
 	}
-	objectStat, err := toClient.S3().StatObject(ctx, to.Bucket, to.Name, minio.StatObjectOptions{})
+	objectStat, err := toClient.S3().StatObject(ctx, to.Bucket, to.Name, minio.StatObjectOptions{
+		ServerSideEncryption: r.targetSSE,
+	})
 	if err != nil {
 		var errorResp minio.ErrorResponse
 		ok := errors.As(err, &errorResp)
@@ -253,6 +279,9 @@ func (r *S3CopySvc) ClearDestination(ctx context.Context, user string, to File, 
 }
 
 func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to File) error {
+	if r.sseErr != nil {
+		return r.sseErr
+	}
 	fromClient, err := r.clientRegistry.AsS3(ctx, from.Storage, user)
 	if err != nil {
 		return fmt.Errorf("unable to get from client: %w", err)
@@ -263,7 +292,8 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to F
 	}
 
 	fromObjectStat, err := fromClient.S3().StatObject(ctx, from.Bucket, from.Name, minio.GetObjectOptions{
-		VersionID: from.Version,
+		VersionID:            from.Version,
+		ServerSideEncryption: r.sourceSSE,
 	})
 	if err != nil {
 		switch {
@@ -289,7 +319,8 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to F
 
 	toObjectPresent := true
 	toObjectStat, err := toClient.S3().StatObject(ctx, to.Bucket, to.Name, minio.GetObjectOptions{
-		VersionID: to.Version,
+		VersionID:            to.Version,
+		ServerSideEncryption: r.targetSSE,
 	})
 	if err != nil {
 		if !isNotFound(err) {
@@ -324,8 +355,9 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to F
 	provider := toStorage.Provider
 
 	putObjectOpts := minio.PutObjectOptions{
-		UserMetadata: fromObjectStat.UserMetadata,
-		ContentType:  fromObjectStat.ContentType,
+		UserMetadata:         fromObjectStat.UserMetadata,
+		ContentType:          fromObjectStat.ContentType,
+		ServerSideEncryption: r.targetSSE,
 	}
 
 	if features.Tagging(ctx) {
@@ -357,7 +389,8 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to F
 	r.metricsSvc.WorkerInProgressBytesInc(ctx, fromObjectSize)
 	defer r.metricsSvc.WorkerInProgressBytesDec(ctx, fromObjectSize)
 	fromObject, err := fromClient.S3().GetObject(ctx, from.Bucket, from.Name, minio.GetObjectOptions{
-		VersionID: from.Version,
+		VersionID:            from.Version,
+		ServerSideEncryption: r.sourceSSE,
 	})
 	if err != nil {
 		return fmt.Errorf("unable to get from object: %w", err)
