@@ -275,7 +275,6 @@ func WithRnd[T any](rnd *Rnd) TreeGeneratorOption[T] {
 	}
 }
 
-//nolint:unused // detected as unused, but it is used in tree generator
 func (r *TreeGeneratorWithRndOption[T]) apply(gen *TreeGenerator[T]) {
 	gen.rnd = r.rnd
 }
@@ -290,7 +289,6 @@ func WithRandomSeed[T any](seed int64) TreeGeneratorOption[T] {
 	}
 }
 
-//nolint:unused // detected as unused, but it is used in tree generator
 func (r *TreeGeneratorWithRandomSeedOption[T]) apply(gen *TreeGenerator[T]) {
 	gen.rnd = NewRnd(r.seed)
 }
@@ -301,7 +299,6 @@ func WithForceTargetDepth[T any]() TreeGeneratorOption[T] {
 	return &TreeGeneratorWithForceTargetDepthOption[T]{}
 }
 
-//nolint:unused // detected as unused, but it is used in tree generator
 func (r *TreeGeneratorWithForceTargetDepthOption[T]) apply(gen *TreeGenerator[T]) {
 	gen.forceTargetDepth = true
 }
@@ -319,7 +316,6 @@ func WithDepthRange[T any](min uint32, max uint32) TreeGeneratorOption[T] {
 	}
 }
 
-//nolint:unused // detected as unused, but it is used in tree generator
 func (r *TreeGeneratorWithDepthRangeOption[T]) apply(gen *TreeGenerator[T]) {
 	gen.depthRange = r.depthRange
 }
@@ -337,7 +333,6 @@ func WithWidthRange[T any](min uint32, max uint32) TreeGeneratorOption[T] {
 	}
 }
 
-//nolint:unused // detected as unused, but it is used in tree generator
 func (r *TreeGeneratorWithWidthRangeOption[T]) apply(gen *TreeGenerator[T]) {
 	gen.widthRange = r.widthRange
 }
@@ -352,7 +347,6 @@ func WithObjectGenerator[T any](generator ObjectGenerator[T]) TreeGeneratorOptio
 	}
 }
 
-//nolint:unused // detected as unused, but it is used in tree generator
 func (r *TreeGeneratorWithObjectGeneratorOption[T]) apply(gen *TreeGenerator[T]) {
 	gen.objectGenerator = r.generator
 }
