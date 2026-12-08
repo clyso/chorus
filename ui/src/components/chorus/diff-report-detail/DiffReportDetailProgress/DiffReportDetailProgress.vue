@@ -48,10 +48,6 @@
     value?: string | number | boolean;
   }
 
-  const title = computed(() =>
-    props.type === 'diff' ? t('diffProgressTitle') : t('fixProgressTitle'),
-  );
-
   const items = computed<DescriptionItem[]>(() => {
     if (!report.value) return [];
 
@@ -81,7 +77,7 @@
 
 <template>
   <div class="diff-report-detail-progress">
-    <h5>{{ title }}</h5>
+    <h5 v-if="type === 'diff'">{{ t('diffProgressTitle') }}</h5>
 
     <CDescriptionList
       v-if="report"
