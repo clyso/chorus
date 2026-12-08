@@ -16,55 +16,18 @@
 
 <script setup lang="ts">
   import { useI18n } from 'vue-i18n';
-  import { CButton, CIcon, CTag, useDialog } from '@clyso/clyso-ui-kit';
+  import { CButton, CIcon, CTag } from '@clyso/clyso-ui-kit';
   import { storeToRefs } from 'pinia';
   import { useChorusDiffReportDetailStore } from '@/stores/chorusDiffReportDetailStore';
-  import { useChorusNotification } from '@/utils/composables/useChorusNotification';
   import { IconName } from '@/utils/types/icon';
   import ChorusDirectionCell from '@/components/chorus/common/ChorusDirectionCell/ChorusDirectionCell.vue';
   import i18nDiffReportDetail from '@/components/chorus/diff-report-detail/i18nDiffReportDetail';
+  import { useDiffReportRestart } from '@/components/chorus/diff-report-detail/useDiffReportRestart';
 
   const { t } = useI18n({ messages: i18nDiffReportDetail });
   const store = useChorusDiffReportDetailStore();
-  const { createNotification, createRetryNotification } =
-    useChorusNotification();
-  const { createDialog } = useDialog();
-  const { locations, isRestartLoading } = storeToRefs(store);
-
-  async function restartDiffReport() {
-    try {
-      await store.restartDiffReport();
-
-      createNotification({
-        type: 'success',
-        title: t('restartSuccessTitle'),
-        content: t('restartSuccessContent'),
-        duration: 4000,
-      });
-    } catch (error: unknown) {
-      createRetryNotification({
-        title: t('restartErrorTitle'),
-        message: t('restartErrorContent'),
-        error,
-        positiveText: t('restartErrorAction'),
-        positiveHandler: () => {
-          restartDiffReport();
-        },
-      });
-    }
-  }
-
-  function handleRestart() {
-    createDialog({
-      type: 'warning',
-      iconName: IconName.BASE_REFRESH,
-      title: t('restartConfirmTitle'),
-      content: t('restartConfirmContent'),
-      positiveText: t('restartConfirmAction'),
-      negativeText: t('restartCancelAction'),
-      positiveHandler: () => restartDiffReport(),
-    });
-  }
+  const { locations } = storeToRefs(store);
+  const { handleRestart, isRestartLoading } = useDiffReportRestart();
 </script>
 
 <template>

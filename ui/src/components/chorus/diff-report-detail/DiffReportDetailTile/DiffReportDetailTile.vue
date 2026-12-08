@@ -30,8 +30,7 @@
 
   const store = useChorusDiffReportDetailStore();
   const { initDiffReportDetailsPage } = store;
-  const { hasError, isNotFound, locations, hasFixActivity } =
-    storeToRefs(store);
+  const { hasError, isNotFound, locations } = storeToRefs(store);
   const { t } = useI18n({ messages: i18nDiffReportDetail });
   const router = useRouter();
 
@@ -81,11 +80,6 @@
         <div class="diff-report-detail-tile__progress-row">
           <DiffReportDetailProgress
             type="diff"
-            class="diff-report-detail-tile__progress-item"
-          />
-          <DiffReportDetailProgress
-            v-if="hasFixActivity"
-            type="fix"
             class="diff-report-detail-tile__progress-item"
           />
         </div>

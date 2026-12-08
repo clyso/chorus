@@ -21,11 +21,16 @@
   import i18nDiffReportDetail from '@/components/chorus/diff-report-detail/i18nDiffReportDetail';
   import DiffReportDetailEntriesList from '@/components/chorus/diff-report-detail/DiffReportDetailEntriesList/DiffReportDetailEntriesList.vue';
   import DiffReportDetailEntriesFilters from '@/components/chorus/diff-report-detail/DiffReportDetailEntriesFilters/DiffReportDetailEntriesFilters.vue';
+  import DiffReportDetailEntriesListActions from '@/components/chorus/diff-report-detail/DiffReportDetailEntriesListActions/DiffReportDetailEntriesListActions.vue';
+  import DiffReportDetailFixProgressAlert from '@/components/chorus/diff-report-detail/DiffReportDetailFixProgressAlert/DiffReportDetailFixProgressAlert.vue';
+  import { useChorusDiffReportDetailStore } from '@/stores/chorusDiffReportDetailStore';
 
   const { t } = useI18n({ messages: i18nDiffReportDetail });
   const entriesStore = useChorusDiffReportEntriesStore();
+  const detailStore = useChorusDiffReportDetailStore();
   const { inconsistentObjectsCount, hasError, isLoading } =
     storeToRefs(entriesStore);
+  const { hasFixActivity } = storeToRefs(detailStore);
 </script>
 
 <template>
@@ -40,6 +45,14 @@
       class="diff-report-detail-entries__filters"
     />
 
+    <DiffReportDetailFixProgressAlert
+      v-if="hasFixActivity"
+      class="diff-report-detail-entries__fix-alert"
+    />
+
+    <DiffReportDetailEntriesListActions
+      class="diff-report-detail-entries__actions"
+    />
     <DiffReportDetailEntriesList class="diff-report-detail-entries__entries" />
   </div>
 </template>
@@ -52,7 +65,15 @@
       margin-bottom: utils.unit(3);
     }
 
+    &__actions {
+      margin-bottom: utils.unit(6);
+    }
+
     &__filters {
+      margin-bottom: utils.unit(6);
+    }
+
+    &__fix-alert {
       margin-bottom: utils.unit(6);
     }
   }

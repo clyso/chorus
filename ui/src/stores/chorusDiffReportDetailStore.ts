@@ -26,6 +26,7 @@ interface ChorusDiffReportDetailState {
   isLoading: boolean;
   isRestartLoading: boolean;
   isFixLoading: boolean;
+  isFixRequested: boolean;
   hasError: boolean;
   isNotFound: boolean;
   report: DiffReport | null;
@@ -40,6 +41,7 @@ function getInitialState(): ChorusDiffReportDetailState {
     isLoading: false,
     isRestartLoading: false,
     isFixLoading: false,
+    isFixRequested: false,
     hasError: false,
     isNotFound: false,
     report: null,
@@ -66,7 +68,8 @@ export const useChorusDiffReportDetailStore = defineStore(
 
       return (
         !state.report.consistent &&
-        (Number(state.report.fixQueued) > 0 ||
+        (state.isFixRequested ||
+          Number(state.report.fixQueued) > 0 ||
           Number(state.report.fixCompleted) > 0 ||
           state.report.fixReady)
       );
@@ -137,9 +140,26 @@ export const useChorusDiffReportDetailStore = defineStore(
         await ChorusService.restartDiffReport({
           locations: locations.value,
         });
+
+        state.isFixRequested = false;
       } finally {
         state.isRestartLoading = false;
         await startPolling();
+      }
+    }
+
+    async function fixDiffReport(sourceIndex: number) {
+      state.isFixLoading = true;
+
+      try {
+        await ChorusService.fixDiffReport({
+          locations: locations.value,
+          sourceIndex,
+        });
+
+        state.isFixRequested = true;
+      } finally {
+        state.isFixLoading = false;
       }
     }
 
@@ -156,6 +176,7 @@ export const useChorusDiffReportDetailStore = defineStore(
       locations,
       initDiffReportDetailsPage,
       restartDiffReport,
+      fixDiffReport,
       hasFixActivity,
       $reset,
     };

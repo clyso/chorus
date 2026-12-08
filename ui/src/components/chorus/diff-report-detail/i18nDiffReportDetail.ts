@@ -76,6 +76,28 @@ export default <I18nMessages>{
       'An error occurred while restarting the diff report. You may see outdated report information.',
     errorDetailsLabel: 'Error details: ',
     restartErrorAction: 'Retry',
+    // Fix
+    fixAction: 'Autofix all',
+    fixConfirmTitle: 'Autofix All Inconsistent Objects',
+    fixConfirmContent:
+      'All inconsistent objects will be overwritten with data from the selected source location. This action cannot be undone and may result in data loss if the wrong source is selected. Please choose carefully.',
+    fixSourceLabel: 'Source location:',
+    fixConfirmAction: 'Autofix all',
+    fixCancelAction: 'Cancel',
+    fixSuccessTitle: 'Autofix started!',
+    fixSuccessContent: 'Autofix has been started for all inconsistent objects.',
+    fixErrorTitle: 'Autofix failed!',
+    fixErrorContent:
+      'An error occurred while starting the autofix. Please try again.',
+    fixErrorAction: 'Retry',
+    // Fix banner
+    fixBannerInProgressTitle: 'Autofix in progress',
+    fixBannerCompletedTitle: 'Autofix finished',
+    fixBannerActionRequired: 'Action required',
+    fixBannerRestartTitle:
+      'The autofix has finished — this report is now out of date.',
+    fixBannerCompletedContent:
+      'Restart the diff report to compare the buckets again and see the fixed objects.',
     // Entries
     entriesTitle: 'Inconsistent Objects',
     entriesSearchPlaceholder: 'Search by object name...',
@@ -144,6 +166,29 @@ export default <I18nMessages>{
       'Beim Neustart des Diff-Reports ist ein Fehler aufgetreten. Die angezeigten Report Details könnten möglicherweise nicht aktuell sein.',
     errorDetailsLabel: 'Error Details: ',
     restartErrorAction: 'Neustarten',
+    // Fix
+    fixAction: 'Alle korrigieren',
+    fixConfirmTitle: 'Alle inkonsistenten Objekte korrigieren',
+    fixConfirmContent:
+      'Alle inkonsistenten Objekte werden mit den Daten des ausgewählten Quell-Standorts überschrieben. Diese Aktion kann nicht rückgängig gemacht werden und kann zu Datenverlust führen, wenn der falsche Quell-Standort gewählt wird. Bitte wählen Sie sorgfältig.',
+    fixSourceLabel: 'Quell-Standort:',
+    fixConfirmAction: 'Alle korrigieren',
+    fixCancelAction: 'Abbrechen',
+    fixSuccessTitle: 'Korrektur gestartet!',
+    fixSuccessContent:
+      'Die Korrektur aller inkonsistenten Objekte wurde gestartet.',
+    fixErrorTitle: 'Korrektur fehlgeschlagen!',
+    fixErrorContent:
+      'Beim Starten der Korrektur ist ein Fehler aufgetreten. Bitte versuchen Sie es erneut.',
+    fixErrorAction: 'Erneut versuchen',
+    // Fix banner
+    fixBannerInProgressTitle: 'Korrektur läuft',
+    fixBannerCompletedTitle: 'Korrektur abgeschlossen',
+    fixBannerActionRequired: 'Aktion erforderlich',
+    fixBannerRestartTitle:
+      'Die Korrektur ist abgeschlossen. Dieser Report ist nicht mehr aktuell.',
+    fixBannerCompletedContent:
+      'Starten Sie den Diff-Report neu, um die Buckets erneut zu vergleichen und die korrigierten Objekte zu sehen.',
     // Entries
     entriesTitle: 'Inkonsistente Objekte',
     entriesSearchPlaceholder: 'Nach Objektname suchen...',
