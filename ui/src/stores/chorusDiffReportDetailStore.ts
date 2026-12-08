@@ -17,7 +17,7 @@
 import { defineStore } from 'pinia';
 import { computed, reactive, toRefs } from 'vue';
 import { useRoute } from 'vue-router';
-import type { DiffReport, DiffReportLocation } from '@/utils/types/chorus';
+import type { DiffReport } from '@/utils/types/chorus';
 import { ChorusService } from '@/services/ChorusService';
 import { DiffReportsHelper } from '@/utils/helpers/DiffReportsHelper';
 import { ErrorHelper } from '@/utils/helpers/ErrorHelper';
@@ -25,9 +25,9 @@ import { ErrorHelper } from '@/utils/helpers/ErrorHelper';
 interface ChorusDiffReportDetailState {
   isLoading: boolean;
   isRestartLoading: boolean;
+  isFixLoading: boolean;
   hasError: boolean;
   isNotFound: boolean;
-  locations: DiffReportLocation[];
   report: DiffReport | null;
   pollingRequest: Promise<unknown> | null;
   pollingTimeout: number | null;
@@ -39,9 +39,9 @@ function getInitialState(): ChorusDiffReportDetailState {
   return {
     isLoading: false,
     isRestartLoading: false,
+    isFixLoading: false,
     hasError: false,
     isNotFound: false,
-    locations: [],
     report: null,
     pollingRequest: null,
     pollingTimeout: null,
@@ -54,9 +54,11 @@ export const useChorusDiffReportDetailStore = defineStore(
     const state = reactive<ChorusDiffReportDetailState>(getInitialState());
     const route = useRoute();
 
-    state.locations = DiffReportsHelper.parseQueryParamsToLocations(
-      route.query.from,
-      route.query.to,
+    const locations = computed(() =>
+      DiffReportsHelper.parseQueryParamsToLocations(
+        route.query.from,
+        route.query.to,
+      ),
     );
 
     const hasFixActivity = computed(() => {
@@ -71,10 +73,8 @@ export const useChorusDiffReportDetailStore = defineStore(
     });
 
     async function getDiffReport() {
-      if (!state.locations) return;
-
       const res = await ChorusService.getDiffReport({
-        locations: state.locations,
+        locations: locations.value,
       });
 
       state.report = res.check;
@@ -110,7 +110,7 @@ export const useChorusDiffReportDetailStore = defineStore(
     }
 
     async function initDiffReportDetailsPage() {
-      if (state.locations.length !== 2) {
+      if (locations.value.length !== 2) {
         return;
       }
 
@@ -135,7 +135,7 @@ export const useChorusDiffReportDetailStore = defineStore(
 
       try {
         await ChorusService.restartDiffReport({
-          locations: state.locations,
+          locations: locations.value,
         });
       } finally {
         state.isRestartLoading = false;
@@ -153,6 +153,7 @@ export const useChorusDiffReportDetailStore = defineStore(
 
     return {
       ...toRefs(state),
+      locations,
       initDiffReportDetailsPage,
       restartDiffReport,
       hasFixActivity,
