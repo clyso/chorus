@@ -85,7 +85,7 @@ export const useChorusDiffReportDetailStore = defineStore(
 
     async function startPolling() {
       try {
-        stopPolling();
+        await stopPolling();
 
         state.pollingRequest = getDiffReport();
 
@@ -105,10 +105,28 @@ export const useChorusDiffReportDetailStore = defineStore(
       state.pollingTimeout = window.setTimeout(startPolling, POLL_INTERVAL_MS);
     }
 
-    function stopPolling() {
-      if (state.pollingTimeout) {
-        clearTimeout(state.pollingTimeout);
-        state.pollingTimeout = null;
+    async function stopPolling() {
+      let error: Error | null = null;
+
+      if (state.pollingRequest) {
+        try {
+          await state.pollingRequest;
+        } catch (e) {
+          error = e as Error;
+        } finally {
+          state.pollingRequest = null;
+        }
+      }
+
+      if (!state.pollingTimeout) {
+        return;
+      }
+
+      clearTimeout(state.pollingTimeout);
+      state.pollingTimeout = null;
+
+      if (error) {
+        throw error;
       }
     }
 
@@ -125,7 +143,7 @@ export const useChorusDiffReportDetailStore = defineStore(
         state.hasError = false;
       } catch {
         state.hasError = true;
-        stopPolling();
+        await stopPolling();
       } finally {
         state.isLoading = false;
       }
@@ -134,7 +152,7 @@ export const useChorusDiffReportDetailStore = defineStore(
     async function restartDiffReport() {
       state.isRestartLoading = true;
 
-      stopPolling();
+      await stopPolling();
 
       try {
         await ChorusService.restartDiffReport({
@@ -163,9 +181,9 @@ export const useChorusDiffReportDetailStore = defineStore(
       }
     }
 
-    function $reset() {
+    async function $reset() {
       try {
-        stopPolling();
+        await stopPolling();
       } finally {
         Object.assign(state, getInitialState());
       }
