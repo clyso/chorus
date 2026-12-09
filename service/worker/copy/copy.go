@@ -337,6 +337,9 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to F
 		if len(putObjectOpts.UserTags) == 0 && fromObjectStat.UserTagCount > 0 {
 			objTags, err := fromClient.S3().GetObjectTagging(ctx, from.Bucket, from.Name, minio.GetObjectTaggingOptions{VersionID: from.Version})
 			if err != nil {
+				if isNotFound(err) {
+					return dom.ErrNotFound
+				}
 				return fmt.Errorf("unable to get from object tags: %w", err)
 			}
 			putObjectOpts.UserTags = objTags.ToMap()
