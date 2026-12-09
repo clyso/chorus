@@ -152,6 +152,11 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 				taskID, _ := asynq.GetTaskID(ctx)
 				queue, _ := asynq.GetQueueName(ctx)
 				taskLogger := zerolog.Ctx(ctx).With().Str("task_type", task.Type()).Str("task_id", taskID).Str("task_queue", queue).Int("task_max_retry", maxRetry).Int("task_retried", retried).Logger()
+				if errors.Is(err, asynq.SkipRetry) {
+					// payload as a string: SkipRetry is also returned for a payload that is not valid JSON
+					taskLogger.Error().Str("task_payload", string(task.Payload())).Err(err).Msg("process task failed with a non-retryable error. task archived")
+					return
+				}
 				if retried >= maxRetry {
 					taskLogger.Error().RawJSON("task_payload", task.Payload()).Err(err).Msg("process task failed. task will be dropped")
 					return

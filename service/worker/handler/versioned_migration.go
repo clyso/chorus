@@ -84,6 +84,9 @@ func (s *svc) HandleVersionedObjectMigration(ctx context.Context, t *asynq.Task)
 	replicationID := entity.NewBucketReplicationPolicy(user, migratePayload.ID.FromStorage(), fromBucket, migratePayload.ID.ToStorage(), toBucket)
 
 	if err := s.versionedSvc.MigrateVersions(ctx, replicationID, migratePayload.Prefix); err != nil {
+		if isNonRetryableCopyErr(err) {
+			return fmt.Errorf("unable to migrate object version: %w: %w", err, asynq.SkipRetry)
+		}
 		return fmt.Errorf("unable to migrate object version: %w", err)
 	}
 
