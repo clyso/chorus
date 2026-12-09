@@ -99,6 +99,9 @@ func (s *svc) HandleMigrationObjCopy(ctx context.Context, t *asynq.Task) (err er
 			logger.Warn().Msg("migration obj copy: skip object sync: object missing in source")
 			return nil
 		}
+		if isNonRetryableCopyErr(err) {
+			return fmt.Errorf("migration obj copy: unable to copy object: %w: %w", err, asynq.SkipRetry)
+		}
 		return fmt.Errorf("migration obj copy: unable to copy object: %w", err)
 	}
 

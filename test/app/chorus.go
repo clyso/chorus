@@ -52,7 +52,9 @@ type Chorus struct {
 
 	UrlHttpApi string
 	ProxyAddr  string
-	ProxyPort  int
+	RedisAddr  string
+
+	ProxyPort int
 
 	WaitShort  time.Duration
 	RetryShort time.Duration
@@ -77,6 +79,7 @@ func SetupChorus(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Confi
 
 	redisAddr := testutil.SetupRedisAddr(t)
 	workerConf.Redis.Address = redisAddr
+	e.RedisAddr = redisAddr
 
 	if proxyConf != nil {
 		proxyConf, err = DeepCopyStruct(proxyConf)
