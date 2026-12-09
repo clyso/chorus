@@ -102,7 +102,11 @@ export const useChorusDiffReportDetailStore = defineStore(
         state.pollingRequest = null;
       }
 
-      state.pollingTimeout = window.setTimeout(startPolling, POLL_INTERVAL_MS);
+      state.pollingTimeout = window.setTimeout(() => {
+        startPolling().catch(() => {
+          state.hasError = true;
+        });
+      }, POLL_INTERVAL_MS);
     }
 
     async function stopPolling() {
