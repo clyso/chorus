@@ -52,7 +52,6 @@ export default <I18nMessages>{
     configIgnoresSizes: 'Ignores Sizes',
     // Progress
     diffProgressTitle: 'Diff Report progress',
-    fixProgressTitle: 'Fix progress',
     progressLabel: 'Progress',
     progressQueued: 'Queued',
     progressCompleted: 'Completed',
@@ -142,7 +141,6 @@ export default <I18nMessages>{
     configIgnoresSizes: 'Ignoriert Dateigrößen',
     // Progress
     diffProgressTitle: 'Diff-Report Fortschritt',
-    fixProgressTitle: 'Fix-Fortschritt',
     progressLabel: 'Fortschritt',
     progressQueued: 'In Warteschlange',
     progressCompleted: 'Abgeschlossen',
