@@ -3,14 +3,39 @@ package checker2
 import (
 	"bytes"
 	"context"
+	"flag"
 	"fmt"
+	"hash/crc32"
+	"path"
 	"slices"
 	"strconv"
-
+	"strings"
 	"testing"
 	"time"
 
 	cadmin "github.com/ceph/go-ceph/rgw/admin"
+	"github.com/gophercloud/gophercloud/v2"
+	"github.com/gophercloud/gophercloud/v2/openstack"
+	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/projects"
+	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/roles"
+	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/users"
+	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/containers"
+	"github.com/gophercloud/gophercloud/v2/pagination"
+	"github.com/minio/madmin-go/v4"
+	"github.com/minio/minio-go/v7"
+	mcredentials "github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/rs/xid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+
 	"github.com/clyso/chorus/pkg/api"
 	"github.com/clyso/chorus/pkg/config"
 	chorusctx "github.com/clyso/chorus/pkg/ctx"
@@ -31,23 +56,6 @@ import (
 	"github.com/clyso/chorus/test/app"
 	"github.com/clyso/chorus/test/env"
 	"github.com/clyso/chorus/test/gen"
-	"github.com/gophercloud/gophercloud/v2"
-	"github.com/gophercloud/gophercloud/v2/openstack"
-	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/projects"
-	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/roles"
-	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/users"
-	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/containers"
-	"github.com/gophercloud/gophercloud/v2/pagination"
-	"github.com/minio/madmin-go/v4"
-	"github.com/minio/minio-go/v7"
-	mcredentials "github.com/minio/minio-go/v7/pkg/credentials"
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
-	"github.com/rs/xid"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/keepalive"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 const (
@@ -69,16 +77,22 @@ const (
 
 	CKeystoneUrlTemplate = "http://%s:%d/v3"
 
-	purgeResultCount = 10_000
-	purgePageSize    = 100
-	purgeCursor      = "continuation"
-)
+	versionedBuckets   = true
+	unversionedBuckets = false
+	checkReady         = false
+	fixReady           = true
 
-var (
-	testRnd        *gen.Rnd
-	testTree       *gen.Tree[*gen.GeneratedObject]
-	testTreePicker *gen.TreeRandomElementPicker[*gen.GeneratedObject]
-	testCredGen    *gen.CredentialsGenerator
+	diffWait             = time.Minute
+	diffPoll             = 100 * time.Millisecond
+	smallReportPageSize  = 10
+	mediumReportPageSize = 100
+	largeReportPageSize  = 1000
+	purgeResultCount     = 10_000
+	purgeCursor          = "continuation"
+
+	mixedVersionPrefix  = "mixed-history/"
+	mixedOverwrittenKey = mixedVersionPrefix + "overwritten"
+	mixedDeletedKey     = mixedVersionPrefix + "deleted"
 )
 
 type TestDependencies struct {
@@ -96,20 +110,7 @@ func (r *FakeMetricsSvc) Upload(_ chorusctx.Flow, _ string, _ string, _ int) {}
 
 func (r *FakeMetricsSvc) Download(_ chorusctx.Flow, _ string, _ string, _ int) {}
 
-func TestSuite(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "Diff Suite")
-}
-
-func setupEnvWithMinio(ctx context.Context, tree *gen.Tree[*gen.GeneratedObject], credGen *gen.CredentialsGenerator) (*TestDependencies, error) {
-	localTestEnv, err := env.NewTestEnvironment(ctx, map[string]env.ComponentCreationConfig{
-		CMinioInstance: env.AsMinio(),
-		CRedisInstance: env.AsRedis(),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("unable to create test environment: %w", err)
-	}
-
+func setupEnvWithMinio(ctx context.Context, localTestEnv *env.TestEnvironment, tree *gen.Tree[*gen.GeneratedObject], credGen *gen.CredentialsGenerator) (*TestDependencies, error) {
 	minioAccessConfig, err := localTestEnv.GetMinioAccessConfig(CMinioInstance)
 	if err != nil {
 		return nil, fmt.Errorf("unable to get minio env config: %w", err)
@@ -198,15 +199,7 @@ func setupEnvWithMinio(ctx context.Context, tree *gen.Tree[*gen.GeneratedObject]
 	}, nil
 }
 
-func setupEnvWithGoFakeS3(ctx context.Context, tree *gen.Tree[*gen.GeneratedObject], _ *gen.CredentialsGenerator) (*TestDependencies, error) {
-	localTestEnv, err := env.NewTestEnvironment(ctx, map[string]env.ComponentCreationConfig{
-		CGoFakeS3Instance: env.AsGoFakeS3(),
-		CRedisInstance:    env.AsRedis(),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("unable to create test environment: %w", err)
-	}
-
+func setupEnvWithGoFakeS3(ctx context.Context, localTestEnv *env.TestEnvironment, tree *gen.Tree[*gen.GeneratedObject], _ *gen.CredentialsGenerator) (*TestDependencies, error) {
 	fakeAccessConfig, err := localTestEnv.GetGoFakeS3AccessConfig(CGoFakeS3Instance)
 	if err != nil {
 		return nil, fmt.Errorf("unable to get gofakes3 env config: %w", err)
@@ -271,15 +264,7 @@ func setupEnvWithGoFakeS3(ctx context.Context, tree *gen.Tree[*gen.GeneratedObje
 	}, nil
 }
 
-func setupEnvWithCeph(ctx context.Context, tree *gen.Tree[*gen.GeneratedObject], credGen *gen.CredentialsGenerator) (*TestDependencies, error) {
-	localTestEnv, err := env.NewTestEnvironment(ctx, map[string]env.ComponentCreationConfig{
-		CCephInstance:  env.AsCeph(),
-		CRedisInstance: env.AsRedis(),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("unable to create test environment: %w", err)
-	}
-
+func setupEnvWithCeph(ctx context.Context, localTestEnv *env.TestEnvironment, tree *gen.Tree[*gen.GeneratedObject], credGen *gen.CredentialsGenerator) (*TestDependencies, error) {
 	cephAccessConfig, err := localTestEnv.GetCephAccessConfig(CCephInstance)
 	if err != nil {
 		return nil, fmt.Errorf("unable to get ceph config: %w", err)
@@ -376,16 +361,7 @@ func setupEnvWithCeph(ctx context.Context, tree *gen.Tree[*gen.GeneratedObject],
 	}, nil
 }
 
-func setupEnvWithSwift(ctx context.Context, tree *gen.Tree[*gen.GeneratedObject], credGen *gen.CredentialsGenerator) (*TestDependencies, error) {
-	localTestEnv, err := env.NewTestEnvironment(ctx, map[string]env.ComponentCreationConfig{
-		CKeystoneInstance: env.AsKeystone(),
-		CSwiftInstance:    env.AsSwift(CKeystoneInstance),
-		CRedisInstance:    env.AsRedis(),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("unable to create environment: %w", err)
-	}
-
+func setupEnvWithSwift(ctx context.Context, localTestEnv *env.TestEnvironment, tree *gen.Tree[*gen.GeneratedObject], credGen *gen.CredentialsGenerator) (*TestDependencies, error) {
 	keystoneAccessConfig, err := localTestEnv.GetKeystoneAccessConfig(CKeystoneInstance)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create access config: %w", err)
@@ -534,1769 +510,1321 @@ func newWorkerConfig(objStoreConfig *objstore.Config, redisConfig *config.Redis,
 	return workerConf
 }
 
-var _ = BeforeSuite(func() {
-	orderSeed := GinkgoRandomSeed()
-	seed, err := gen.TestSeedWithDefault(orderSeed)
-	Expect(err).NotTo(HaveOccurred())
-	if seed != orderSeed {
-		AddReportEntry("Fixture seed", fmt.Sprintf("-seed=%d", seed))
+type diffSuite struct {
+	suite.Suite
+	backend         string
+	seed            int64
+	tree            *gen.Tree[*gen.GeneratedObject]
+	rnd             *gen.Rnd
+	picker          *gen.TreeRandomElementPicker[*gen.GeneratedObject]
+	redisConfig     *config.Redis
+	diffClient      pb.DiffClient
+	storeClient     objstore.Common
+	filler          gen.ContentFiller
+	emptyPutOptions []objstore.PutObjectOption
+}
+
+var diffStorage = flag.String("diff.storage", CMinioTestStorageBackend, "comma-separated storage backends to test in order (minio, ceph, gofakes3, swift)")
+
+func TestSuite(t *testing.T) {
+	r := require.New(t)
+	supported := []string{CMinioTestStorageBackend, CCephTestStorageBackend, CGoFakeS3TestStorageBackend, CSwiftTestStorageBackend}
+	backends := strings.Split(*diffStorage, ",")
+	for i, value := range backends {
+		backend := strings.TrimSpace(value)
+		r.Contains(supported, backend, "unknown diff storage backend %q", backend)
+		r.NotContains(backends[:i], backend, "duplicate diff storage backend %q", backend)
+		backends[i] = backend
 	}
 
-	rnd := gen.NewRnd(seed)
-	objGen := gen.NewCommonObjectGenerator(
-		gen.WithVersioned(),
-		gen.WithVersionRange(2, 10),
+	seed, err := gen.TestSeed()
+	r.NoError(err)
+	for _, backend := range backends {
+		t.Run(backend, func(t *testing.T) {
+			suite.Run(t, &diffSuite{backend: backend, seed: seed})
+		})
+	}
+}
+
+func (s *diffSuite) SetupSuite() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	components := map[string]env.ComponentCreationConfig{CRedisInstance: env.AsRedis()}
+	var setup func(context.Context, *env.TestEnvironment, *gen.Tree[*gen.GeneratedObject], *gen.CredentialsGenerator) (*TestDependencies, error)
+	switch s.backend {
+	case CMinioTestStorageBackend:
+		components[CMinioInstance] = env.AsMinio()
+		setup = setupEnvWithMinio
+	case CGoFakeS3TestStorageBackend:
+		components[CGoFakeS3Instance] = env.AsGoFakeS3()
+		// Unsigned uploads give gofakes3 a content length for empty objects.
+		s.emptyPutOptions = []objstore.PutObjectOption{objstore.WithUnsignedPayload()}
+		setup = setupEnvWithGoFakeS3
+	case CCephTestStorageBackend:
+		components[CCephInstance] = env.AsCeph()
+		setup = setupEnvWithCeph
+	case CSwiftTestStorageBackend:
+		components[CKeystoneInstance] = env.AsKeystone()
+		components[CSwiftInstance] = env.AsSwift(CKeystoneInstance)
+		setup = setupEnvWithSwift
+	}
+
+	t.Logf("replay with -diff.storage=%s -seed=%d", s.backend, s.seed)
+	rnd := gen.NewRnd(s.seed)
+	objGen := gen.NewCommonObjectGenerator(gen.WithVersioned(), gen.WithVersionRange(2, 10))
+	treeGen, err := gen.NewTreeGenerator(gen.WithObjectGenerator(objGen), gen.WithRnd[*gen.GeneratedObject](rnd), gen.WithForceTargetDepth[*gen.GeneratedObject]())
+	r.NoError(err)
+	s.tree, err = treeGen.Generate()
+	r.NoError(err)
+
+	// Stop the worker before terminating storage and Redis with a live context.
+	fixtureCtx, cancelFixture := context.WithCancel(context.WithoutCancel(ctx))
+	t.Cleanup(cancelFixture)
+	fixture, err := env.NewTestEnvironment(fixtureCtx, components)
+	r.NoError(err)
+	t.Cleanup(func() { r.NoError(fixture.Terminate(fixtureCtx)) })
+	testDependencies, err := setup(fixtureCtx, fixture, s.tree, gen.NewCredentialsGenerator(rnd))
+	r.NoError(err)
+	r.NoError(testDependencies.ObjStoreConfig.Validate())
+	s.redisConfig = testDependencies.RedisConfig
+	s.storeClient = testDependencies.ObjStoreClient
+	s.filler = testDependencies.Filler
+
+	grpcPort, err := env.RandomFreePort()
+	r.NoError(err)
+	httpPort, err := env.RandomFreePort()
+	r.NoError(err)
+	workerConf := newWorkerConfig(testDependencies.ObjStoreConfig, testDependencies.RedisConfig, grpcPort, httpPort)
+	workerCtx, cancelWorker := context.WithCancel(fixtureCtx)
+	workerDone := make(chan error, 1)
+	go func() {
+		workerDone <- worker.Start(workerCtx, dom.AppInfo{Version: "test", App: "worker", AppID: xid.New().String()}, workerConf)
+	}()
+	t.Cleanup(func() {
+		cancelWorker()
+		if err := <-workerDone; util.IsServerError(err) {
+			r.NoError(err)
+		}
+	})
+
+	conn, err := grpc.NewClient(fmt.Sprintf("localhost:%d", grpcPort),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time: 10 * time.Second, Timeout: time.Second, PermitWithoutStream: true,
+		}),
 	)
-	genOpts := []gen.TreeGeneratorOption[*gen.GeneratedObject]{
-		gen.WithObjectGenerator(objGen),
-		gen.WithRnd[*gen.GeneratedObject](rnd),
-		gen.WithForceTargetDepth[*gen.GeneratedObject](),
+	r.NoError(err)
+	t.Cleanup(func() { r.NoError(conn.Close()) })
+	s.diffClient = pb.NewDiffClient(conn)
+	chorusClient := pb.NewChorusClient(conn)
+	r.EventuallyWithT(func(c *assert.CollectT) {
+		r := require.New(c)
+		_, err := chorusClient.GetAppVersion(workerCtx, &emptypb.Empty{})
+		r.NoError(err)
+	}, diffWait, time.Second)
+}
+
+func (s *diffSuite) SetupTest() {
+	// Give each method a reproducible fixture independent of test selection or order.
+	s.rnd = gen.NewRnd(s.seed)
+	s.picker = gen.NewTreeRandomElementPicker(s.tree, s.rnd)
+}
+
+func (s *diffSuite) createBuckets(versioned bool) []*pb.MigrateLocation {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	t.Logf("creating and filling source and destination buckets (versioned=%t)", versioned)
+	bucketID := crc32.ChecksumIEEE([]byte(path.Base(t.Name())))
+	locations := []*pb.MigrateLocation{
+		{Storage: CStorage1Key, Bucket: fmt.Sprintf("diff-%08x-source", bucketID)},
+		{Storage: CStorage2Key, Bucket: fmt.Sprintf("diff-%08x-target", bucketID)},
 	}
-	treeGen, err := gen.NewTreeGenerator(genOpts...)
-	Expect(err).NotTo(HaveOccurred())
+	for _, location := range locations {
+		r.NoError(s.storeClient.CreateBucket(ctx, location.Bucket))
+		if versioned {
+			r.NoError(s.storeClient.EnableBucketVersioning(ctx, location.Bucket))
+			r.NoError(s.filler.FillBucket(ctx, location.Bucket))
+		} else {
+			r.NoError(s.filler.FillBucketWithLastVersions(ctx, location.Bucket))
+		}
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), diffWait)
+		defer cancel()
+		_, err := s.diffClient.DeleteReport(cleanupCtx, &pb.DiffCheckRequest{Locations: locations})
+		r.NoError(err)
+	})
+	return locations
+}
 
-	tree, err := treeGen.Generate()
-	Expect(err).NotTo(HaveOccurred())
+func (s *diffSuite) waitForReport(locations []*pb.MigrateLocation, waitForFix bool) *pb.DiffCheck {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
 
-	picker := gen.NewTreeRandomElementPicker(tree, rnd)
+	var check *pb.DiffCheck
+	r.EventuallyWithT(func(c *assert.CollectT) {
+		r := require.New(c)
+		report, err := s.diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
+		r.NoError(err)
+		r.True(report.GetCheck().GetReady(), "waiting for diff check")
+		if waitForFix {
+			r.True(report.Check.FixReady, "waiting for diff fix")
+		}
+		check = report.Check
+	}, diffWait, diffPoll)
+	return check
+}
 
-	credGen := gen.NewCredentialsGenerator(rnd)
+func (s *diffSuite) startCheck(locations []*pb.MigrateLocation, req *pb.StartDiffCheckRequest) *pb.DiffCheck {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
 
-	testRnd = rnd
-	testTree = tree
-	testTreePicker = picker
-	testCredGen = credGen
-})
+	req.Locations = locations
+	req.User = CSyncUserKey
+	_, err := s.diffClient.Start(ctx, req)
+	r.NoError(err)
+	return s.waitForReport(locations, checkReady)
+}
 
-var _ = Describe("Diff scenarious", Ordered, func() {
-	testStorageBackends := []string{
-		CMinioTestStorageBackend,
-		// CGoFakeS3TestStorageBackend,
-		// CCephTestStorageBackend,
-		// CSwiftTestStorageBackend,
+func (s *diffSuite) fixFromSource(locations []*pb.MigrateLocation) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	_, err := s.diffClient.Fix(ctx, &pb.StartDiffFixRequest{Locations: locations, SourceIndex: 0})
+	r.NoError(err)
+	s.waitForReport(locations, fixReady)
+}
+
+func (s *diffSuite) recheck(locations []*pb.MigrateLocation) *pb.DiffCheck {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	_, err := s.diffClient.Restart(ctx, &pb.DiffCheckRequest{Locations: locations})
+	r.NoError(err)
+	return s.waitForReport(locations, checkReady)
+}
+
+func (s *diffSuite) reportEntries(locations []*pb.MigrateLocation, pageSize uint64) []*pb.DiffCheckReportEntry {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	request := &pb.GetDiffCheckReportEntriesRequest{Locations: locations, PageSize: pageSize}
+	var entries []*pb.DiffCheckReportEntry
+	for {
+		page, err := s.diffClient.GetReportEntries(ctx, request)
+		r.NoError(err)
+		entries = append(entries, page.Entries...)
+		if page.Cursor == 0 {
+			return entries
+		}
+		request.Cursor = page.Cursor
+	}
+}
+
+func (s *diffSuite) waitForObject(key string, want bool, buckets ...string) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	r.EventuallyWithT(func(c *assert.CollectT) {
+		r := require.New(c)
+		for _, bucket := range buckets {
+			exists, err := s.storeClient.ObjectExists(ctx, bucket, key)
+			r.NoError(err)
+			r.Equal(want, exists, "existence of %s/%s", bucket, key)
+		}
+	}, diffWait, diffPoll)
+}
+
+func (s *diffSuite) waitForSizes(locations []*pb.MigrateLocation, key string, sourceSize, targetSize uint64) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	r.EventuallyWithT(func(c *assert.CollectT) {
+		r := require.New(c)
+		for i, want := range []uint64{sourceSize, targetSize} {
+			bucket := locations[i].Bucket
+			info, err := s.storeClient.ObjectInfo(ctx, bucket, key)
+			r.NoError(err)
+			r.Equal(want, info.Size, "size of %s/%s", bucket, key)
+		}
+	}, diffWait, diffPoll)
+}
+
+func (s *diffSuite) removeVersion(bucket, key string, versionIndex int) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	versionID := ""
+	for info, err := range s.storeClient.ListObjects(ctx, bucket, objstore.WithPrefix(key), objstore.WithVersions()) {
+		r.NoError(err)
+		if info.Key != key {
+			continue
+		}
+		if versionIndex == 0 {
+			versionID = info.VersionID
+			break
+		}
+		versionIndex--
+	}
+	r.NotEmpty(versionID)
+	r.NoError(s.storeClient.RemoveObject(ctx, bucket, key, objstore.WithVersionID(versionID)))
+	r.EventuallyWithT(func(c *assert.CollectT) {
+		r := require.New(c)
+		exists, err := s.storeClient.ObjectExists(ctx, bucket, key, objstore.WithVersionID(versionID))
+		r.NoError(err)
+		r.False(exists, "version %s of %s/%s still exists", versionID, bucket, key)
+	}, diffWait, diffPoll)
+}
+
+func (s *diffSuite) requireVersionDeletion() {
+	t := s.T()
+	t.Helper()
+	if s.backend == CGoFakeS3TestStorageBackend {
+		t.Skip("gofakes3 ignores deletion of a single object version")
+	}
+}
+
+func (s *diffSuite) requireErrorReason(err error, code codes.Code, reason string) {
+	s.T().Helper()
+	r := s.Require()
+	st := status.Convert(err)
+	r.Equal(code, st.Code())
+	for _, detail := range st.Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok {
+			r.Contains(info.Reason, reason)
+			return
+		}
+	}
+	r.Fail("missing ErrorInfo", "%v", err)
+}
+
+func (s *diffSuite) TestPurgeRejectsMalformedLocations() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	t.Log("purging reports with missing or incomplete locations")
+	source := &pb.MigrateLocation{Storage: CStorage1Key, Bucket: "bucket"}
+	for _, locations := range [][]*pb.MigrateLocation{
+		{source},
+		{source, nil},
+		{source, {Storage: CStorage2Key}},
+		{source, {Bucket: source.Bucket}},
+	} {
+		_, err := s.diffClient.DeleteReport(ctx, &pb.DiffCheckRequest{Locations: locations})
+		r.Equal(codes.InvalidArgument, status.Code(err), "locations %v", locations)
+	}
+}
+
+func (s *diffSuite) TestSavedCheckUntilRecheck() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(unversionedBuckets)
+
+	t.Log("requesting a fix before the first check")
+	reportRequest := &pb.DiffCheckRequest{Locations: locations}
+	_, err := s.diffClient.Fix(ctx, &pb.StartDiffFixRequest{Locations: locations})
+	s.requireErrorReason(err, codes.NotFound, "no saved diff report")
+
+	t.Log("saving a check for identical buckets and verifying that it needs no fix")
+	checkRequest := &pb.StartDiffCheckRequest{
+		Locations: locations,
+		User:      CSyncUserKey,
+	}
+	_, err = s.diffClient.Start(ctx, checkRequest)
+	r.NoError(err)
+
+	check := s.waitForReport(locations, checkReady)
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.False(check.Versioned)
+
+	entries := s.reportEntries(locations, smallReportPageSize)
+	r.Len(entries, 0)
+
+	_, err = s.diffClient.Fix(ctx, &pb.StartDiffFixRequest{
+		Locations:   locations,
+		SourceIndex: 0,
+	})
+	r.Error(err)
+
+	t.Log("removing a destination object and retrying Start with the original and changed settings")
+	removedKey := s.picker.RandomLeafValue().GetFullPath()
+	err = s.storeClient.RemoveObject(ctx, locations[1].Bucket, removedKey)
+	r.NoError(err)
+	_, err = s.diffClient.Start(ctx, checkRequest)
+	r.Equal(codes.AlreadyExists, status.Code(err))
+	checkRequest.IgnoreEtags = true
+	_, err = s.diffClient.Start(ctx, checkRequest)
+	r.Equal(codes.AlreadyExists, status.Code(err))
+	report, err := s.diffClient.GetReport(ctx, reportRequest)
+	r.NoError(err)
+	r.True(report.Check.Consistent)
+	r.False(report.Check.IgnoreEtags)
+
+	t.Log("rechecking the saved locations for the missing object")
+	_, err = s.diffClient.Restart(ctx, reportRequest)
+	r.NoError(err)
+	r.False(s.waitForReport(locations, checkReady).Consistent)
+	entries = s.reportEntries(locations, mediumReportPageSize)
+	r.Len(entries, 1)
+	r.Equal(removedKey, entries[0].Object)
+	r.Len(entries[0].StorageEntries, 1)
+	r.Equal(CStorage1Key, entries[0].StorageEntries[0].Storage)
+}
+
+func (s *diffSuite) TestUnversionedSourceVersionedDestination() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(unversionedBuckets)
+
+	t.Log("overwriting and deleting objects with versioning enabled only at the destination")
+	err := s.storeClient.EnableBucketVersioning(ctx, locations[1].Bucket)
+	r.NoError(err)
+
+	put := func(bucket, key, content string) {
+		t.Helper()
+		err := s.storeClient.PutObject(ctx, bucket, key, bytes.NewBufferString(content), uint64(len(content)))
+		r.NoError(err)
+	}
+	for _, bucket := range []string{locations[0].Bucket, locations[1].Bucket} {
+		put(bucket, mixedOverwrittenKey, "previous")
+		put(bucket, mixedOverwrittenKey, "current")
+		put(bucket, mixedDeletedKey, "removed")
+		err := s.storeClient.RemoveObject(ctx, bucket, mixedDeletedKey)
+		r.NoError(err)
 	}
 
-	for _, testStorageBackend := range testStorageBackends {
-		var emptyObjectPutOptions []objstore.PutObjectOption
-		var ctx context.Context
-		var cancelFunc context.CancelFunc
-		var diffClient pb.DiffClient
-		var chorusClient pb.ChorusClient
-		var redisConfig *config.Redis
-		var storeClient objstore.Common
-		var contentFiller gen.ContentFiller
-
-		BeforeAll(func() {
-			ctx, cancelFunc = context.WithCancel(context.Background())
-
-			var testDependencies *TestDependencies
-			var err error
-			switch testStorageBackend {
-			case CMinioTestStorageBackend:
-				testDependencies, err = setupEnvWithMinio(ctx, testTree, testCredGen)
-			case CGoFakeS3TestStorageBackend:
-				// gofakes3 reqires explicit content length definition,
-				// which is omitted by S3 client if 0.
-				// Unsigned put helps to overcome the issue
-				emptyObjectPutOptions = append(emptyObjectPutOptions, objstore.WithUnsignedPayload())
-				testDependencies, err = setupEnvWithGoFakeS3(ctx, testTree, testCredGen)
-			case CCephTestStorageBackend:
-				testDependencies, err = setupEnvWithCeph(ctx, testTree, testCredGen)
-			case CSwiftTestStorageBackend:
-				testDependencies, err = setupEnvWithSwift(ctx, testTree, testCredGen)
-			default:
-				Fail(fmt.Sprintf("unrecognized storage type %s", testStorageBackend))
-			}
-			Expect(err).NotTo(HaveOccurred())
-			Expect(testDependencies).NotTo(BeNil())
-			redisConfig = testDependencies.RedisConfig
-			storeClient = testDependencies.ObjStoreClient
-			contentFiller = testDependencies.Filler
-
-			grpcPort, err := env.RandomFreePort()
-			Expect(err).NotTo(HaveOccurred())
-			httpPort, err := env.RandomFreePort()
-			Expect(err).NotTo(HaveOccurred())
-
-			err = testDependencies.ObjStoreConfig.Validate()
-			Expect(err).NotTo(HaveOccurred())
-
-			workerConf := newWorkerConfig(testDependencies.ObjStoreConfig, testDependencies.RedisConfig, grpcPort, httpPort)
-
-			grpcAddr := fmt.Sprintf("%s:%d", "localhost", grpcPort)
-
-			app := dom.AppInfo{
-				Version: "test",
-				App:     "worker",
-				AppID:   xid.New().String(),
-			}
-
-			go func() {
-				defer GinkgoRecover()
-				// AfterAll stops this worker by cancelling ctx, and Start then reports the
-				// server closing. Asserting on that would fail whichever spec happens to
-				// be running when the goroutine unwinds.
-				startErr := worker.Start(ctx, app, workerConf)
-				if ctx.Err() != nil {
-					return
-				}
-				Expect(startErr).NotTo(HaveOccurred())
-			}()
-
-			grpcConn, err := grpc.NewClient(grpcAddr,
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-				grpc.WithKeepaliveParams(keepalive.ClientParameters{
-					Time:                10 * time.Second,
-					Timeout:             time.Second,
-					PermitWithoutStream: true,
-				}),
-			)
-			Expect(err).NotTo(HaveOccurred())
-			diffClient = pb.NewDiffClient(grpcConn)
-			chorusClient = pb.NewChorusClient(grpcConn)
-
-			Eventually(func(g Gomega) {
-				_, err := chorusClient.GetAppVersion(ctx, &emptypb.Empty{})
-				g.Expect(err).NotTo(HaveOccurred())
-			}, 1*time.Minute, time.Second).Should(Succeed())
-		})
-
-		AfterAll(func() {
-			cancelFunc()
-		})
-
-		Context(fmt.Sprintf("For %s unversioned buckets", testStorageBackend), func() {
-			var bucket1Name string
-			var bucket2Name string
-			var locations []*pb.MigrateLocation
-
-			BeforeEach(func() {
-				bucket1Name = testCredGen.GenerateBucketName()
-				err := storeClient.CreateBucket(ctx, bucket1Name)
-				Expect(err).NotTo(HaveOccurred())
-
-				bucket2Name = testCredGen.GenerateBucketName()
-				err = storeClient.CreateBucket(ctx, bucket2Name)
-				Expect(err).NotTo(HaveOccurred())
-
-				err = contentFiller.FillBucketWithLastVersions(ctx, bucket1Name)
-				Expect(err).NotTo(HaveOccurred())
-				err = contentFiller.FillBucketWithLastVersions(ctx, bucket2Name)
-				Expect(err).NotTo(HaveOccurred())
-
-				locations = []*pb.MigrateLocation{
-					{
-						Storage: CStorage1Key,
-						Bucket:  bucket1Name,
-					},
-					{
-						Storage: CStorage2Key,
-						Bucket:  bucket2Name,
-					},
-				}
-			})
-
-			AfterEach(func() {
-				_, err := diffClient.DeleteReport(ctx, &pb.DiffCheckRequest{
-					Locations: locations,
-				})
-				Expect(err).NotTo(HaveOccurred())
-			})
-
-			It("Should succeed", func() {
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				}
-				_, err := diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-
-				checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-					Locations: locations,
-					PageSize:  10,
-				})
-				Expect(err).NotTo(HaveOccurred())
-				Expect(checkEntries.Entries).To(HaveLen(0))
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).To(HaveOccurred())
-			})
-
-			It("Should succeed, check only sizes", func() {
-				joint := testTreePicker.RandomJointValue()
-				jointPath := joint.GetFullPath()
-
-				objectPath := jointPath + "filewithdiffetag"
-
-				err := storeClient.PutObject(ctx, bucket1Name, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
-				Expect(err).NotTo(HaveOccurred())
-				err = storeClient.PutObject(ctx, bucket2Name, objectPath, bytes.NewReader([]byte{5, 6, 7, 8}), 4)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket1Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-					exists, err = storeClient.ObjectExists(ctx, bucket2Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations:   locations,
-					User:        CSyncUserKey,
-					IgnoreEtags: true,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-
-				checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-					Locations: locations,
-					PageSize:  10,
-				})
-				Expect(err).NotTo(HaveOccurred())
-				Expect(checkEntries.Entries).To(HaveLen(0))
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).To(HaveOccurred())
-			})
-
-			It("Should succeed, check only list", func() {
-				joint := testTreePicker.RandomJointValue()
-				jointPath := joint.GetFullPath()
-
-				objectPath := jointPath + "filewithdiffetag"
-
-				err := storeClient.PutObject(ctx, bucket1Name, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
-				Expect(err).NotTo(HaveOccurred())
-				err = storeClient.PutObject(ctx, bucket2Name, objectPath, bytes.NewReader([]byte{5, 6, 7, 8, 9}), 5)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket1Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-					exists, err = storeClient.ObjectExists(ctx, bucket2Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations:   locations,
-					User:        CSyncUserKey,
-					IgnoreSizes: true,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeTrue())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-
-				checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-					Locations: locations,
-					PageSize:  10,
-				})
-				Expect(err).NotTo(HaveOccurred())
-				Expect(checkEntries.Entries).To(HaveLen(0))
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).To(HaveOccurred())
-			})
-
-			It("Should fail, no object", func() {
-				leaf := testTreePicker.RandomLeafValue()
-				leafPath := leaf.GetFullPath()
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, leafPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				err := storeClient.RemoveObject(ctx, bucket2Name, leafPath)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, leafPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeFalse())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-
-				var entries []*pb.DiffCheckReportEntry
-				var cursor uint64
-				for {
-					checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-						Locations: locations,
-						PageSize:  1000,
-						Cursor:    cursor,
-					})
-					Expect(err).NotTo(HaveOccurred())
-
-					entries = append(entries, checkEntries.Entries...)
-
-					if checkEntries.Cursor == 0 {
-						break
-					}
-
-					cursor = checkEntries.Cursor
-				}
-
-				Expect(entries).To(HaveLen(1))
-
-				for _, entry := range entries {
-					Expect(entry.Object).To(Equal(leafPath))
-					for _, storageEntry := range entry.StorageEntries {
-						Expect(storageEntry.Storage).To(Equal(CStorage1Key))
-						Expect(storageEntry.VersionId).To(BeEmpty())
-					}
-				}
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-					g.Expect(getCheckResponse.Check.FixReady).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, leafPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				_, err = diffClient.Restart(ctx, &pb.DiffCheckRequest{
-					Locations: locations,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-			})
-
-			It("Should fail, no directory", func() {
-				jointSubtree := testTreePicker.RandomJointSubtree()
-				subtreeObjects := slices.Collect(jointSubtree.WidthFirstValueIterator().Must())
-				objectNamesToRemove := make([]string, 0, len(subtreeObjects))
-				for _, subtreeObject := range subtreeObjects {
-					objectNamesToRemove = append(objectNamesToRemove, subtreeObject.GetFullPath())
-				}
-				jointPath := objectNamesToRemove[0]
-				slices.Reverse(objectNamesToRemove)
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, jointPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				err := storeClient.RemoveObjectsSingleErr(ctx, bucket2Name, objectNamesToRemove)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, jointPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeFalse())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-
-				var entries []*pb.DiffCheckReportEntry
-				var cursor uint64
-				for {
-					checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-						Locations: locations,
-						PageSize:  1000,
-						Cursor:    cursor,
-					})
-					Expect(err).NotTo(HaveOccurred())
-
-					entries = append(entries, checkEntries.Entries...)
-
-					if checkEntries.Cursor == 0 {
-						break
-					}
-
-					cursor = checkEntries.Cursor
-				}
-
-				var elementCount uint64
-				for range jointSubtree.WidthFirstValueIterator().Must() {
-					elementCount += 1
-				}
-
-				Expect(entries).To(HaveLen(int(elementCount)))
-
-				for _, entry := range entries {
-					Expect(entry.Object).To(HavePrefix(jointPath))
-					for _, storageEntry := range entry.StorageEntries {
-						Expect(storageEntry.Storage).To(Equal(CStorage1Key))
-					}
-				}
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-					g.Expect(getCheckResponse.Check.FixReady).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, jointPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				_, err = diffClient.Restart(ctx, &pb.DiffCheckRequest{
-					Locations: locations,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-			})
-
-			It("Should fail, no empty dir", func() {
-				joint := testTreePicker.RandomJointValue()
-				jointPath := joint.GetFullPath()
-
-				emptyDirPath := jointPath + "emptydirectory/"
-
-				err := storeClient.PutObject(ctx, bucket1Name, emptyDirPath, bytes.NewReader([]byte{}), 0, emptyObjectPutOptions...)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket1Name, emptyDirPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-
-				var entries []*pb.DiffCheckReportEntry
-				var cursor uint64
-				for {
-					checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-						Locations: locations,
-						PageSize:  1000,
-						Cursor:    cursor,
-					})
-					Expect(err).NotTo(HaveOccurred())
-
-					entries = append(entries, checkEntries.Entries...)
-
-					if checkEntries.Cursor == 0 {
-						break
-					}
-
-					cursor = checkEntries.Cursor
-				}
-
-				Expect(entries).To(HaveLen(1))
-
-				for _, entry := range entries {
-					Expect(entry.Object).To(Equal(emptyDirPath))
-					for _, storageEntry := range entry.StorageEntries {
-						Expect(storageEntry.Storage).To(Equal(CStorage1Key))
-					}
-				}
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-					g.Expect(getCheckResponse.Check.FixReady).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, emptyDirPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				_, err = diffClient.Restart(ctx, &pb.DiffCheckRequest{
-					Locations: locations,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-			})
-
-			It("Should fail, wrong etag", func() {
-				joint := testTreePicker.RandomJointValue()
-				jointPath := joint.GetFullPath()
-
-				objectPath := jointPath + "filewithdiffetag"
-
-				err := storeClient.PutObject(ctx, bucket1Name, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
-				Expect(err).NotTo(HaveOccurred())
-				err = storeClient.PutObject(ctx, bucket2Name, objectPath, bytes.NewReader([]byte{5, 6, 7, 8}), 4)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket1Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-					exists, err = storeClient.ObjectExists(ctx, bucket2Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-
-				var entries []*pb.DiffCheckReportEntry
-				var cursor uint64
-				for {
-					checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-						Locations: locations,
-						PageSize:  1000,
-						Cursor:    cursor,
-					})
-					Expect(err).NotTo(HaveOccurred())
-
-					entries = append(entries, checkEntries.Entries...)
-
-					if checkEntries.Cursor == 0 {
-						break
-					}
-
-					cursor = checkEntries.Cursor
-				}
-
-				Expect(entries).To(HaveLen(2))
-
-				for _, entry := range entries {
-					Expect(entry.Object).To(Equal(objectPath))
-					for _, storageEntry := range entry.StorageEntries {
-						Expect(storageEntry.Storage).To(BeElementOf(CStorage1Key, CStorage2Key))
-						Expect(storageEntry.VersionId).To(BeEmpty())
-					}
-				}
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-					g.Expect(getCheckResponse.Check.FixReady).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				_, err = diffClient.Restart(ctx, &pb.DiffCheckRequest{
-					Locations: locations,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-			})
-		})
-
-		Context(fmt.Sprintf("For %s versioned buckets", testStorageBackend), func() {
-			var bucket1Name string
-			var bucket2Name string
-			var locations []*pb.MigrateLocation
-
-			// gofakes3 reports success for a version-scoped delete and keeps the object.
-			// Removing the destination version is the first step of every versioned fix.
-			requiresVersionDelete := func() {
-				if testStorageBackend == CGoFakeS3TestStorageBackend {
-					Skip("gofakes3 ignores deletion of a single object version")
-				}
-			}
-
-			BeforeEach(func() {
-				bucket1Name = testCredGen.GenerateBucketName()
-				err := storeClient.CreateBucket(ctx, bucket1Name)
-				Expect(err).NotTo(HaveOccurred())
-				err = storeClient.EnableBucketVersioning(ctx, bucket1Name)
-				Expect(err).NotTo(HaveOccurred())
-
-				bucket2Name = testCredGen.GenerateBucketName()
-				err = storeClient.CreateBucket(ctx, bucket2Name)
-				Expect(err).NotTo(HaveOccurred())
-				err = storeClient.EnableBucketVersioning(ctx, bucket2Name)
-				Expect(err).NotTo(HaveOccurred())
-
-				err = contentFiller.FillBucket(ctx, bucket1Name)
-				Expect(err).NotTo(HaveOccurred())
-				err = contentFiller.FillBucket(ctx, bucket2Name)
-				Expect(err).NotTo(HaveOccurred())
-
-				locations = []*pb.MigrateLocation{
-					{
-						Storage: CStorage1Key,
-						Bucket:  bucket1Name,
-					},
-					{
-						Storage: CStorage2Key,
-						Bucket:  bucket2Name,
-					},
-				}
-			})
-
-			AfterEach(func() {
-				_, err := diffClient.DeleteReport(ctx, &pb.DiffCheckRequest{
-					Locations: locations,
-				})
-				Expect(err).NotTo(HaveOccurred())
-			})
-
-			It("Should succeed and purge a large report", func() {
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				}
-				_, err := diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-
-				checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-					Locations: locations,
-					PageSize:  10,
-				})
-				Expect(err).NotTo(HaveOccurred())
-				Expect(checkEntries.Entries).To(HaveLen(0))
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).To(HaveOccurred())
-
-				By("seeding a large completed report")
-				configDB := util.NewRedis(redisConfig, redisConfig.ConfigDB)
-				defer func() { Expect(configDB.Close()).To(Succeed()) }()
-
-				source := entity.NewDiffLocation(locations[0].Storage, locations[0].Bucket)
-				target := entity.NewDiffLocation(locations[1].Storage, locations[1].Bucket)
-				id := entity.NewDiffID(source, target)
-
-				sets := store.NewDiffSetStore(configDB)
-				entry := entity.NewVersionedDiffSetEntry(source, "purge-version")
-				storageCount := uint8(len(id.Locations))
-				exec := sets.GroupExecutor()
-				queued := sets.WithExecutor(exec)
-				for i := range purgeResultCount {
-					result := entity.NewVersionedNameDiffSetID(id, "purge:object/"+strconv.Itoa(i), 0)
-					queued.AddOp(ctx, result, entry, storageCount)
-				}
-				Expect(exec.Exec(ctx)).To(Succeed())
-				tokens, err := store.DiffIDToTokensConverter(id)
-				Expect(err).NotTo(HaveOccurred())
-				keys, err := configDB.Keys(ctx, sets.MakeWildcardSelector(tokens...)).Result()
-				Expect(err).NotTo(HaveOccurred())
-				Expect(keys).To(HaveLen(purgeResultCount))
-
-				cursors := store.NewDiffListStateStore(configDB)
-				cursor := entity.NewDiffObjectID(id, source.Storage, source.Bucket, "purge/")
-				Expect(cursors.Set(ctx, cursor, purgeCursor)).To(Succeed())
-				// Historical listing cursors omit the bucket field.
-				legacyCursor := "cc:listed:" + tokens[0] + ":" + source.Storage + ":purge/"
-				Expect(configDB.Set(ctx, legacyCursor, purgeCursor, 0).Err()).To(Succeed())
-				fix := entity.NewDiffFixID(id, target.Storage)
-				copies := store.NewDiffFixCopySetStore(configDB)
-				_, err = copies.Add(ctx, fix, entity.NewDiffFixCopyObject("copy", false))
-				Expect(err).NotTo(HaveOccurred())
-				removes := store.NewDiffFixRemoveSetStore(configDB)
-				_, err = removes.Add(ctx, fix, "remove")
-				Expect(err).NotTo(HaveOccurred())
-
-				neighbor := entity.NewDiffID(source, entity.NewDiffLocation(target.Storage, source.Bucket))
-				neighborObject := entity.NewVersionedNameDiffSetID(neighbor, "purge:"+tokens[0]+":object", 0)
-				Expect(sets.Add(ctx, neighborObject, entry, storageCount)).To(Succeed())
-				defer func() {
-					_, err := sets.Drop(ctx, neighborObject)
-					Expect(err).NotTo(HaveOccurred())
-				}()
-
-				By("purging the report and checking what remains")
-				reportRequest := &pb.DiffCheckRequest{Locations: locations}
-				_, err = diffClient.DeleteReport(ctx, reportRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				member, err := store.NewDiffIDStore(configDB).IsMember(ctx, struct{}{}, id)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(member).To(BeFalse())
-				_, err = store.NewDiffSettingsStore(configDB).Get(ctx, id)
-				Expect(err).To(MatchError(dom.ErrNotFound))
-				hasResults, err := sets.HasIDs(ctx, tokens...)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(hasResults).To(BeFalse())
-				_, err = cursors.Get(ctx, cursor)
-				Expect(err).To(MatchError(dom.ErrNotFound))
-				exists, err := configDB.Exists(ctx, legacyCursor).Result()
-				Expect(err).NotTo(HaveOccurred())
-				Expect(exists).To(BeZero())
-				copyEntries, err := copies.Get(ctx, fix)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(copyEntries).To(BeEmpty())
-				removals, err := removes.Get(ctx, fix)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(removals).To(BeEmpty())
-				neighborEntries, err := sets.Get(ctx, neighborObject)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(neighborEntries).To(Equal([]entity.DiffSetEntry{entry}))
-
-				By("repeating the purge and starting another check for the same locations")
-				_, err = diffClient.DeleteReport(ctx, reportRequest)
-				Expect(err).NotTo(HaveOccurred())
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-				Eventually(func(g Gomega) {
-					report, err := diffClient.GetReport(ctx, reportRequest)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(report.GetCheck().GetReady()).To(BeTrue())
-				}, time.Minute, 100*time.Millisecond).Should(Succeed())
-				page, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-					Locations: locations,
-					PageSize:  purgePageSize,
-				})
-				Expect(err).NotTo(HaveOccurred())
-				Expect(page.Entries).To(BeEmpty())
-			})
-
-			It("Should succeed, check only sizes", func() {
-				leaf := testTreePicker.RandomLeafValue()
-				objectPath := leaf.GetFullPath()
-
-				err := storeClient.PutObject(ctx, bucket1Name, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
-				Expect(err).NotTo(HaveOccurred())
-				err = storeClient.PutObject(ctx, bucket2Name, objectPath, bytes.NewReader([]byte{5, 6, 7, 8}), 4)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					stat1, err := storeClient.ObjectInfo(ctx, bucket1Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(stat1.Size).To(BeNumerically("==", 4))
-					stat2, err := storeClient.ObjectInfo(ctx, bucket2Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(stat2.Size).To(BeNumerically("==", 4))
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations:   locations,
-					User:        CSyncUserKey,
-					IgnoreEtags: true,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-
-				checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-					Locations: locations,
-					PageSize:  10,
-				})
-				Expect(err).NotTo(HaveOccurred())
-				Expect(checkEntries.Entries).To(HaveLen(0))
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).To(HaveOccurred())
-			})
-
-			It("Should succeed, check only list", func() {
-				leaf := testTreePicker.RandomLeafValue()
-				objectPath := leaf.GetFullPath()
-
-				err := storeClient.PutObject(ctx, bucket1Name, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
-				Expect(err).NotTo(HaveOccurred())
-				err = storeClient.PutObject(ctx, bucket2Name, objectPath, bytes.NewReader([]byte{5, 6, 7, 8, 9}), 5)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					stat1, err := storeClient.ObjectInfo(ctx, bucket1Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(stat1.Size).To(BeNumerically("==", 4))
-					stat2, err := storeClient.ObjectInfo(ctx, bucket2Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(stat2.Size).To(BeNumerically("==", 5))
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations:   locations,
-					User:        CSyncUserKey,
-					IgnoreSizes: true,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeTrue())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-
-				checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-					Locations: locations,
-					PageSize:  10,
-				})
-				Expect(err).NotTo(HaveOccurred())
-				Expect(checkEntries.Entries).To(HaveLen(0))
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).To(HaveOccurred())
-			})
-
-			It("Should succeed, check only last version", func() {
-				requiresVersionDelete()
-
-				leaf := testTreePicker.RandomLeafValue()
-				leafPath := leaf.GetFullPath()
-				versionCount := leaf.GetVersionCount()
-				Expect(versionCount).To(BeNumerically(">", 0))
-				versionIdx := testRnd.IntInRange(1, int(versionCount)-1)
-
-				objectIter := storeClient.ListObjects(ctx, bucket2Name, objstore.WithPrefix(leafPath), objstore.WithVersions())
-
-				versionId := ""
-				currentVersionIdx := 0
-				for objectInfo, err := range objectIter {
-					Expect(err).NotTo(HaveOccurred())
-
-					if currentVersionIdx == versionIdx {
-						versionId = objectInfo.VersionID
-						break
-					}
-
-					currentVersionIdx++
-				}
-				Expect(versionId).NotTo(BeEmpty())
-
-				err := storeClient.RemoveObject(ctx, bucket2Name, leafPath, objstore.WithVersionID(versionId))
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, leafPath, objstore.WithVersionID(versionId))
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeFalse())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations:             locations,
-					User:                  CSyncUserKey,
-					CheckOnlyLastVersions: true,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeFalse())
-
-				checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-					Locations: locations,
-					PageSize:  10,
-				})
-				Expect(err).NotTo(HaveOccurred())
-				Expect(checkEntries.Entries).To(HaveLen(0))
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).To(HaveOccurred())
-			})
-
-			It("Should fail, no object", func() {
-				requiresVersionDelete()
-
-				leaf := testTreePicker.RandomLeafValue()
-				leafPath := leaf.GetFullPath()
-
-				err := storeClient.RemoveObject(ctx, bucket2Name, leafPath)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, leafPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeFalse())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-
-				var entries []*pb.DiffCheckReportEntry
-				var cursor uint64
-				for {
-					checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-						Locations: locations,
-						PageSize:  1000,
-						Cursor:    cursor,
-					})
-					Expect(err).NotTo(HaveOccurred())
-
-					entries = append(entries, checkEntries.Entries...)
-
-					if checkEntries.Cursor == 0 {
-						break
-					}
-
-					cursor = checkEntries.Cursor
-				}
-
-				var expectedDiffCount int
-				if testStorageBackend == CSwiftTestStorageBackend {
-					expectedDiffCount = int(leaf.GetVersionCount()) * 2
-				} else {
-					expectedDiffCount = int(leaf.GetVersionCount())
-				}
-				Expect(entries).To(HaveLen(expectedDiffCount))
-
-				for _, entry := range entries {
-					Expect(entry.Object).To(Equal(leafPath))
-					for _, storageEntry := range entry.StorageEntries {
-						Expect(storageEntry.Storage).To(Equal(CStorage1Key))
-						Expect(storageEntry.VersionId).NotTo(BeEmpty())
-					}
-				}
-
-				// Swift versioned bucket migration is not supported
-				if testStorageBackend == CSwiftTestStorageBackend {
-					return
-				}
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-					g.Expect(getCheckResponse.Check.FixReady).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, leafPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				_, err = diffClient.Restart(ctx, &pb.DiffCheckRequest{
-					Locations: locations,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-			})
-
-			It("Should fail, no directory", func() {
-				requiresVersionDelete()
-
-				jointSubtree := testTreePicker.RandomJointSubtree()
-				subtreeObjects := slices.Collect(jointSubtree.WidthFirstValueIterator().Must())
-				objectNamesToRemove := make([]string, 0, len(subtreeObjects))
-				for _, subtreeObject := range subtreeObjects {
-					objectNamesToRemove = append(objectNamesToRemove, subtreeObject.GetFullPath())
-				}
-				jointPath := objectNamesToRemove[0]
-				slices.Reverse(objectNamesToRemove)
-
-				err := storeClient.RemoveObjectsSingleErr(ctx, bucket2Name, objectNamesToRemove)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, jointPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeFalse())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-
-				var entries []*pb.DiffCheckReportEntry
-				var cursor uint64
-				for {
-					checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-						Locations: locations,
-						PageSize:  1000,
-						Cursor:    cursor,
-					})
-					Expect(err).NotTo(HaveOccurred())
-
-					entries = append(entries, checkEntries.Entries...)
-
-					if checkEntries.Cursor == 0 {
-						break
-					}
-
-					cursor = checkEntries.Cursor
-				}
-
-				var expectedDiffCount int
-				for value := range jointSubtree.WidthFirstValueIterator().Must() {
-					if testStorageBackend == CSwiftTestStorageBackend && value.GetNodeType() == gen.CLeafTreeNodeType {
-						expectedDiffCount += int(value.GetVersionCount()) * 2
-					} else {
-						expectedDiffCount += int(value.GetVersionCount())
-					}
-				}
-
-				Expect(entries).To(HaveLen(expectedDiffCount))
-
-				for _, entry := range entries {
-					Expect(entry.Object).To(HavePrefix(jointPath))
-					for _, storageEntry := range entry.StorageEntries {
-						Expect(storageEntry.Storage).To(Equal(CStorage1Key))
-					}
-				}
-
-				// Swift versioned bucket migration is not supported
-				if testStorageBackend == CSwiftTestStorageBackend {
-					return
-				}
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-					g.Expect(getCheckResponse.Check.FixReady).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, jointPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				_, err = diffClient.Restart(ctx, &pb.DiffCheckRequest{
-					Locations: locations,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-			})
-
-			It("Should fail, no empty dir", func() {
-				joint := testTreePicker.RandomJointValue()
-				jointPath := joint.GetFullPath()
-
-				emptyDirPath := jointPath + "emptydirectory/"
-
-				err := storeClient.PutObject(ctx, bucket1Name, emptyDirPath, bytes.NewReader([]byte{}), 0, emptyObjectPutOptions...)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket1Name, emptyDirPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-
-				var entries []*pb.DiffCheckReportEntry
-				var cursor uint64
-				for {
-					checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-						Locations: locations,
-						PageSize:  1000,
-						Cursor:    cursor,
-					})
-					Expect(err).NotTo(HaveOccurred())
-
-					entries = append(entries, checkEntries.Entries...)
-
-					if checkEntries.Cursor == 0 {
-						break
-					}
-
-					cursor = checkEntries.Cursor
-				}
-
-				Expect(entries).To(HaveLen(1))
-
-				for _, entry := range entries {
-					Expect(entry.Object).To(Equal(emptyDirPath))
-					for _, storageEntry := range entry.StorageEntries {
-						Expect(storageEntry.Storage).To(Equal(CStorage1Key))
-					}
-				}
-
-				// Swift versioned bucket migration is not supported
-				if testStorageBackend == CSwiftTestStorageBackend {
-					return
-				}
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-					g.Expect(getCheckResponse.Check.FixReady).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, emptyDirPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				_, err = diffClient.Restart(ctx, &pb.DiffCheckRequest{
-					Locations: locations,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-			})
-
-			It("Should fail, wrong etag", func() {
-				requiresVersionDelete()
-
-				joint := testTreePicker.RandomJointValue()
-				jointPath := joint.GetFullPath()
-
-				objectPath := jointPath + "filewithdiffetag"
-
-				err := storeClient.PutObject(ctx, bucket1Name, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
-				Expect(err).NotTo(HaveOccurred())
-				err = storeClient.PutObject(ctx, bucket2Name, objectPath, bytes.NewReader([]byte{5, 6, 7, 8}), 4)
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket1Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-					exists, err = storeClient.ObjectExists(ctx, bucket2Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-
-				var entries []*pb.DiffCheckReportEntry
-				var cursor uint64
-				for {
-					checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-						Locations: locations,
-						PageSize:  1000,
-						Cursor:    cursor,
-					})
-					Expect(err).NotTo(HaveOccurred())
-
-					entries = append(entries, checkEntries.Entries...)
-
-					if checkEntries.Cursor == 0 {
-						break
-					}
-
-					cursor = checkEntries.Cursor
-				}
-
-				Expect(entries).To(HaveLen(2))
-
-				for _, entry := range entries {
-					Expect(entry.Object).To(Equal(objectPath))
-					for _, storageEntry := range entry.StorageEntries {
-						Expect(storageEntry.Storage).To(BeElementOf(CStorage1Key, CStorage2Key))
-						Expect(storageEntry.VersionId).NotTo(BeEmpty())
-					}
-				}
-
-				// Swift versioned bucket migration is not supported
-				if testStorageBackend == CSwiftTestStorageBackend {
-					return
-				}
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-					g.Expect(getCheckResponse.Check.FixReady).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, objectPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				_, err = diffClient.Restart(ctx, &pb.DiffCheckRequest{
-					Locations: locations,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-			})
-
-			It("Should fail, wrong version count", func() {
-				requiresVersionDelete()
-
-				leaf := testTreePicker.RandomLeafValue()
-				leafPath := leaf.GetFullPath()
-				versionCount := leaf.GetVersionCount()
-				Expect(versionCount).To(BeNumerically(">", 0))
-				versionIdx := testRnd.IntInRange(0, int(versionCount)-1)
-
-				objectIter := storeClient.ListObjects(ctx, bucket2Name, objstore.WithPrefix(leafPath), objstore.WithVersions())
-
-				versionId := ""
-				currentVersionIdx := 0
-				for objectInfo, err := range objectIter {
-					Expect(err).NotTo(HaveOccurred())
-
-					if currentVersionIdx == versionIdx {
-						versionId = objectInfo.VersionID
-						break
-					}
-
-					currentVersionIdx++
-				}
-				Expect(versionId).NotTo(BeEmpty())
-
-				err := storeClient.RemoveObject(ctx, bucket2Name, leafPath, objstore.WithVersionID(versionId))
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, leafPath, objstore.WithVersionID(versionId))
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeFalse())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				checkRequest := &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				}
-				_, err = diffClient.Start(ctx, checkRequest)
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-
-				var entries []*pb.DiffCheckReportEntry
-				var cursor uint64
-				for {
-					checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-						Locations: locations,
-						PageSize:  1000,
-						Cursor:    cursor,
-					})
-					Expect(err).NotTo(HaveOccurred())
-
-					entries = append(entries, checkEntries.Entries...)
-
-					if checkEntries.Cursor == 0 {
-						break
-					}
-
-					cursor = checkEntries.Cursor
-				}
-
-				var expectedDiffCount int
-				if testStorageBackend == CSwiftTestStorageBackend {
-					// deleting object version marked as latest in swift means marking whole object version set as deleted.
-					if versionIdx != 0 {
-						expectedDiffCount = (int(versionCount)*2-versionIdx)*2 - 1
-					} else {
-						expectedDiffCount = int(versionCount) * 2
-					}
-				} else {
-					expectedDiffCount = (int(versionCount)-versionIdx)*2 - 1
-				}
-				Expect(entries).To(HaveLen(expectedDiffCount))
-
-				for _, entry := range entries {
-					Expect(entry.Object).To(Equal(leafPath))
-					for _, storageEntry := range entry.StorageEntries {
-						Expect(storageEntry.Storage).To(BeElementOf(CStorage1Key, CStorage2Key))
-						Expect(storageEntry.VersionId).NotTo(BeEmpty())
-					}
-				}
-
-				// Swift versioned bucket migration is not supported
-				if testStorageBackend == CSwiftTestStorageBackend {
-					return
-				}
-
-				_, err = diffClient.Fix(ctx, &pb.StartDiffFixRequest{
-					Locations:   locations,
-					SourceIndex: 0,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-					g.Expect(getCheckResponse.Check.FixReady).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Eventually(func(g Gomega) {
-					exists, err := storeClient.ObjectExists(ctx, bucket2Name, leafPath)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(exists).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				_, err = diffClient.Restart(ctx, &pb.DiffCheckRequest{
-					Locations: locations,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-
-				Expect(getCheckResponse.Check.Consistent).To(BeTrue())
-				Expect(getCheckResponse.Check.IgnoreEtags).To(BeFalse())
-				Expect(getCheckResponse.Check.IgnoreSizes).To(BeFalse())
-				Expect(getCheckResponse.Check.Versioned).To(BeTrue())
-			})
-
-			It("Should fail, object name is the start of another object name", func() {
-				objectPath := "name-prefix/a"
-				for _, name := range []string{objectPath, objectPath + "-b"} {
-					for _, bucket := range []string{bucket1Name, bucket2Name} {
-						for i := range 2 {
-							// bucket2 misses the latest version of the object
-							if bucket == bucket2Name && name == objectPath && i == 1 {
-								continue
-							}
-							content := []byte(fmt.Sprintf("%s %d", name, i))
-							err := storeClient.PutObject(ctx, bucket, name, bytes.NewReader(content), uint64(len(content)))
-							Expect(err).NotTo(HaveOccurred())
-						}
-					}
-				}
-
-				_, err := diffClient.Start(ctx, &pb.StartDiffCheckRequest{
-					Locations: locations,
-					User:      CSyncUserKey,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				var getCheckResponse *pb.GetDiffCheckReportResponse
-				Eventually(func(g Gomega) {
-					getCheckResponse, err = diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(getCheckResponse).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check).NotTo(BeNil())
-					g.Expect(getCheckResponse.Check.Ready).To(BeTrue())
-				}, 1*time.Minute, time.Millisecond*100).Should(Succeed())
-				Expect(getCheckResponse.Check.Consistent).To(BeFalse())
-
-				checkEntries, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
-					Locations: locations,
-					PageSize:  1000,
-				})
-				Expect(err).NotTo(HaveOccurred())
-				Expect(checkEntries.Entries).NotTo(BeEmpty())
-				for _, entry := range checkEntries.Entries {
-					Expect(entry.Object).To(Equal(objectPath))
-				}
-			})
-		})
+	t.Log("checking the destination retained both overwritten versions and the delete marker")
+	var versions, markers []string
+	for object, err := range s.storeClient.ListObjects(ctx, locations[1].Bucket, objstore.WithPrefix(mixedVersionPrefix), objstore.WithVersions()) {
+		r.NoError(err)
+		if object.IsDeleteMarker {
+			markers = append(markers, object.Key)
+		} else {
+			versions = append(versions, object.Key)
+		}
 	}
-})
+	r.ElementsMatch([]string{mixedOverwrittenKey, mixedOverwrittenKey, mixedDeletedKey}, versions)
+	r.ElementsMatch([]string{mixedDeletedKey}, markers)
+
+	reportRequest := &pb.DiffCheckRequest{Locations: locations}
+	expectReport := func(consistent bool) {
+		t.Helper()
+		check := s.waitForReport(locations, checkReady)
+		r.False(check.Versioned)
+		r.Equal(consistent, check.Consistent)
+	}
+
+	t.Log("comparing current objects against the versioned destination")
+	_, err = s.diffClient.Start(ctx, &pb.StartDiffCheckRequest{Locations: locations, User: CSyncUserKey})
+	r.NoError(err)
+	expectReport(true)
+	r.Empty(s.reportEntries(locations, mediumReportPageSize))
+
+	t.Log("removing the current source object and rechecking the destination-only entry")
+	err = s.storeClient.RemoveObject(ctx, locations[0].Bucket, mixedOverwrittenKey)
+	r.NoError(err)
+	_, err = s.diffClient.Restart(ctx, reportRequest)
+	r.NoError(err)
+	expectReport(false)
+	entries := s.reportEntries(locations, mediumReportPageSize)
+	r.Len(entries, 1)
+	r.Equal(mixedOverwrittenKey, entries[0].Object)
+	r.Len(entries[0].StorageEntries, 1)
+	r.Equal(CStorage2Key, entries[0].StorageEntries[0].Storage)
+	r.Empty(entries[0].StorageEntries[0].VersionId)
+}
+
+func (s *diffSuite) TestUnversionedCompareSizes() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(unversionedBuckets)
+
+	t.Log("writing equal-sized objects with different contents")
+	joint := s.picker.RandomJointValue()
+	jointPath := joint.GetFullPath()
+
+	objectPath := jointPath + "filewithdiffetag"
+
+	err := s.storeClient.PutObject(ctx, locations[0].Bucket, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
+	r.NoError(err)
+	err = s.storeClient.PutObject(ctx, locations[1].Bucket, objectPath, bytes.NewReader([]byte{5, 6, 7, 8}), 4)
+	r.NoError(err)
+
+	s.waitForObject(objectPath, true, locations[0].Bucket, locations[1].Bucket)
+
+	t.Log("comparing object sizes with ETag checks disabled")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{IgnoreEtags: true})
+	r.True(check.Consistent)
+	r.True(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.False(check.Versioned)
+
+	r.Empty(s.reportEntries(locations, smallReportPageSize))
+
+	t.Log("requesting a fix for a consistent report")
+	_, err = s.diffClient.Fix(ctx, &pb.StartDiffFixRequest{
+		Locations:   locations,
+		SourceIndex: 0,
+	})
+	r.Error(err)
+}
+
+func (s *diffSuite) TestUnversionedCompareNames() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(unversionedBuckets)
+
+	t.Log("writing different-sized objects with the same name")
+	joint := s.picker.RandomJointValue()
+	jointPath := joint.GetFullPath()
+
+	objectPath := jointPath + "filewithdiffetag"
+
+	err := s.storeClient.PutObject(ctx, locations[0].Bucket, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
+	r.NoError(err)
+	err = s.storeClient.PutObject(ctx, locations[1].Bucket, objectPath, bytes.NewReader([]byte{5, 6, 7, 8, 9}), 5)
+	r.NoError(err)
+
+	s.waitForObject(objectPath, true, locations[0].Bucket, locations[1].Bucket)
+
+	t.Log("comparing object names with size and ETag checks disabled")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{IgnoreSizes: true})
+	r.True(check.Consistent)
+	r.True(check.IgnoreEtags)
+	r.True(check.IgnoreSizes)
+	r.False(check.Versioned)
+
+	r.Empty(s.reportEntries(locations, smallReportPageSize))
+
+	t.Log("requesting a fix for a consistent report")
+	_, err = s.diffClient.Fix(ctx, &pb.StartDiffFixRequest{
+		Locations:   locations,
+		SourceIndex: 0,
+	})
+	r.Error(err)
+}
+
+func (s *diffSuite) TestUnversionedMissingObject() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(unversionedBuckets)
+
+	t.Log("removing an object from the destination")
+	leaf := s.picker.RandomLeafValue()
+	leafPath := leaf.GetFullPath()
+
+	s.waitForObject(leafPath, true, locations[1].Bucket)
+
+	err := s.storeClient.RemoveObject(ctx, locations[1].Bucket, leafPath)
+	r.NoError(err)
+
+	s.waitForObject(leafPath, false, locations[1].Bucket)
+
+	t.Log("checking the report entries for the missing object")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.False(check.Versioned)
+
+	entries := s.reportEntries(locations, largeReportPageSize)
+	r.Len(entries, 1)
+
+	for _, entry := range entries {
+		r.Equal(leafPath, entry.Object)
+		r.Len(entry.StorageEntries, 1)
+		r.Equal(CStorage1Key, entry.StorageEntries[0].Storage)
+		r.Empty(entry.StorageEntries[0].VersionId)
+	}
+
+	t.Log("repairing the destination from the source")
+	s.fixFromSource(locations)
+
+	s.waitForObject(leafPath, true, locations[1].Bucket)
+
+	t.Log("rechecking the repaired buckets for consistency")
+	check = s.recheck(locations)
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.False(check.Versioned)
+}
+
+func (s *diffSuite) TestUnversionedMissingDirectory() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(unversionedBuckets)
+
+	t.Log("removing a directory and its contents from the destination")
+	jointSubtree := s.picker.RandomJointSubtree()
+	subtreeObjects := slices.Collect(jointSubtree.WidthFirstValueIterator().Must())
+	objectNamesToRemove := make([]string, 0, len(subtreeObjects))
+	for _, subtreeObject := range subtreeObjects {
+		objectNamesToRemove = append(objectNamesToRemove, subtreeObject.GetFullPath())
+	}
+	jointPath := objectNamesToRemove[0]
+	slices.Reverse(objectNamesToRemove)
+
+	s.waitForObject(jointPath, true, locations[1].Bucket)
+
+	err := s.storeClient.RemoveObjectsSingleErr(ctx, locations[1].Bucket, objectNamesToRemove)
+	r.NoError(err)
+
+	s.waitForObject(jointPath, false, locations[1].Bucket)
+
+	t.Log("checking the report entries for the missing subtree")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.False(check.Versioned)
+
+	entries := s.reportEntries(locations, largeReportPageSize)
+	r.Len(entries, len(objectNamesToRemove))
+
+	for _, entry := range entries {
+		r.True(strings.HasPrefix(entry.Object, jointPath), "%q must have prefix %q", entry.Object, jointPath)
+		r.Len(entry.StorageEntries, 1)
+		r.Equal(CStorage1Key, entry.StorageEntries[0].Storage)
+	}
+
+	t.Log("repairing the destination from the source")
+	s.fixFromSource(locations)
+
+	s.waitForObject(jointPath, true, locations[1].Bucket)
+
+	t.Log("rechecking the repaired buckets for consistency")
+	check = s.recheck(locations)
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.False(check.Versioned)
+}
+
+func (s *diffSuite) TestUnversionedMissingEmptyDirectory() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(unversionedBuckets)
+
+	t.Log("creating an empty directory marker only at the source")
+	joint := s.picker.RandomJointValue()
+	jointPath := joint.GetFullPath()
+
+	emptyDirPath := jointPath + "emptydirectory/"
+
+	err := s.storeClient.PutObject(ctx, locations[0].Bucket, emptyDirPath, bytes.NewReader([]byte{}), 0, s.emptyPutOptions...)
+	r.NoError(err)
+
+	s.waitForObject(emptyDirPath, true, locations[0].Bucket)
+
+	t.Log("checking the report for the missing directory marker")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.False(check.Versioned)
+
+	entries := s.reportEntries(locations, largeReportPageSize)
+	r.Len(entries, 1)
+
+	for _, entry := range entries {
+		r.Equal(emptyDirPath, entry.Object)
+		r.Len(entry.StorageEntries, 1)
+		r.Equal(CStorage1Key, entry.StorageEntries[0].Storage)
+	}
+
+	t.Log("repairing the destination from the source")
+	s.fixFromSource(locations)
+
+	s.waitForObject(emptyDirPath, true, locations[1].Bucket)
+
+	t.Log("rechecking the repaired buckets for consistency")
+	check = s.recheck(locations)
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.False(check.Versioned)
+}
+
+func (s *diffSuite) TestUnversionedDifferentETags() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(unversionedBuckets)
+
+	t.Log("writing equal-sized objects with different contents")
+	joint := s.picker.RandomJointValue()
+	jointPath := joint.GetFullPath()
+
+	objectPath := jointPath + "filewithdiffetag"
+
+	err := s.storeClient.PutObject(ctx, locations[0].Bucket, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
+	r.NoError(err)
+	err = s.storeClient.PutObject(ctx, locations[1].Bucket, objectPath, bytes.NewReader([]byte{5, 6, 7, 8}), 4)
+	r.NoError(err)
+
+	s.waitForObject(objectPath, true, locations[0].Bucket, locations[1].Bucket)
+
+	t.Log("checking for two report entries for the changed object")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.False(check.Versioned)
+
+	entries := s.reportEntries(locations, largeReportPageSize)
+	r.Len(entries, 2)
+
+	for _, entry := range entries {
+		r.Equal(objectPath, entry.Object)
+		r.NotEmpty(entry.StorageEntries)
+		for _, storageEntry := range entry.StorageEntries {
+			r.Contains([]string{CStorage1Key, CStorage2Key}, storageEntry.Storage)
+			r.Empty(storageEntry.VersionId)
+		}
+	}
+
+	t.Log("repairing the destination from the source")
+	s.fixFromSource(locations)
+
+	s.waitForObject(objectPath, true, locations[1].Bucket)
+
+	t.Log("rechecking the repaired buckets for consistency")
+	check = s.recheck(locations)
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.False(check.Versioned)
+}
+
+func (s *diffSuite) TestVersionedPurgeLargeReport() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(versionedBuckets)
+
+	t.Log("saving a consistent report for the versioned buckets")
+	checkRequest := &pb.StartDiffCheckRequest{
+		Locations: locations,
+		User:      CSyncUserKey,
+	}
+	_, err := s.diffClient.Start(ctx, checkRequest)
+	r.NoError(err)
+
+	check := s.waitForReport(locations, checkReady)
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+
+	entries := s.reportEntries(locations, smallReportPageSize)
+	r.Len(entries, 0)
+
+	_, err = s.diffClient.Fix(ctx, &pb.StartDiffFixRequest{
+		Locations:   locations,
+		SourceIndex: 0,
+	})
+	r.Error(err)
+
+	t.Log("seeding a large completed report")
+	configDB := util.NewRedis(s.redisConfig, s.redisConfig.ConfigDB)
+	defer func() { r.NoError(configDB.Close()) }()
+
+	source := entity.NewDiffLocation(locations[0].Storage, locations[0].Bucket)
+	target := entity.NewDiffLocation(locations[1].Storage, locations[1].Bucket)
+	id := entity.NewDiffID(source, target)
+
+	sets := store.NewDiffSetStore(configDB)
+	entry := entity.NewVersionedDiffSetEntry(source, "purge-version")
+	storageCount := uint8(len(id.Locations))
+	exec := sets.GroupExecutor()
+	queued := sets.WithExecutor(exec)
+	for i := range purgeResultCount {
+		result := entity.NewVersionedNameDiffSetID(id, "purge:object/"+strconv.Itoa(i), 0)
+		queued.AddOp(ctx, result, entry, storageCount)
+	}
+	r.NoError(exec.Exec(ctx))
+	tokens, err := store.DiffIDToTokensConverter(id)
+	r.NoError(err)
+	keys, err := configDB.Keys(ctx, sets.MakeWildcardSelector(tokens...)).Result()
+	r.NoError(err)
+	r.Len(keys, purgeResultCount)
+
+	cursors := store.NewDiffListStateStore(configDB)
+	cursor := entity.NewDiffObjectID(id, source.Storage, source.Bucket, "purge/")
+	r.NoError(cursors.Set(ctx, cursor, purgeCursor))
+	// Historical listing cursors omit the bucket field.
+	legacyCursor := "cc:listed:" + tokens[0] + ":" + source.Storage + ":purge/"
+	r.NoError(configDB.Set(ctx, legacyCursor, purgeCursor, 0).Err())
+	fix := entity.NewDiffFixID(id, target.Storage)
+	copies := store.NewDiffFixCopySetStore(configDB)
+	_, err = copies.Add(ctx, fix, entity.NewDiffFixCopyObject("copy", false))
+	r.NoError(err)
+	removes := store.NewDiffFixRemoveSetStore(configDB)
+	_, err = removes.Add(ctx, fix, "remove")
+	r.NoError(err)
+
+	neighbor := entity.NewDiffID(source, entity.NewDiffLocation(target.Storage, source.Bucket))
+	neighborObject := entity.NewVersionedNameDiffSetID(neighbor, "purge:"+tokens[0]+":object", 0)
+	r.NoError(sets.Add(ctx, neighborObject, entry, storageCount))
+	defer func() {
+		_, err := sets.Drop(ctx, neighborObject)
+		r.NoError(err)
+	}()
+
+	t.Log("purging the report and checking what remains")
+	reportRequest := &pb.DiffCheckRequest{Locations: locations}
+	_, err = s.diffClient.DeleteReport(ctx, reportRequest)
+	r.NoError(err)
+
+	member, err := store.NewDiffIDStore(configDB).IsMember(ctx, struct{}{}, id)
+	r.NoError(err)
+	r.False(member)
+	_, err = store.NewDiffSettingsStore(configDB).Get(ctx, id)
+	r.ErrorIs(err, dom.ErrNotFound)
+	hasResults, err := sets.HasIDs(ctx, tokens...)
+	r.NoError(err)
+	r.False(hasResults)
+	_, err = cursors.Get(ctx, cursor)
+	r.ErrorIs(err, dom.ErrNotFound)
+	exists, err := configDB.Exists(ctx, legacyCursor).Result()
+	r.NoError(err)
+	r.Zero(exists)
+	copyEntries, err := copies.Get(ctx, fix)
+	r.NoError(err)
+	r.Empty(copyEntries)
+	removals, err := removes.Get(ctx, fix)
+	r.NoError(err)
+	r.Empty(removals)
+	neighborEntries, err := sets.Get(ctx, neighborObject)
+	r.NoError(err)
+	r.Equal([]entity.DiffSetEntry{entry}, neighborEntries)
+
+	t.Log("repeating the purge and starting another check for the same locations")
+	_, err = s.diffClient.DeleteReport(ctx, reportRequest)
+	r.NoError(err)
+	_, err = s.diffClient.Start(ctx, checkRequest)
+	r.NoError(err)
+	s.waitForReport(locations, checkReady)
+	r.Empty(s.reportEntries(locations, mediumReportPageSize))
+
+	t.Log("seeding a report for an unconfigured storage alias alongside the active report")
+	retired := entity.NewDiffLocation("retired-storage", source.Bucket)
+	retiredID := entity.NewDiffID(source, retired)
+	ids := store.NewDiffIDStore(configDB)
+	_, err = ids.Add(ctx, struct{}{}, retiredID)
+	r.NoError(err)
+	settings := store.NewDiffSettingsStore(configDB)
+	r.NoError(settings.Set(ctx, retiredID, entity.NewDiffSettings(CSyncUserKey, true, false, false)))
+	retiredObject := entity.NewVersionedNameDiffSetID(retiredID, "retired-object", 0)
+	r.NoError(sets.Add(ctx, retiredObject, entry, storageCount))
+	survivingObject := entity.NewVersionedNameDiffSetID(id, "surviving-object", 0)
+	r.NoError(sets.Add(ctx, survivingObject, entry, storageCount))
+
+	t.Log("purging the report for the unconfigured alias and checking that the active report survives")
+	retiredReport := &pb.DiffCheckRequest{Locations: []*pb.MigrateLocation{
+		locations[0], {Storage: retired.Storage, Bucket: retired.Bucket},
+	}}
+	_, err = s.diffClient.GetReport(ctx, retiredReport)
+	s.requireErrorReason(err, codes.NotFound, fmt.Sprintf("storage %q not found in config", retired.Storage))
+	_, err = s.diffClient.DeleteReport(ctx, retiredReport)
+	r.NoError(err)
+	member, err = ids.IsMember(ctx, struct{}{}, retiredID)
+	r.NoError(err)
+	r.False(member)
+	_, err = settings.Get(ctx, retiredID)
+	r.ErrorIs(err, dom.ErrNotFound)
+	retiredEntries, err := sets.Get(ctx, retiredObject)
+	r.NoError(err)
+	r.Empty(retiredEntries)
+
+	member, err = ids.IsMember(ctx, struct{}{}, id)
+	r.NoError(err)
+	r.True(member)
+	s.waitForReport(locations, checkReady)
+	survivingEntries := s.reportEntries(locations, mediumReportPageSize)
+	r.Len(survivingEntries, 1)
+	r.Equal(survivingObject.Object, survivingEntries[0].Object)
+	r.Len(survivingEntries[0].StorageEntries, 1)
+	r.Equal(source.Storage, survivingEntries[0].StorageEntries[0].Storage)
+	r.Equal(entry.VersionID, survivingEntries[0].StorageEntries[0].VersionId)
+}
+
+func (s *diffSuite) TestVersionedCompareSizes() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(versionedBuckets)
+
+	t.Log("writing equal-sized objects with different contents")
+	leaf := s.picker.RandomLeafValue()
+	objectPath := leaf.GetFullPath()
+
+	err := s.storeClient.PutObject(ctx, locations[0].Bucket, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
+	r.NoError(err)
+	err = s.storeClient.PutObject(ctx, locations[1].Bucket, objectPath, bytes.NewReader([]byte{5, 6, 7, 8}), 4)
+	r.NoError(err)
+
+	s.waitForSizes(locations, objectPath, 4, 4)
+
+	t.Log("comparing object sizes with ETag checks disabled")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{IgnoreEtags: true})
+	r.True(check.Consistent)
+	r.True(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+
+	r.Empty(s.reportEntries(locations, smallReportPageSize))
+
+	t.Log("requesting a fix for a consistent report")
+	_, err = s.diffClient.Fix(ctx, &pb.StartDiffFixRequest{
+		Locations:   locations,
+		SourceIndex: 0,
+	})
+	r.Error(err)
+}
+
+func (s *diffSuite) TestVersionedCompareNames() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(versionedBuckets)
+
+	t.Log("writing different-sized objects with the same name")
+	leaf := s.picker.RandomLeafValue()
+	objectPath := leaf.GetFullPath()
+
+	err := s.storeClient.PutObject(ctx, locations[0].Bucket, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
+	r.NoError(err)
+	err = s.storeClient.PutObject(ctx, locations[1].Bucket, objectPath, bytes.NewReader([]byte{5, 6, 7, 8, 9}), 5)
+	r.NoError(err)
+
+	s.waitForSizes(locations, objectPath, 4, 5)
+
+	t.Log("comparing object names with size and ETag checks disabled")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{IgnoreSizes: true})
+	r.True(check.Consistent)
+	r.True(check.IgnoreEtags)
+	r.True(check.IgnoreSizes)
+	r.True(check.Versioned)
+
+	r.Empty(s.reportEntries(locations, smallReportPageSize))
+
+	t.Log("requesting a fix for a consistent report")
+	_, err = s.diffClient.Fix(ctx, &pb.StartDiffFixRequest{
+		Locations:   locations,
+		SourceIndex: 0,
+	})
+	r.Error(err)
+}
+
+func (s *diffSuite) TestVersionedCompareLatestOnly() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	s.requireVersionDeletion()
+	locations := s.createBuckets(versionedBuckets)
+
+	t.Log("removing an older destination version while keeping both current objects")
+	leaf := s.picker.RandomLeafValue()
+	leafPath := leaf.GetFullPath()
+	versionCount := leaf.GetVersionCount()
+	r.GreaterOrEqual(versionCount, uint64(2))
+	versionIdx := s.rnd.IntInRange(1, int(versionCount)-1)
+
+	s.removeVersion(locations[1].Bucket, leafPath, versionIdx)
+
+	t.Log("comparing only the latest versions and checking the report is empty")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{CheckOnlyLastVersions: true})
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.False(check.Versioned)
+
+	r.Empty(s.reportEntries(locations, smallReportPageSize))
+
+	t.Log("requesting a fix for a consistent report")
+	_, err := s.diffClient.Fix(ctx, &pb.StartDiffFixRequest{
+		Locations:   locations,
+		SourceIndex: 0,
+	})
+	r.Error(err)
+}
+
+func (s *diffSuite) TestVersionedMissingObject() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	s.requireVersionDeletion()
+	locations := s.createBuckets(versionedBuckets)
+
+	t.Log("removing an object from the destination")
+	leaf := s.picker.RandomLeafValue()
+	leafPath := leaf.GetFullPath()
+
+	err := s.storeClient.RemoveObject(ctx, locations[1].Bucket, leafPath)
+	r.NoError(err)
+
+	s.waitForObject(leafPath, false, locations[1].Bucket)
+
+	t.Log("checking the report entries for the missing object")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+
+	entries := s.reportEntries(locations, largeReportPageSize)
+
+	var expectedDiffCount int
+	if s.backend == CSwiftTestStorageBackend {
+		expectedDiffCount = int(leaf.GetVersionCount()) * 2
+	} else {
+		expectedDiffCount = int(leaf.GetVersionCount())
+	}
+	r.Len(entries, expectedDiffCount)
+
+	for _, entry := range entries {
+		r.Equal(leafPath, entry.Object)
+		r.Len(entry.StorageEntries, 1)
+		r.Equal(CStorage1Key, entry.StorageEntries[0].Storage)
+		r.NotEmpty(entry.StorageEntries[0].VersionId)
+	}
+
+	if s.backend == CSwiftTestStorageBackend {
+		t.Log("verified the report, skipping repair because Swift versioned bucket migration is unsupported")
+		return
+	}
+
+	t.Log("repairing the destination from the source")
+	s.fixFromSource(locations)
+
+	s.waitForObject(leafPath, true, locations[1].Bucket)
+
+	t.Log("rechecking the repaired buckets for consistency")
+	check = s.recheck(locations)
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+}
+
+func (s *diffSuite) TestVersionedMissingDirectory() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	s.requireVersionDeletion()
+	locations := s.createBuckets(versionedBuckets)
+
+	t.Log("removing a directory and its contents from the destination")
+	jointSubtree := s.picker.RandomJointSubtree()
+	subtreeObjects := slices.Collect(jointSubtree.WidthFirstValueIterator().Must())
+	objectNamesToRemove := make([]string, 0, len(subtreeObjects))
+	for _, subtreeObject := range subtreeObjects {
+		objectNamesToRemove = append(objectNamesToRemove, subtreeObject.GetFullPath())
+	}
+	jointPath := objectNamesToRemove[0]
+	slices.Reverse(objectNamesToRemove)
+
+	err := s.storeClient.RemoveObjectsSingleErr(ctx, locations[1].Bucket, objectNamesToRemove)
+	r.NoError(err)
+
+	s.waitForObject(jointPath, false, locations[1].Bucket)
+
+	t.Log("checking the report entries for the missing subtree")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+
+	entries := s.reportEntries(locations, largeReportPageSize)
+
+	var expectedDiffCount int
+	for value := range jointSubtree.WidthFirstValueIterator().Must() {
+		if s.backend == CSwiftTestStorageBackend && value.GetNodeType() == gen.CLeafTreeNodeType {
+			expectedDiffCount += int(value.GetVersionCount()) * 2
+		} else {
+			expectedDiffCount += int(value.GetVersionCount())
+		}
+	}
+
+	r.Len(entries, expectedDiffCount)
+
+	for _, entry := range entries {
+		r.True(strings.HasPrefix(entry.Object, jointPath), "%q must have prefix %q", entry.Object, jointPath)
+		r.Len(entry.StorageEntries, 1)
+		r.Equal(CStorage1Key, entry.StorageEntries[0].Storage)
+	}
+
+	if s.backend == CSwiftTestStorageBackend {
+		t.Log("verified the report, skipping repair because Swift versioned bucket migration is unsupported")
+		return
+	}
+
+	t.Log("repairing the destination from the source")
+	s.fixFromSource(locations)
+
+	s.waitForObject(jointPath, true, locations[1].Bucket)
+
+	t.Log("rechecking the repaired buckets for consistency")
+	check = s.recheck(locations)
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+}
+
+func (s *diffSuite) TestVersionedMissingEmptyDirectory() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(versionedBuckets)
+
+	t.Log("creating an empty directory marker only at the source")
+	joint := s.picker.RandomJointValue()
+	jointPath := joint.GetFullPath()
+
+	emptyDirPath := jointPath + "emptydirectory/"
+
+	err := s.storeClient.PutObject(ctx, locations[0].Bucket, emptyDirPath, bytes.NewReader([]byte{}), 0, s.emptyPutOptions...)
+	r.NoError(err)
+
+	s.waitForObject(emptyDirPath, true, locations[0].Bucket)
+
+	t.Log("checking the report for the missing directory marker")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+
+	entries := s.reportEntries(locations, largeReportPageSize)
+	r.Len(entries, 1)
+
+	for _, entry := range entries {
+		r.Equal(emptyDirPath, entry.Object)
+		r.Len(entry.StorageEntries, 1)
+		r.Equal(CStorage1Key, entry.StorageEntries[0].Storage)
+	}
+
+	if s.backend == CSwiftTestStorageBackend {
+		t.Log("verified the report, skipping repair because Swift versioned bucket migration is unsupported")
+		return
+	}
+
+	t.Log("repairing the destination from the source")
+	s.fixFromSource(locations)
+
+	s.waitForObject(emptyDirPath, true, locations[1].Bucket)
+
+	t.Log("rechecking the repaired buckets for consistency")
+	check = s.recheck(locations)
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+}
+
+func (s *diffSuite) TestVersionedDifferentETags() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	s.requireVersionDeletion()
+	locations := s.createBuckets(versionedBuckets)
+
+	t.Log("writing equal-sized objects with different contents")
+	joint := s.picker.RandomJointValue()
+	jointPath := joint.GetFullPath()
+
+	objectPath := jointPath + "filewithdiffetag"
+
+	err := s.storeClient.PutObject(ctx, locations[0].Bucket, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
+	r.NoError(err)
+	err = s.storeClient.PutObject(ctx, locations[1].Bucket, objectPath, bytes.NewReader([]byte{5, 6, 7, 8}), 4)
+	r.NoError(err)
+
+	s.waitForObject(objectPath, true, locations[0].Bucket, locations[1].Bucket)
+
+	t.Log("checking for two report entries for the changed object")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+
+	entries := s.reportEntries(locations, largeReportPageSize)
+	r.Len(entries, 2)
+
+	for _, entry := range entries {
+		r.Equal(objectPath, entry.Object)
+		r.NotEmpty(entry.StorageEntries)
+		for _, storageEntry := range entry.StorageEntries {
+			r.Contains([]string{CStorage1Key, CStorage2Key}, storageEntry.Storage)
+			r.NotEmpty(storageEntry.VersionId)
+		}
+	}
+
+	if s.backend == CSwiftTestStorageBackend {
+		t.Log("verified the report, skipping repair because Swift versioned bucket migration is unsupported")
+		return
+	}
+
+	t.Log("repairing the destination from the source")
+	s.fixFromSource(locations)
+
+	s.waitForObject(objectPath, true, locations[1].Bucket)
+
+	t.Log("rechecking the repaired buckets for consistency")
+	check = s.recheck(locations)
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+}
+
+func (s *diffSuite) TestVersionedDifferentVersionCounts() {
+	t := s.T()
+	r := s.Require()
+
+	s.requireVersionDeletion()
+	locations := s.createBuckets(versionedBuckets)
+
+	t.Log("removing one version of a destination object")
+	leaf := s.picker.RandomLeafValue()
+	leafPath := leaf.GetFullPath()
+	versionCount := leaf.GetVersionCount()
+	r.Positive(versionCount)
+	versionIdx := s.rnd.IntInRange(0, int(versionCount)-1)
+
+	s.removeVersion(locations[1].Bucket, leafPath, versionIdx)
+
+	t.Log("checking the report for the difference in version history")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+
+	entries := s.reportEntries(locations, largeReportPageSize)
+
+	var expectedDiffCount int
+	if s.backend == CSwiftTestStorageBackend {
+		// deleting object version marked as latest in swift means marking whole object version set as deleted.
+		if versionIdx != 0 {
+			expectedDiffCount = (int(versionCount)*2-versionIdx)*2 - 1
+		} else {
+			expectedDiffCount = int(versionCount) * 2
+		}
+	} else {
+		expectedDiffCount = (int(versionCount)-versionIdx)*2 - 1
+	}
+	r.Len(entries, expectedDiffCount)
+
+	for _, entry := range entries {
+		r.Equal(leafPath, entry.Object)
+		r.NotEmpty(entry.StorageEntries)
+		for _, storageEntry := range entry.StorageEntries {
+			r.Contains([]string{CStorage1Key, CStorage2Key}, storageEntry.Storage)
+			r.NotEmpty(storageEntry.VersionId)
+		}
+	}
+
+	if s.backend == CSwiftTestStorageBackend {
+		t.Log("verified the report, skipping repair because Swift versioned bucket migration is unsupported")
+		return
+	}
+
+	t.Log("repairing the destination from the source")
+	s.fixFromSource(locations)
+
+	s.waitForObject(leafPath, true, locations[1].Bucket)
+
+	t.Log("rechecking the repaired buckets for consistency")
+	check = s.recheck(locations)
+	r.True(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.True(check.Versioned)
+}
+
+func (s *diffSuite) TestVersionedObjectNamePrefix() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.createBuckets(versionedBuckets)
+
+	t.Log("omitting a destination version for one of two keys with a common prefix")
+	objectPath := "name-prefix/a"
+	for _, name := range []string{objectPath, objectPath + "-b"} {
+		for _, bucket := range []string{locations[0].Bucket, locations[1].Bucket} {
+			for i := range 2 {
+				// bucket2 misses the latest version of the object
+				if bucket == locations[1].Bucket && name == objectPath && i == 1 {
+					continue
+				}
+				content := []byte(fmt.Sprintf("%s %d", name, i))
+				err := s.storeClient.PutObject(ctx, bucket, name, bytes.NewReader(content), uint64(len(content)))
+				r.NoError(err)
+			}
+		}
+	}
+
+	t.Log("checking that only the key missing a version appears in the report")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+
+	entries := s.reportEntries(locations, largeReportPageSize)
+	r.NotEmpty(entries)
+	for _, entry := range entries {
+		r.Equal(objectPath, entry.Object)
+	}
+}

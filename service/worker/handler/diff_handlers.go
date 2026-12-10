@@ -421,7 +421,7 @@ func (r *DiffSvc) RegisterDiff(ctx context.Context, id entity.DiffID, settings e
 		return fmt.Errorf("unable to check if diff id exists: %w", err)
 	}
 	if affected != 1 {
-		return errors.New("diff for this set of storage locations already exists")
+		return fmt.Errorf("%w: diff for this set of storage locations already exists", dom.ErrAlreadyExists)
 	}
 	if err := r.settingsStore.Set(ctx, id, settings); err != nil {
 		return fmt.Errorf("unable to save diff settings: %w", err)
@@ -454,6 +454,9 @@ func (r *DiffSvc) GetDiffStatus(ctx context.Context, id entity.DiffID) (entity.D
 	diffQueue := tasks.DiffQueue(id)
 
 	settings, err := r.settingsStore.Get(ctx, id)
+	if errors.Is(err, dom.ErrNotFound) {
+		return entity.DiffStatus{}, fmt.Errorf("no saved diff report: %w", err)
+	}
 	if err != nil {
 		return entity.DiffStatus{}, fmt.Errorf("unable to get diff settings: %w", err)
 	}

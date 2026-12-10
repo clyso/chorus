@@ -68,7 +68,7 @@ chorctl diff report oldstorage:bucket newstorage:altbucket`,
 		client := pb.NewDiffClient(conn)
 		res, err := client.GetReport(ctx, &pb.DiffCheckRequest{Locations: locations})
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to get diff check report")
+			api.PrintGrpcError(fmt.Errorf("unable to get saved diff report for %s: %w", strings.Join(args, " "), err))
 		}
 
 		storages := make([]string, 0, len(res.Check.Locations))
@@ -104,7 +104,7 @@ chorctl diff report oldstorage:bucket newstorage:altbucket`,
 				PageSize:  pageSize,
 			})
 			if err != nil {
-				logrus.WithError(err).WithField("address", address).Fatal("unable to get diff report entries")
+				api.PrintGrpcError(fmt.Errorf("unable to get diff report entries for %s: %w", strings.Join(args, " "), err))
 			}
 
 			for _, entry := range page.Entries {

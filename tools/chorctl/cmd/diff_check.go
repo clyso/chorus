@@ -22,6 +22,8 @@ import (
 	"strings"
 
 	"github.com/sirupsen/logrus"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/tools/chorctl/internal/api"
@@ -87,7 +89,11 @@ chorctl diff check storage1:bucket1 storage2:bucket2 --user username --last-vers
 
 		client := pb.NewDiffClient(conn)
 		if _, err = client.Start(ctx, request); err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to get replications")
+			if status.Code(err) == codes.AlreadyExists {
+				locations := strings.Join(args, " ")
+				logrus.WithError(err).Fatalf("a diff check already exists. View it with 'chorctl diff report %s' or refresh it with 'chorctl diff recheck %s'", locations, locations)
+			}
+			api.PrintGrpcError(fmt.Errorf("unable to start diff check: %w", err))
 		}
 		fmt.Println("Diff check has been created.")
 	},

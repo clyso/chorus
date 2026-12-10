@@ -48,7 +48,7 @@ type diffHandlers struct {
 }
 
 func (h *diffHandlers) Start(ctx context.Context, req *pb.StartDiffCheckRequest) (*emptypb.Empty, error) {
-	if err := h.validateStorageLocationsWithUser(req.Locations, req.User); err != nil {
+	if err := h.validateStorageLocations(req.Locations, &req.User); err != nil {
 		return nil, fmt.Errorf("unable to validate storage locations: %w", err)
 	}
 
@@ -88,7 +88,7 @@ func (h *diffHandlers) List(ctx context.Context, _ *emptypb.Empty) (*pb.ListDiff
 }
 
 func (h *diffHandlers) GetReport(ctx context.Context, req *pb.DiffCheckRequest) (*pb.GetDiffCheckReportResponse, error) {
-	if err := h.validateStorageLocations(req.Locations); err != nil {
+	if err := h.validateStorageLocations(req.Locations, nil); err != nil {
 		return nil, fmt.Errorf("unable to validate storage locations: %w", err)
 	}
 
@@ -104,7 +104,7 @@ func (h *diffHandlers) GetReport(ctx context.Context, req *pb.DiffCheckRequest) 
 }
 
 func (h *diffHandlers) GetReportEntries(ctx context.Context, req *pb.GetDiffCheckReportEntriesRequest) (*pb.GetDiffCheckReportEntriesResponse, error) {
-	if err := h.validateStorageLocations(req.Locations); err != nil {
+	if err := h.validateStorageLocations(req.Locations, nil); err != nil {
 		return nil, fmt.Errorf("unable to validate storage locations: %w", err)
 	}
 
@@ -140,11 +140,17 @@ func (h *diffHandlers) GetReportEntries(ctx context.Context, req *pb.GetDiffChec
 }
 
 func (h *diffHandlers) DeleteReport(ctx context.Context, req *pb.DiffCheckRequest) (*emptypb.Empty, error) {
-	if err := h.validateStorageLocations(req.Locations); err != nil {
-		return nil, fmt.Errorf("unable to validate storage locations: %w", err)
+	locations := req.GetLocations()
+	if len(locations) < 2 {
+		return nil, fmt.Errorf("%w: at least 2 migration locations should be provided", dom.ErrInvalidArg)
+	}
+	for idx, location := range locations {
+		if err := validateDiffLocation(idx, location); err != nil {
+			return nil, fmt.Errorf("%w: %w", dom.ErrInvalidArg, err)
+		}
 	}
 
-	diffID := pbToDiffID(req.Locations)
+	diffID := pbToDiffID(locations)
 	if err := h.diffSvc.DeleteDiff(ctx, diffID); err != nil {
 		return nil, fmt.Errorf("unable to delete diff check: %w", err)
 	}
@@ -153,7 +159,7 @@ func (h *diffHandlers) DeleteReport(ctx context.Context, req *pb.DiffCheckReques
 }
 
 func (h *diffHandlers) Fix(ctx context.Context, req *pb.StartDiffFixRequest) (*emptypb.Empty, error) {
-	if err := h.validateStorageLocations(req.Locations); err != nil {
+	if err := h.validateStorageLocations(req.Locations, nil); err != nil {
 		return nil, fmt.Errorf("unable to validate storage locations: %w", err)
 	}
 
@@ -173,7 +179,7 @@ func (h *diffHandlers) Fix(ctx context.Context, req *pb.StartDiffFixRequest) (*e
 }
 
 func (h *diffHandlers) Restart(ctx context.Context, req *pb.DiffCheckRequest) (*emptypb.Empty, error) {
-	if err := h.validateStorageLocations(req.Locations); err != nil {
+	if err := h.validateStorageLocations(req.Locations, nil); err != nil {
 		return nil, fmt.Errorf("unable to validate storage locations: %w", err)
 	}
 
@@ -190,52 +196,32 @@ var ccSupportedStorTypes = map[dom.StorageType]bool{
 	dom.Swift: true,
 }
 
-func (h *diffHandlers) validateStorageLocations(locations []*pb.MigrateLocation) error {
-	if len(locations) < 2 {
-		return errors.New("at least 2 migration locations should be provided")
+func validateDiffLocation(idx int, location *pb.MigrateLocation) error {
+	if location.GetBucket() == "" {
+		return fmt.Errorf("location %d bucket is empty", idx)
 	}
-
-	var prevStorageType dom.StorageType
-	for idx, location := range locations {
-		if location.Bucket == "" {
-			return fmt.Errorf("location %d bucket is empty", idx)
-		}
-		if location.Storage == "" {
-			return fmt.Errorf("location %d storage is empty", idx)
-		}
-		storType, ok := h.credsSvc.Storages()[location.Storage]
-		if !ok {
-			return fmt.Errorf("unable to find storage %s in config", location.Storage)
-		}
-		if !ccSupportedStorTypes[storType] {
-			return fmt.Errorf("storage %s of type %s is not supported storage location", location.Storage, storType)
-		}
-		if prevStorageType == "" {
-			prevStorageType = storType
-		} else if prevStorageType != storType {
-			return errors.New("all storages should have the same type")
-		}
+	if location.GetStorage() == "" {
+		return fmt.Errorf("location %d storage is empty", idx)
 	}
-
 	return nil
 }
 
-func (h *diffHandlers) validateStorageLocationsWithUser(locations []*pb.MigrateLocation, user string) error {
+// Start checks the request user on each storage, even when the omitted protobuf
+// field defaults to an empty string. Callers without a user field pass nil to
+// skip the credential lookup.
+func (h *diffHandlers) validateStorageLocations(locations []*pb.MigrateLocation, user *string) error {
 	if len(locations) < 2 {
 		return errors.New("at least 2 migration locations should be provided")
 	}
 
 	var prevStorageType dom.StorageType
 	for idx, location := range locations {
-		if location.Bucket == "" {
-			return fmt.Errorf("location %d bucket is empty", idx)
-		}
-		if location.Storage == "" {
-			return fmt.Errorf("location %d storage is empty", idx)
+		if err := validateDiffLocation(idx, location); err != nil {
+			return err
 		}
 		storType, ok := h.credsSvc.Storages()[location.Storage]
 		if !ok {
-			return fmt.Errorf("unable to find storage %s in config", location.Storage)
+			return fmt.Errorf("%w: storage %q not found in config", dom.ErrNotFound, location.Storage)
 		}
 		if !ccSupportedStorTypes[storType] {
 			return fmt.Errorf("storage %s of type %s is not supported storage location", location.Storage, storType)
@@ -245,11 +231,11 @@ func (h *diffHandlers) validateStorageLocationsWithUser(locations []*pb.MigrateL
 		} else if prevStorageType != storType {
 			return errors.New("all storages should have the same type")
 		}
-		if err := h.credsSvc.HasUser(location.Storage, user); err != nil {
-			return fmt.Errorf("%w: invalid storage location", err)
+		if user != nil {
+			if err := h.credsSvc.HasUser(location.Storage, *user); err != nil {
+				return fmt.Errorf("%w: invalid storage location", err)
+			}
 		}
-
 	}
-
 	return nil
 }
