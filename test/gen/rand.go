@@ -15,9 +15,64 @@
 package gen
 
 import (
+	"flag"
+	"fmt"
 	"math/rand"
+	"os"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
+
+const testSeedEnv = "CHORUS_TEST_SEED"
+
+var testSeedOverride *int64
+
+func init() {
+	flag.Func("seed", "seed for randomized tests", func(value string) error {
+		if CUseTestGenSeed {
+			return nil
+		}
+		seed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return err
+		}
+		testSeedOverride = &seed
+		return nil
+	})
+}
+
+var generatedTestSeed = time.Now().UnixNano()
+
+var testSeed = sync.OnceValues(func() (int64, error) {
+	return TestSeedWithDefault(generatedTestSeed)
+})
+
+// TestSeed returns the seed shared by tests that use it in the current process.
+// It uses a generated default, with the same overrides as TestSeedWithDefault.
+func TestSeed() (int64, error) {
+	return testSeed()
+}
+
+// TestSeedWithDefault selects CTestGenSeed when CUseTestGenSeed is enabled.
+// Otherwise it resolves -seed, CHORUS_TEST_SEED, then the supplied default.
+func TestSeedWithDefault(defaultSeed int64) (int64, error) {
+	if CUseTestGenSeed {
+		return CTestGenSeed, nil
+	}
+	if testSeedOverride != nil {
+		return *testSeedOverride, nil
+	}
+	if value, exists := os.LookupEnv(testSeedEnv); exists {
+		seed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid %s: %w", testSeedEnv, err)
+		}
+		return seed, nil
+	}
+	return defaultSeed, nil
+}
 
 type Rnd struct {
 	rnd        *rand.Rand

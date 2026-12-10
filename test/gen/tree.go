@@ -561,6 +561,6 @@ func (r *TreeRandomElementPicker[T]) randomNode(collection []*TreeNode[T]) *Tree
 	if len(collection) == 1 {
 		return collection[0]
 	}
-	idx := r.rnd.IntInRange(0, len(r.joints)-1)
+	idx := r.rnd.IntInRange(0, len(collection)-1)
 	return collection[idx]
 }
