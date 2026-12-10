@@ -48,10 +48,14 @@ func (r *RedisIDKeySet[ID, V]) GetOp(ctx context.Context, id ID) OperationResult
 	cmd := r.client.SMembers(ctx, key)
 
 	collectFunc := func() ([]V, error) {
-		if err := cmd.Err(); errors.Is(err, redis.Nil) {
+		rawValues, err := cmd.Result()
+		if errors.Is(err, redis.Nil) {
 			return nil, fmt.Errorf("%w: %w", dom.ErrNotFound, err)
 		}
-		values, err := r.deserializer.ConvertMulti(cmd.Val())
+		if err != nil {
+			return nil, fmt.Errorf("unable to get set members: %w", err)
+		}
+		values, err := r.deserializer.ConvertMulti(rawValues)
 		if err != nil {
 			return nil, fmt.Errorf("unable to deserialize result: %w", err)
 		}

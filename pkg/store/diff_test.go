@@ -1,162 +1,176 @@
 package store
 
 import (
-	"context"
+	"fmt"
 	"testing"
 
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
-	"github.com/stretchr/testify/require"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/suite"
 
 	"github.com/clyso/chorus/pkg/entity"
+	"github.com/clyso/chorus/test/env"
+	"github.com/clyso/chorus/test/gen"
 )
 
-var _ = Describe("Diff stores", func() {
+const (
+	diffStoreRedis       = "miniredis-diff"
+	diffIDAlphabet       = "abcdefghijklmopqrspuvwxyz/."
+	diffMinStringLength  = 0
+	diffMaxStringLength  = 10
+	diffMinKeyCount      = 1
+	diffMaxKeyCount      = 100
+	diffMinSize          = 0
+	diffMaxSize          = 10000
+	diffMinLocationCount = 2
+	diffMaxLocationCount = 10
 
-	const (
-		CMinSize = 0
-		CMaxSize = 10000
+	diffMainStorage       = "main"
+	diffSecondaryStorage  = "f1"
+	diffSourceBucket      = "src-cb-test"
+	diffDestinationBucket = "dst-cb-test"
+	diffSharedBucket      = "restart1"
+)
 
-		CMinStringLength = 0
-		CMaxStringLength = 10
+type diffStoreSuite struct {
+	suite.Suite
+	client *redis.Client
+}
 
-		CMinKeyCount = 1
-		CMaxKeyCount = 100
+func TestDiffStoreSuite(t *testing.T) {
+	suite.Run(t, new(diffStoreSuite))
+}
 
-		CMinLocationCount = 2
-		CMaxLocationCount = 10
-
-		CGenAlphabet = "abcdefghijklmopqrspuvwxyz/."
-	)
-
-	AfterEach(func() {
-		ctx := context.WithoutCancel(testCtx)
-
-		err := testRedisClient.FlushAll(ctx).Err()
-		Expect(err).NotTo(HaveOccurred())
+func (s *diffStoreSuite) SetupSuite() {
+	r := s.Require()
+	t := s.T()
+	fixture, err := env.NewTestEnvironment(t.Context(), map[string]env.ComponentCreationConfig{
+		diffStoreRedis: env.AsMiniRedis(),
 	})
-
-	It("Should remove all matching records", func() {
-		ctx := context.WithoutCancel(testCtx)
-
-		store := NewDiffSetStore(testRedisClient)
-
-		locationCount := testRnd.Int64InRange(CMinLocationCount, CMaxLocationCount)
-		locations := make([]entity.DiffLocation, 0, locationCount)
-		for i := int64(0); i < locationCount; i++ {
-			storage := testRnd.VarLengthStringFromAlphabet(CGenAlphabet, CMinStringLength, CMaxStringLength)
-			bucket := testRnd.VarLengthStringFromAlphabet(CGenAlphabet, CMinStringLength, CMaxStringLength)
-			locations = append(locations, entity.NewDiffLocation(storage, bucket))
-		}
-		diffID := entity.NewDiffID(locations...)
-
-		keyCount := testRnd.Int64InRange(CMinKeyCount, CMaxKeyCount)
-		ids := make([]entity.DiffSetID, 0, keyCount)
-		for i := int64(0); i < keyCount; i++ {
-			object := testRnd.VarLengthStringFromAlphabet(CGenAlphabet, CMinStringLength, CMaxStringLength)
-			etag := testRnd.VarLengthStringFromAlphabet(CGenAlphabet, CMinStringLength, CMaxStringLength)
-			size := uint64(testRnd.Int64InRange(CMinSize, CMaxSize))
-			ids = append(ids, entity.NewEtagDiffSetID(diffID, object, size, etag))
-		}
-
-		for i := 0; i < int(locationCount)-1; i++ {
-			location := locations[i]
-			for _, key := range ids {
-				err := store.Add(ctx, key, entity.NewDiffSetEntry(location, false), uint8(locationCount))
-				Expect(err).NotTo(HaveOccurred())
-			}
-		}
-
-		keys, err := testRedisClient.Keys(ctx, "*").Result()
-		Expect(err).NotTo(HaveOccurred())
-		Expect(keys).To(HaveLen(int(keyCount)))
-
-		lastLocation := locations[locationCount-1]
-		for idx, key := range ids {
-			err := store.Add(ctx, key, entity.NewDiffSetEntry(lastLocation, false), uint8(locationCount))
-			Expect(err).NotTo(HaveOccurred())
-			keys, err := testRedisClient.Keys(ctx, "*").Result()
-			Expect(keys).To(HaveLen(int(keyCount) - idx - 1))
-		}
+	r.NoError(err)
+	access, err := fixture.GetMiniRedisAccessConfig(diffStoreRedis)
+	r.NoError(err)
+	s.client = redis.NewClient(&redis.Options{
+		Addr:     fmt.Sprintf("%s:%d", access.Host, access.Port),
+		Password: access.Password,
 	})
-})
+	t.Cleanup(func() { r.NoError(s.client.Close()) })
+}
 
-func TestDiffObjectIDToTokensConverter(t *testing.T) {
-	tests := []struct {
-		name string
-		id   entity.DiffObjectID
-	}{
-		{
-			name: "same storage different buckets",
-			id: entity.NewDiffObjectID(entity.NewDiffID(
-				entity.NewDiffLocation("main", "src-cb-test"),
-				entity.NewDiffLocation("main", "dst-cb-test"),
-			), "main", "src-cb-test", ""),
-		},
-		{
-			name: "prefix set",
-			id: entity.NewDiffObjectID(entity.NewDiffID(
-				entity.NewDiffLocation("f1", "restart1"),
-				entity.NewDiffLocation("main", "restart1"),
-			), "main", "restart1", "photo/"),
-		},
+func (s *diffStoreSuite) SetupTest() {
+	r := s.Require()
+	r.NoError(s.client.FlushDB(s.T().Context()).Err())
+}
+
+func (s *diffStoreSuite) TestDiffSetRemovesMatchingRecords() {
+	r := s.Require()
+	t := s.T()
+	ctx := t.Context()
+	seed, err := gen.TestSeed()
+	r.NoError(err)
+	t.Logf("replay with -seed=%d", seed)
+	rnd := gen.NewRnd(seed)
+	store := NewDiffSetStore(s.client)
+	locationCount := rnd.Int64InRange(diffMinLocationCount, diffMaxLocationCount)
+	locations := make([]entity.DiffLocation, 0, locationCount)
+	for i := range locationCount {
+		storage := fmt.Sprintf("%d-%s", i, rnd.VarLengthStringFromAlphabet(diffIDAlphabet, diffMinStringLength, diffMaxStringLength))
+		bucket := rnd.VarLengthStringFromAlphabet(diffIDAlphabet, diffMinStringLength, diffMaxStringLength)
+		locations = append(locations, entity.NewDiffLocation(storage, bucket))
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := require.New(t)
-			got, err := DiffObjectIDToTokensConverter(tt.id)
+	diffID := entity.NewDiffID(locations...)
+
+	keyCount := rnd.Int64InRange(diffMinKeyCount, diffMaxKeyCount)
+	ids := make([]entity.DiffSetID, 0, keyCount)
+	for i := range keyCount {
+		object := fmt.Sprintf("%d-%s", i, rnd.VarLengthStringFromAlphabet(diffIDAlphabet, diffMinStringLength, diffMaxStringLength))
+		etag := rnd.VarLengthStringFromAlphabet(diffIDAlphabet, diffMinStringLength, diffMaxStringLength)
+		size := uint64(rnd.Int64InRange(diffMinSize, diffMaxSize))
+		ids = append(ids, entity.NewEtagDiffSetID(diffID, object, size, etag))
+	}
+
+	for _, location := range locations[:locationCount-1] {
+		for _, key := range ids {
+			err := store.Add(ctx, key, entity.NewDiffSetEntry(location, false), uint8(locationCount))
 			r.NoError(err)
-			gotID, err := TokensToDiffObjectIDConverter(got)
-			r.NoError(err)
-			r.EqualValues(tt.id, gotID)
-		})
+		}
+	}
+
+	keys, err := s.client.Keys(ctx, "*").Result()
+	r.NoError(err)
+	r.Len(keys, int(keyCount))
+
+	lastLocation := locations[locationCount-1]
+	for idx, key := range ids {
+		err := store.Add(ctx, key, entity.NewDiffSetEntry(lastLocation, false), uint8(locationCount))
+		r.NoError(err)
+		keys, err := s.client.Keys(ctx, "*").Result()
+		r.NoError(err)
+		r.Len(keys, int(keyCount)-idx-1)
 	}
 }
 
-func TestDiffObjectIDDistinguishesBucketsOnSameStorage(t *testing.T) {
-	r := require.New(t)
+func (s *diffStoreSuite) TestDiffObjectIDRoundTripsWithDifferentBucketsOnSameStorage() {
+	r := s.Require()
 	diffID := entity.NewDiffID(
-		entity.NewDiffLocation("main", "src-cb-test"),
-		entity.NewDiffLocation("main", "dst-cb-test"),
+		entity.NewDiffLocation(diffMainStorage, diffSourceBucket),
+		entity.NewDiffLocation(diffMainStorage, diffDestinationBucket),
 	)
-	src, err := DiffObjectIDToTokensConverter(entity.NewDiffObjectID(diffID, "main", "src-cb-test", ""))
+	id := entity.NewDiffObjectID(diffID, diffMainStorage, diffSourceBucket, "")
+	tokens, err := DiffObjectIDToTokensConverter(id)
 	r.NoError(err)
-	dst, err := DiffObjectIDToTokensConverter(entity.NewDiffObjectID(diffID, "main", "dst-cb-test", ""))
+	decoded, err := TokensToDiffObjectIDConverter(tokens)
+	r.NoError(err)
+	r.Equal(id, decoded)
+}
+
+func (s *diffStoreSuite) TestDiffObjectIDRoundTripsWithPrefix() {
+	r := s.Require()
+	diffID := entity.NewDiffID(
+		entity.NewDiffLocation(diffSecondaryStorage, diffSharedBucket),
+		entity.NewDiffLocation(diffMainStorage, diffSharedBucket),
+	)
+	id := entity.NewDiffObjectID(diffID, diffMainStorage, diffSharedBucket, "photo/")
+	tokens, err := DiffObjectIDToTokensConverter(id)
+	r.NoError(err)
+	decoded, err := TokensToDiffObjectIDConverter(tokens)
+	r.NoError(err)
+	r.Equal(id, decoded)
+}
+
+func (s *diffStoreSuite) TestDiffObjectIDDistinguishesBucketsOnSameStorage() {
+	r := s.Require()
+	diffID := entity.NewDiffID(
+		entity.NewDiffLocation(diffMainStorage, diffSourceBucket),
+		entity.NewDiffLocation(diffMainStorage, diffDestinationBucket),
+	)
+	src, err := DiffObjectIDToTokensConverter(entity.NewDiffObjectID(diffID, diffMainStorage, diffSourceBucket, ""))
+	r.NoError(err)
+	dst, err := DiffObjectIDToTokensConverter(entity.NewDiffObjectID(diffID, diffMainStorage, diffDestinationBucket, ""))
 	r.NoError(err)
 	r.NotEqual(src, dst, "locations on the same storage must not share a listing cursor")
 }
 
-func TestDiffIDToTokensConverter(t *testing.T) {
-	type args struct {
-	}
-	tests := []struct {
-		name    string
-		id      entity.DiffID
-		wantErr bool
-	}{
-		{
-			name: "buffer error case",
-			id: entity.DiffID{
-				Locations: []entity.DiffLocation{
-					{Storage: "f1", Bucket: "restart1"},
-					{Storage: "main", Bucket: "restart1"},
-				},
-			},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := require.New(t)
-			got, err := DiffIDToTokensConverter(tt.id)
-			if tt.wantErr {
-				r.Error(err)
-				return
-			}
-			r.NoError(err)
-			gotID, err := TokensToDiffIDConverter(got)
-			r.NoError(err)
-			r.EqualValues(tt.id, gotID)
-		})
-	}
+func (s *diffStoreSuite) TestDiffIDRoundTripsWithSameBucketOnDifferentStorages() {
+	r := s.Require()
+	id := entity.NewDiffID(
+		entity.NewDiffLocation(diffSecondaryStorage, diffSharedBucket),
+		entity.NewDiffLocation(diffMainStorage, diffSharedBucket),
+	)
+	tokens, err := DiffIDToTokensConverter(id)
+	r.NoError(err)
+	decoded, err := TokensToDiffIDConverter(tokens)
+	r.NoError(err)
+	r.Equal(id, decoded)
+}
+
+func (s *diffStoreSuite) TestDiffIDStoreGetPropagatesRedisError() {
+	r := s.Require()
+	ctx := s.T().Context()
+	client := s.client
+	ids := NewDiffIDStore(client)
+	key, err := ids.MakeKey(struct{}{})
+	r.NoError(err)
+	r.NoError(client.Set(ctx, key, "invalid set value", 0).Err())
+	_, err = ids.Get(ctx, struct{}{})
+	r.ErrorContains(err, "WRONGTYPE")
 }

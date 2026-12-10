@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"testing"
 	"time"
@@ -14,14 +15,17 @@ import (
 	"github.com/clyso/chorus/pkg/config"
 	chorusctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
+	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/metrics"
 	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/s3client"
+	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/swift"
 	"github.com/clyso/chorus/pkg/trace"
+	"github.com/clyso/chorus/pkg/util"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/service/worker"
 	"github.com/clyso/chorus/test/app"
@@ -64,6 +68,10 @@ const (
 	CSyncUserKey = "syncuser"
 
 	CKeystoneUrlTemplate = "http://%s:%d/v3"
+
+	purgeResultCount = 10_000
+	purgePageSize    = 100
+	purgeCursor      = "continuation"
 )
 
 var (
@@ -527,14 +535,14 @@ func newWorkerConfig(objStoreConfig *objstore.Config, redisConfig *config.Redis,
 }
 
 var _ = BeforeSuite(func() {
-	var rnd *gen.Rnd
-
-	if gen.CUseTestGenSeed {
-		rnd = gen.NewRnd(gen.CTestGenSeed)
-	} else {
-		rnd = gen.NewRnd(GinkgoRandomSeed())
+	orderSeed := GinkgoRandomSeed()
+	seed, err := gen.TestSeedWithDefault(orderSeed)
+	Expect(err).NotTo(HaveOccurred())
+	if seed != orderSeed {
+		AddReportEntry("Fixture seed", fmt.Sprintf("-seed=%d", seed))
 	}
 
+	rnd := gen.NewRnd(seed)
 	objGen := gen.NewCommonObjectGenerator(
 		gen.WithVersioned(),
 		gen.WithVersionRange(2, 10),
@@ -574,6 +582,7 @@ var _ = Describe("Diff scenarious", Ordered, func() {
 		var cancelFunc context.CancelFunc
 		var diffClient pb.DiffClient
 		var chorusClient pb.ChorusClient
+		var redisConfig *config.Redis
 		var storeClient objstore.Common
 		var contentFiller gen.ContentFiller
 
@@ -600,6 +609,7 @@ var _ = Describe("Diff scenarious", Ordered, func() {
 			}
 			Expect(err).NotTo(HaveOccurred())
 			Expect(testDependencies).NotTo(BeNil())
+			redisConfig = testDependencies.RedisConfig
 			storeClient = testDependencies.ObjStoreClient
 			contentFiller = testDependencies.Filler
 
@@ -1334,7 +1344,7 @@ var _ = Describe("Diff scenarious", Ordered, func() {
 				Expect(err).NotTo(HaveOccurred())
 			})
 
-			It("Should succeed", func() {
+			It("Should succeed and purge a large report", func() {
 				checkRequest := &pb.StartDiffCheckRequest{
 					Locations: locations,
 					User:      CSyncUserKey,
@@ -1368,6 +1378,97 @@ var _ = Describe("Diff scenarious", Ordered, func() {
 					SourceIndex: 0,
 				})
 				Expect(err).To(HaveOccurred())
+
+				By("seeding a large completed report")
+				configDB := util.NewRedis(redisConfig, redisConfig.ConfigDB)
+				defer func() { Expect(configDB.Close()).To(Succeed()) }()
+
+				source := entity.NewDiffLocation(locations[0].Storage, locations[0].Bucket)
+				target := entity.NewDiffLocation(locations[1].Storage, locations[1].Bucket)
+				id := entity.NewDiffID(source, target)
+
+				sets := store.NewDiffSetStore(configDB)
+				entry := entity.NewVersionedDiffSetEntry(source, "purge-version")
+				storageCount := uint8(len(id.Locations))
+				exec := sets.GroupExecutor()
+				queued := sets.WithExecutor(exec)
+				for i := range purgeResultCount {
+					result := entity.NewVersionedNameDiffSetID(id, "purge:object/"+strconv.Itoa(i), 0)
+					queued.AddOp(ctx, result, entry, storageCount)
+				}
+				Expect(exec.Exec(ctx)).To(Succeed())
+				tokens, err := store.DiffIDToTokensConverter(id)
+				Expect(err).NotTo(HaveOccurred())
+				keys, err := configDB.Keys(ctx, sets.MakeWildcardSelector(tokens...)).Result()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(keys).To(HaveLen(purgeResultCount))
+
+				cursors := store.NewDiffListStateStore(configDB)
+				cursor := entity.NewDiffObjectID(id, source.Storage, source.Bucket, "purge/")
+				Expect(cursors.Set(ctx, cursor, purgeCursor)).To(Succeed())
+				// Historical listing cursors omit the bucket field.
+				legacyCursor := "cc:listed:" + tokens[0] + ":" + source.Storage + ":purge/"
+				Expect(configDB.Set(ctx, legacyCursor, purgeCursor, 0).Err()).To(Succeed())
+				fix := entity.NewDiffFixID(id, target.Storage)
+				copies := store.NewDiffFixCopySetStore(configDB)
+				_, err = copies.Add(ctx, fix, entity.NewDiffFixCopyObject("copy", false))
+				Expect(err).NotTo(HaveOccurred())
+				removes := store.NewDiffFixRemoveSetStore(configDB)
+				_, err = removes.Add(ctx, fix, "remove")
+				Expect(err).NotTo(HaveOccurred())
+
+				neighbor := entity.NewDiffID(source, entity.NewDiffLocation(target.Storage, source.Bucket))
+				neighborObject := entity.NewVersionedNameDiffSetID(neighbor, "purge:"+tokens[0]+":object", 0)
+				Expect(sets.Add(ctx, neighborObject, entry, storageCount)).To(Succeed())
+				defer func() {
+					_, err := sets.Drop(ctx, neighborObject)
+					Expect(err).NotTo(HaveOccurred())
+				}()
+
+				By("purging the report and checking what remains")
+				reportRequest := &pb.DiffCheckRequest{Locations: locations}
+				_, err = diffClient.DeleteReport(ctx, reportRequest)
+				Expect(err).NotTo(HaveOccurred())
+
+				member, err := store.NewDiffIDStore(configDB).IsMember(ctx, struct{}{}, id)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(member).To(BeFalse())
+				_, err = store.NewDiffSettingsStore(configDB).Get(ctx, id)
+				Expect(err).To(MatchError(dom.ErrNotFound))
+				hasResults, err := sets.HasIDs(ctx, tokens...)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(hasResults).To(BeFalse())
+				_, err = cursors.Get(ctx, cursor)
+				Expect(err).To(MatchError(dom.ErrNotFound))
+				exists, err := configDB.Exists(ctx, legacyCursor).Result()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(exists).To(BeZero())
+				copyEntries, err := copies.Get(ctx, fix)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(copyEntries).To(BeEmpty())
+				removals, err := removes.Get(ctx, fix)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(removals).To(BeEmpty())
+				neighborEntries, err := sets.Get(ctx, neighborObject)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(neighborEntries).To(Equal([]entity.DiffSetEntry{entry}))
+
+				By("repeating the purge and starting another check for the same locations")
+				_, err = diffClient.DeleteReport(ctx, reportRequest)
+				Expect(err).NotTo(HaveOccurred())
+				_, err = diffClient.Start(ctx, checkRequest)
+				Expect(err).NotTo(HaveOccurred())
+				Eventually(func(g Gomega) {
+					report, err := diffClient.GetReport(ctx, reportRequest)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(report.GetCheck().GetReady()).To(BeTrue())
+				}, time.Minute, 100*time.Millisecond).Should(Succeed())
+				page, err := diffClient.GetReportEntries(ctx, &pb.GetDiffCheckReportEntriesRequest{
+					Locations: locations,
+					PageSize:  purgePageSize,
+				})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(page.Entries).To(BeEmpty())
 			})
 
 			It("Should succeed, check only sizes", func() {

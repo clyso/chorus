@@ -73,18 +73,21 @@ func TestEnv(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
-	ctx, cancelFunc := context.WithCancel(context.Background())
+	testCtx, testCtxCancelFunc = context.WithCancel(context.Background())
+
+	orderSeed := GinkgoRandomSeed()
+	seed, err := gen.TestSeedWithDefault(orderSeed)
+	Expect(err).NotTo(HaveOccurred())
+	if seed != orderSeed {
+		AddReportEntry("Fixture seed", fmt.Sprintf("-seed=%d", seed))
+	}
 
 	objGen := gen.NewCommonObjectGenerator(
 		gen.WithVersioned(),
 	)
 	genOpts := []gen.TreeGeneratorOption[*gen.GeneratedObject]{
 		gen.WithObjectGenerator[*gen.GeneratedObject](objGen),
-	}
-	if gen.CUseTestGenSeed {
-		genOpts = append(genOpts, gen.WithRandomSeed[*gen.GeneratedObject](gen.CTestGenSeed))
-	} else {
-		genOpts = append(genOpts, gen.WithRandomSeed[*gen.GeneratedObject](GinkgoRandomSeed()))
+		gen.WithRandomSeed[*gen.GeneratedObject](seed),
 	}
 	treeGen, err := gen.NewTreeGenerator(genOpts...)
 	Expect(err).NotTo(HaveOccurred())
@@ -92,8 +95,6 @@ var _ = BeforeSuite(func() {
 	tree, err := treeGen.Generate()
 	Expect(err).NotTo(HaveOccurred())
 
-	testCtx = ctx
-	testCtxCancelFunc = cancelFunc
 	testTree = tree
 })
 

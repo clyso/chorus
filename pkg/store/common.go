@@ -27,23 +27,26 @@ import (
 const (
 	CKeyPartsDelimiter = ":"
 	CWildcardSelector  = "*"
+
+	unlinkScanCountHint = 100
+	unlinkBatchSize     = 100
 )
 
 var (
 	luaUnlinkKeys = redis.NewScript(`local cursor = "0"
-local keys = {}
+local scanCountHint = ARGV[1]
+local batchSize = tonumber(ARGV[2])
+local affected = 0
 repeat
-	local result = redis.call("SCAN", cursor, "MATCH", KEYS[1], "COUNT", 100)
+	local result = redis.call("SCAN", cursor, "MATCH", KEYS[1], "COUNT", scanCountHint)
 	cursor = result[1]
 	local page = result[2]
-	for _, key in ipairs(page) do
-		table.insert(keys, key)
+	for first = 1, #page, batchSize do
+		local last = math.min(first + batchSize - 1, #page)
+		affected = affected + redis.call("UNLINK", unpack(page, first, last))
 	end
 until cursor == "0"
-if #keys > 0 then
-	return redis.call('UNLINK', unpack(keys))
-end
-return 0`)
+return affected`)
 
 	luaHasKeys = redis.NewScript(`local cursor = "0"
 local count = 0
@@ -344,7 +347,7 @@ func (r *RedisIDCommonStore[ID]) HasIDs(ctx context.Context, keyParts ...string)
 func (r *RedisIDCommonStore[ID]) DropIDsOp(ctx context.Context, keyParts ...string) OperationResult[uint64] {
 	selector := r.MakeWildcardSelector(keyParts...)
 
-	cmd := luaUnlinkKeys.Eval(ctx, r.client, []string{selector})
+	cmd := luaUnlinkKeys.Eval(ctx, r.client, []string{selector}, unlinkScanCountHint, unlinkBatchSize)
 
 	collectFunc := func() (uint64, error) {
 		affected, err := cmd.Uint64()
