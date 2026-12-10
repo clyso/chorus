@@ -32,7 +32,8 @@ import (
 var diffPurgeCmd = &cobra.Command{
 	Use:   "purge",
 	Short: "delete result of diff check",
-	Long: `Remove all stored data related to diff check.
+	Long: `Remove the saved diff report using the original storage and bucket names,
+including storages that have been removed from the configuration.
 
 Example:
 chorctl diff purge oldstorage:bucket newstorage:altbucket`,
@@ -62,7 +63,7 @@ chorctl diff purge oldstorage:bucket newstorage:altbucket`,
 		client := pb.NewDiffClient(conn)
 		_, err = client.DeleteReport(ctx, &pb.DiffCheckRequest{Locations: locations})
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to delete diff check", args)
+			api.PrintGrpcError(fmt.Errorf("unable to purge diff report for %s: %w", strings.Join(args, " "), err))
 		} else {
 			fmt.Println("Diff check", args, "deleted.")
 		}

@@ -18,6 +18,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -34,14 +35,21 @@ var (
 )
 
 var diffFixCmd = &cobra.Command{
-	Use:   "fix",
+	Use:   "fix --source storage:bucket target:bucket [target:bucket...]",
 	Short: "start diff fix",
-	Long: `Start diff fix to resolve inconsistencies.
+	Long: `Fix reported inconsistencies using the storage user saved by diff check.
+Pass the source once with --source, followed by the other locations in the check.
 
 Example:
 # Fix bucket contents, while using storage1 storage as a source of truth
 chorctl diff fix --source storage1:bucket1 storage2:bucket2 `,
 	Args: cobra.MinimumNArgs(1),
+	PreRunE: func(cmd *cobra.Command, _ []string) error {
+		if cmd.Flags().Changed("user") {
+			return errors.New("omit --user because diff fix uses the user saved by diff check")
+		}
+		return nil
+	},
 	Run: func(cmd *cobra.Command, args []string) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -82,7 +90,7 @@ chorctl diff fix --source storage1:bucket1 storage2:bucket2 `,
 
 		client := pb.NewDiffClient(conn)
 		if _, err = client.Fix(ctx, request); err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to start diff fix")
+			api.PrintGrpcError(fmt.Errorf("unable to start diff fix for %s %s: %w", sourceStorageBucket, strings.Join(args, " "), err))
 		}
 		fmt.Println("Diff fix has been created.")
 	},
@@ -90,6 +98,11 @@ chorctl diff fix --source storage1:bucket1 storage2:bucket2 `,
 
 func init() {
 	diffCmd.AddCommand(diffFixCmd)
+	// Shadow the inherited option so hiding it only affects fix.
+	diffFixCmd.Flags().StringP("user", "u", "", "storage user")
+	if err := diffFixCmd.Flags().MarkHidden("user"); err != nil {
+		logrus.WithError(err).Fatal()
+	}
 	diffFixCmd.Flags().StringVarP(&sourceStorageBucket, "source", "s", "", "source storage and bucket")
 	if err := diffFixCmd.MarkFlagRequired("source"); err != nil {
 		logrus.WithError(err).Fatal()
