@@ -190,6 +190,12 @@ func DiffRow(in *pb.DiffCheck) string {
 }
 
 func diffStatusAndStats(in *pb.DiffCheck) (string, string) {
+	// List keeps the locations and leaves status fields at their defaults when
+	// the saved settings or check queue cannot be found.
+	if !in.Ready && in.Queued == 0 {
+		return "unavailable", "-"
+	}
+
 	// display check status if fix not started or if consistent
 	// display fix status otherwise
 	var status string

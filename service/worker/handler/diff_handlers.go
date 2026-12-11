@@ -33,6 +33,8 @@ import (
 	"github.com/clyso/chorus/pkg/tasks"
 )
 
+const diffAlreadyExistsFormat = "%w: diff for this set of storage locations already exists"
+
 type DiffCtrl struct {
 	diffSvc  *DiffSvc
 	queueSvc tasks.QueueService
@@ -416,17 +418,52 @@ func (r *DiffSvc) DeleteDiff(ctx context.Context, id entity.DiffID) error {
 }
 
 func (r *DiffSvc) RegisterDiff(ctx context.Context, id entity.DiffID, settings entity.DiffSettings) error {
-	affected, err := r.idStore.Add(ctx, struct{}{}, id)
+	_, settingsErr := r.settingsStore.Get(ctx, id)
+	if settingsErr != nil && !errors.Is(settingsErr, dom.ErrNotFound) {
+		return fmt.Errorf("unable to get diff settings: %w", settingsErr)
+	}
+	registered, err := r.idStore.IsMember(ctx, struct{}{}, id)
 	if err != nil {
-		return fmt.Errorf("unable to check if diff id exists: %w", err)
+		return fmt.Errorf("unable to check diff registration: %w", err)
+	}
+	if registered {
+		return fmt.Errorf(diffAlreadyExistsFormat, dom.ErrAlreadyExists)
+	}
+	if settingsErr == nil {
+		return fmt.Errorf("%w: diff settings exist without a registered id", dom.ErrInternal)
+	}
+
+	// A queue can outlive its registration and the root task.
+	_, err = r.queueSvc.Stats(ctx, tasks.DiffQueue(id))
+	if err == nil {
+		// Another Start may have registered and enqueued after the first read.
+		registered, err := r.idStore.IsMember(ctx, struct{}{}, id)
+		if err != nil {
+			return fmt.Errorf("unable to check diff registration: %w", err)
+		}
+		if registered {
+			return fmt.Errorf(diffAlreadyExistsFormat, dom.ErrAlreadyExists)
+		}
+		return fmt.Errorf("%w: a diff queue already exists for these buckets", dom.ErrInternal)
+	}
+	if !errors.Is(err, dom.ErrNotFound) {
+		return fmt.Errorf("unable to get diff queue stats: %w", err)
+	}
+
+	exec := r.idStore.TxExecutor()
+	add := r.idStore.WithExecutor(exec).AddOp(ctx, struct{}{}, id)
+	save := r.settingsStore.WithExecutor(exec).SetIfNotExistsOp(ctx, id, settings)
+	if err := exec.Exec(ctx); err != nil {
+		return fmt.Errorf("unable to save diff registration: %w", err)
+	}
+	affected, err := add.Get()
+	if err != nil {
+		return fmt.Errorf("unable to add diff id: %w", err)
 	}
 	if affected != 1 {
-		return fmt.Errorf("%w: diff for this set of storage locations already exists", dom.ErrAlreadyExists)
+		return fmt.Errorf(diffAlreadyExistsFormat, dom.ErrAlreadyExists)
 	}
-	if err := r.settingsStore.Set(ctx, id, settings); err != nil {
-		return fmt.Errorf("unable to save diff settings: %w", err)
-	}
-	return nil
+	return save.Get()
 }
 
 func (r *DiffSvc) GetDiffList(ctx context.Context) ([]entity.DiffStatus, error) {
@@ -441,6 +478,17 @@ func (r *DiffSvc) GetDiffList(ctx context.Context) ([]entity.DiffStatus, error) 
 	statuses := make([]entity.DiffStatus, 0, len(ids))
 	for _, id := range ids {
 		status, err := r.GetDiffStatus(ctx, id)
+		if errors.Is(err, dom.ErrNotFound) {
+			// A purge may have removed the registration since the ID was listed.
+			registered, err := r.idStore.IsMember(ctx, struct{}{}, id)
+			if err != nil {
+				return nil, fmt.Errorf("unable to check diff registration: %w", err)
+			}
+			if registered {
+				statuses = append(statuses, entity.DiffStatus{Locations: id.Locations})
+			}
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("unable to get diff status: %w", err)
 		}
@@ -455,13 +503,16 @@ func (r *DiffSvc) GetDiffStatus(ctx context.Context, id entity.DiffID) (entity.D
 
 	settings, err := r.settingsStore.Get(ctx, id)
 	if errors.Is(err, dom.ErrNotFound) {
-		return entity.DiffStatus{}, fmt.Errorf("no saved diff report: %w", err)
+		return entity.DiffStatus{}, fmt.Errorf("no saved diff report: diff settings are missing: %w", dom.ErrNotFound)
 	}
 	if err != nil {
 		return entity.DiffStatus{}, fmt.Errorf("unable to get diff settings: %w", err)
 	}
 
 	diffQueueStats, err := r.queueSvc.Stats(ctx, diffQueue)
+	if errors.Is(err, dom.ErrNotFound) {
+		return entity.DiffStatus{}, fmt.Errorf("no saved diff report: diff check queue is missing: %w", dom.ErrNotFound)
+	}
 	if err != nil {
 		return entity.DiffStatus{}, fmt.Errorf("unable to get diff queue stats: %w", err)
 	}
