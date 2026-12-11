@@ -235,10 +235,12 @@ export const useChorusDiffReportsStore = defineStore('chorusDiffReport', () => {
   async function getDiffReports() {
     const res = await ChorusService.getDiffReports();
 
-    state.reports = (res.checks ?? []).map((report) => ({
-      ...report,
-      idStr: DiffReportsHelper.getDiffReportId(report.locations),
-    }));
+    state.reports = (res.checks ?? [])
+      .filter((report) => report.ready || report.queued !== '0')
+      .map((report) => ({
+        ...report,
+        idStr: DiffReportsHelper.getDiffReportId(report.locations),
+      }));
   }
 
   async function startPolling() {

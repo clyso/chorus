@@ -21,6 +21,7 @@ import (
 	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/users"
 	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/containers"
 	"github.com/gophercloud/gophercloud/v2/pagination"
+	"github.com/hibiken/asynq"
 	"github.com/minio/madmin-go/v4"
 	"github.com/minio/minio-go/v7"
 	mcredentials "github.com/minio/minio-go/v7/pkg/credentials"
@@ -34,6 +35,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/clyso/chorus/pkg/api"
@@ -49,6 +51,7 @@ import (
 	"github.com/clyso/chorus/pkg/s3client"
 	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/swift"
+	"github.com/clyso/chorus/pkg/tasks"
 	"github.com/clyso/chorus/pkg/trace"
 	"github.com/clyso/chorus/pkg/util"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
@@ -93,6 +96,26 @@ const (
 	mixedVersionPrefix  = "mixed-history/"
 	mixedOverwrittenKey = mixedVersionPrefix + "overwritten"
 	mixedDeletedKey     = mixedVersionPrefix + "deleted"
+
+	sourceOnlyKey          = "source-only"
+	sourceOnlyContents     = "a"
+	neighborBucketSuffix   = "-neighbor"
+	missingSettingsReason  = "diff settings are missing"
+	missingQueueReason     = "diff check queue is missing"
+	noSavedReportReason    = "no saved diff report"
+	diffSourceBucketFormat = "diff-%08x-source"
+	diffTargetBucketFormat = "diff-%08x-target"
+
+	redisDefaultUser = "default"
+	redisDenySet     = "-set"
+	redisAllowSet    = "+set"
+	redisListValue   = "wrong-type"
+
+	differentETagKey   = "filewithdiffetag"
+	etagSourceContents = "\x01\x02\x03\x04"
+	etagTargetContents = "\x05\x06\x07\x08"
+	etagSourceSize     = uint64(len(etagSourceContents))
+	etagTargetSize     = uint64(len(etagTargetContents))
 )
 
 type TestDependencies struct {
@@ -632,6 +655,14 @@ func (s *diffSuite) SetupTest() {
 	s.picker = gen.NewTreeRandomElementPicker(s.tree, s.rnd)
 }
 
+func (s *diffSuite) testLocations() []*pb.MigrateLocation {
+	bucketID := crc32.ChecksumIEEE([]byte(path.Base(s.T().Name())))
+	return []*pb.MigrateLocation{
+		{Storage: CStorage1Key, Bucket: fmt.Sprintf(diffSourceBucketFormat, bucketID)},
+		{Storage: CStorage2Key, Bucket: fmt.Sprintf(diffTargetBucketFormat, bucketID)},
+	}
+}
+
 func (s *diffSuite) createBuckets(versioned bool) []*pb.MigrateLocation {
 	t := s.T()
 	t.Helper()
@@ -639,11 +670,7 @@ func (s *diffSuite) createBuckets(versioned bool) []*pb.MigrateLocation {
 	ctx := t.Context()
 
 	t.Logf("creating and filling source and destination buckets (versioned=%t)", versioned)
-	bucketID := crc32.ChecksumIEEE([]byte(path.Base(t.Name())))
-	locations := []*pb.MigrateLocation{
-		{Storage: CStorage1Key, Bucket: fmt.Sprintf("diff-%08x-source", bucketID)},
-		{Storage: CStorage2Key, Bucket: fmt.Sprintf("diff-%08x-target", bucketID)},
-	}
+	locations := s.testLocations()
 	for _, location := range locations {
 		r.NoError(s.storeClient.CreateBucket(ctx, location.Bucket))
 		if versioned {
@@ -653,13 +680,21 @@ func (s *diffSuite) createBuckets(versioned bool) []*pb.MigrateLocation {
 			r.NoError(s.filler.FillBucketWithLastVersions(ctx, location.Bucket))
 		}
 	}
+	s.purgeOnCleanup(locations)
+	return locations
+}
+
+func (s *diffSuite) purgeOnCleanup(locations []*pb.MigrateLocation) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
 	t.Cleanup(func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), diffWait)
 		defer cancel()
 		_, err := s.diffClient.DeleteReport(cleanupCtx, &pb.DiffCheckRequest{Locations: locations})
 		r.NoError(err)
 	})
-	return locations
 }
 
 func (s *diffSuite) waitForReport(locations []*pb.MigrateLocation, waitForFix bool) *pb.DiffCheck {
@@ -752,12 +787,13 @@ func (s *diffSuite) waitForObject(key string, want bool, buckets ...string) {
 	}, diffWait, diffPoll)
 }
 
-func (s *diffSuite) waitForSizes(locations []*pb.MigrateLocation, key string, sourceSize, targetSize uint64) {
+func (s *diffSuite) waitForSizes(locations []*pb.MigrateLocation, key string, sourceSize, targetSize uint64) [2]*objstore.CommonObjectInfo {
 	t := s.T()
 	t.Helper()
 	r := s.Require()
 	ctx := t.Context()
 
+	var observed [2]*objstore.CommonObjectInfo
 	r.EventuallyWithT(func(c *assert.CollectT) {
 		r := require.New(c)
 		for i, want := range []uint64{sourceSize, targetSize} {
@@ -765,8 +801,55 @@ func (s *diffSuite) waitForSizes(locations []*pb.MigrateLocation, key string, so
 			info, err := s.storeClient.ObjectInfo(ctx, bucket, key)
 			r.NoError(err)
 			r.Equal(want, info.Size, "size of %s/%s", bucket, key)
+			observed[i] = info
 		}
 	}, diffWait, diffPoll)
+	return observed
+}
+
+func (s *diffSuite) checkDifferentETags(locations []*pb.MigrateLocation, key string, versioned bool) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+
+	type row struct {
+		location  entity.DiffLocation
+		etag      string
+		versionID string
+	}
+	observed := s.waitForSizes(locations, key, etagSourceSize, etagSourceSize)
+	var expected []row
+	for i, location := range locations {
+		info := observed[i]
+		r.NotEmpty(info.Etag, "ETag of %s/%s", location.Bucket, key)
+		want := row{location: entity.NewDiffLocation(location.Storage, location.Bucket), etag: info.Etag}
+		if versioned {
+			r.NotEmpty(info.VersionID, "version of %s/%s", location.Bucket, key)
+			want.versionID = info.VersionID
+		}
+		expected = append(expected, want)
+	}
+	r.NotEqual(observed[0].Etag, observed[1].Etag)
+
+	t.Log("comparing the report rows with the metadata from each bucket")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.IgnoreEtags)
+	r.False(check.IgnoreSizes)
+	r.Equal(versioned, check.Versioned)
+
+	var actual []row
+	for _, entry := range s.reportEntries(locations, largeReportPageSize) {
+		r.Equal(key, entry.Object)
+		r.Len(entry.StorageEntries, 1)
+		member := entry.StorageEntries[0]
+		actual = append(actual, row{
+			location:  entity.NewDiffLocation(member.Storage, member.Bucket),
+			etag:      entry.Etag,
+			versionID: member.VersionId,
+		})
+	}
+	r.ElementsMatch(expected, actual)
 }
 
 func (s *diffSuite) removeVersion(bucket, key string, versionIndex int) {
@@ -837,6 +920,305 @@ func (s *diffSuite) TestPurgeRejectsMalformedLocations() {
 	}
 }
 
+func (s *diffSuite) TestUnregisteredDiffReport() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	t.Log("reading and rechecking locations without a registered comparison")
+	request := &pb.DiffCheckRequest{Locations: s.testLocations()}
+	_, err := s.diffClient.GetReport(ctx, request)
+	s.requireErrorReason(err, codes.NotFound, noSavedReportReason)
+	_, err = s.diffClient.Restart(ctx, request)
+	s.requireErrorReason(err, codes.NotFound, noSavedReportReason)
+	list, err := s.diffClient.List(ctx, &emptypb.Empty{})
+	r.NoError(err)
+	r.Empty(list.Checks)
+}
+
+func testDiffID(locations []*pb.MigrateLocation) entity.DiffID {
+	members := make([]entity.DiffLocation, len(locations))
+	for i, location := range locations {
+		members[i] = entity.NewDiffLocation(location.Storage, location.Bucket)
+	}
+	return entity.NewDiffID(members...)
+}
+
+func (s *diffSuite) TestStartWithRejectedSettingsWrite() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.testLocations()
+	s.purgeOnCleanup(locations)
+	for _, location := range locations {
+		r.NoError(s.storeClient.CreateBucket(ctx, location.Bucket))
+	}
+
+	configDB := util.NewRedis(s.redisConfig, s.redisConfig.ConfigDB)
+	t.Cleanup(func() { r.NoError(configDB.Close()) })
+	id := testDiffID(locations)
+	request := &pb.StartDiffCheckRequest{Locations: locations, User: CSyncUserKey, CheckOnlyLastVersions: true}
+
+	t.Log("rejecting the settings write during Start")
+	r.NoError(configDB.ACLSetUser(ctx, redisDefaultUser, redisDenySet).Err())
+	_, startErr := s.diffClient.Start(ctx, request)
+	r.NoError(configDB.ACLSetUser(ctx, redisDefaultUser, redisAllowSet).Err())
+	r.Equal(codes.Internal, status.Code(startErr))
+
+	t.Log("checking that neither record was saved")
+	registered, err := store.NewDiffIDStore(configDB).IsMember(ctx, struct{}{}, id)
+	r.NoError(err)
+	r.False(registered, "a rejected settings write left a registered diff ID")
+	_, err = store.NewDiffSettingsStore(configDB).Get(ctx, id)
+	r.ErrorIs(err, dom.ErrNotFound)
+
+	t.Log("starting the same comparison after restoring Redis permissions")
+	check := s.startCheck(locations, request)
+	r.True(check.Consistent)
+}
+
+func (s *diffSuite) TestStartRejectsOrphanedDiffQueue() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.testLocations()
+	s.purgeOnCleanup(locations)
+	for _, location := range locations {
+		r.NoError(s.storeClient.CreateBucket(ctx, location.Bucket))
+	}
+	id := testDiffID(locations)
+	queue := tasks.DiffQueue(id)
+	inspector := asynq.NewInspector(util.NewRedisAsynq(s.redisConfig, s.redisConfig.QueueDB))
+	t.Cleanup(func() { r.NoError(inspector.Close()) })
+	r.NoError(inspector.PauseQueue(queue))
+
+	t.Log("starting a check with its queue paused")
+	req := &pb.StartDiffCheckRequest{Locations: locations, User: CSyncUserKey, CheckOnlyLastVersions: true}
+	_, err := s.diffClient.Start(ctx, req)
+	r.NoError(err)
+	previous, err := inspector.ListPendingTasks(queue)
+	r.NoError(err)
+	r.Len(previous, 1)
+
+	t.Log("checking the list status while the root task is pending")
+	list, err := s.diffClient.List(ctx, &emptypb.Empty{})
+	r.NoError(err)
+	pendingCheck := &pb.DiffCheck{Locations: locations, Queued: 1}
+	r.True(slices.ContainsFunc(list.Checks, func(check *pb.DiffCheck) bool { return proto.Equal(pendingCheck, check) }),
+		"pending check missing from list %v", list.Checks)
+
+	t.Log("removing the registration while the root task is pending")
+	configDB := util.NewRedis(s.redisConfig, s.redisConfig.ConfigDB)
+	t.Cleanup(func() { r.NoError(configDB.Close()) })
+	ids := store.NewDiffIDStore(configDB)
+	settings := store.NewDiffSettingsStore(configDB)
+	_, err = ids.Remove(ctx, struct{}{}, id)
+	r.NoError(err)
+	_, err = settings.Drop(ctx, id)
+	r.NoError(err)
+
+	req.IgnoreSizes = true
+	reportRequest := &pb.DiffCheckRequest{Locations: locations}
+	requireStartRejected := func() {
+		t.Helper()
+		_, err := s.diffClient.Start(ctx, req)
+		r.Equal(codes.Internal, status.Code(err))
+		registered, err := ids.IsMember(ctx, struct{}{}, id)
+		r.NoError(err)
+		r.False(registered)
+		_, err = settings.Get(ctx, id)
+		r.ErrorIs(err, dom.ErrNotFound)
+		_, err = s.diffClient.GetReport(ctx, reportRequest)
+		r.Equal(codes.NotFound, status.Code(err))
+	}
+
+	t.Log("rejecting new settings while the old root is pending")
+	requireStartRejected()
+	pending, err := inspector.ListPendingTasks(queue)
+	r.NoError(err)
+	r.Len(pending, 1)
+	r.Equal(previous[0].Payload, pending[0].Payload)
+
+	t.Log("letting the original root and both list tasks finish before retrying Start")
+	expectedTaskCount := 1 + len(locations)
+	r.NoError(inspector.UnpauseQueue(queue))
+	r.EventuallyWithT(func(c *assert.CollectT) {
+		r := require.New(c)
+		info, err := inspector.GetQueueInfo(queue)
+		r.NoError(err)
+		r.Equal(expectedTaskCount, info.ProcessedTotal)
+		r.Zero(info.Size)
+	}, diffWait, diffPoll)
+	requireStartRejected()
+	info, err := inspector.GetQueueInfo(queue)
+	r.NoError(err)
+	r.Equal(expectedTaskCount, info.ProcessedTotal)
+	r.Zero(info.Size)
+
+	t.Log("purging the orphan queue and starting a fresh check with new settings")
+	_, err = s.diffClient.DeleteReport(ctx, reportRequest)
+	r.NoError(err)
+	_, err = inspector.GetQueueInfo(queue)
+	r.ErrorIs(err, asynq.ErrQueueNotFound)
+
+	check := s.startCheck(locations, req)
+	r.True(check.Consistent)
+	r.True(check.IgnoreSizes)
+}
+
+func (s *diffSuite) TestDiffSettingsReadError() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	t.Log("registering a comparison with a Redis list at its settings key")
+	locations := s.testLocations()
+	s.purgeOnCleanup(locations)
+	id := testDiffID(locations)
+	configDB := util.NewRedis(s.redisConfig, s.redisConfig.ConfigDB)
+	t.Cleanup(func() { r.NoError(configDB.Close()) })
+	_, err := store.NewDiffIDStore(configDB).Add(ctx, struct{}{}, id)
+	r.NoError(err)
+	key, err := store.NewDiffSettingsStore(configDB).MakeKey(id)
+	r.NoError(err)
+	r.NoError(configDB.RPush(ctx, key, redisListValue).Err())
+
+	t.Log("checking that List, report and recheck propagate the read failure")
+	_, err = s.diffClient.List(ctx, &emptypb.Empty{})
+	r.Equal(codes.Internal, status.Code(err))
+	reportRequest := &pb.DiffCheckRequest{Locations: locations}
+	_, err = s.diffClient.GetReport(ctx, reportRequest)
+	r.Equal(codes.Internal, status.Code(err))
+	_, err = s.diffClient.Restart(ctx, reportRequest)
+	r.Equal(codes.Internal, status.Code(err))
+}
+
+func (s *diffSuite) TestRegisteredDiffMissingSettings() {
+	s.checkIncompleteRegistration(nil, missingSettingsReason)
+}
+
+func (s *diffSuite) TestRegisteredDiffMissingCheckQueue() {
+	settings := entity.NewDiffSettings(CSyncUserKey, false, false, false)
+	s.checkIncompleteRegistration(&settings, missingQueueReason)
+}
+
+func (s *diffSuite) listWithNeighbor(header *pb.DiffCheck, row *pb.DiffCheckReportEntry) *pb.ListDiffChecksResponse {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	report, err := s.diffClient.GetReport(ctx, &pb.DiffCheckRequest{Locations: header.Locations})
+	r.NoError(err)
+	r.True(proto.Equal(header, report.Check), "neighbor header changed: %v", report.Check)
+	current := s.reportEntries(header.Locations, smallReportPageSize)
+	r.Len(current, 1)
+	r.True(proto.Equal(row, current[0]), "neighbor row changed: %v", current[0])
+
+	list, err := s.diffClient.List(ctx, &emptypb.Empty{})
+	r.NoError(err)
+	r.True(slices.ContainsFunc(list.Checks, func(check *pb.DiffCheck) bool { return proto.Equal(header, check) }),
+		"neighbor %v missing from list %v", header, list)
+	return list
+}
+
+func (s *diffSuite) checkIncompleteRegistration(saved *entity.DiffSettings, reason string) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	t.Log("creating a healthy neighboring report sharing the source bucket")
+	locations := s.testLocations()
+	neighbor := []*pb.MigrateLocation{locations[0], {Storage: CStorage2Key, Bucket: locations[1].Bucket + neighborBucketSuffix}}
+	s.purgeOnCleanup(locations)
+	s.purgeOnCleanup(neighbor)
+	for _, bucket := range []string{locations[0].Bucket, locations[1].Bucket, neighbor[1].Bucket} {
+		r.NoError(s.storeClient.CreateBucket(ctx, bucket))
+	}
+	r.NoError(s.storeClient.PutObject(ctx, locations[0].Bucket, sourceOnlyKey, strings.NewReader(sourceOnlyContents), uint64(len(sourceOnlyContents))))
+	healthy := s.startCheck(neighbor, &pb.StartDiffCheckRequest{CheckOnlyLastVersions: true})
+	r.False(healthy.Consistent)
+	r.False(healthy.FixReady)
+	r.Zero(healthy.FixQueued)
+	r.Zero(healthy.FixCompleted)
+	rows := s.reportEntries(neighbor, smallReportPageSize)
+	r.Len(rows, 1)
+	r.Equal(sourceOnlyKey, rows[0].Object)
+
+	t.Logf("seeding a registered comparison for which %s", reason)
+	configDB := util.NewRedis(s.redisConfig, s.redisConfig.ConfigDB)
+	t.Cleanup(func() { r.NoError(configDB.Close()) })
+	id := testDiffID(locations)
+	ids := store.NewDiffIDStore(configDB)
+	_, err := ids.Add(ctx, struct{}{}, id)
+	r.NoError(err)
+	settings := store.NewDiffSettingsStore(configDB)
+	if saved != nil {
+		r.NoError(settings.Set(ctx, id, *saved))
+	}
+	list := s.listWithNeighbor(healthy, rows[0])
+	r.Len(list.Checks, 2)
+	want := &pb.DiffCheck{Locations: locations}
+	r.True(slices.ContainsFunc(list.Checks, func(check *pb.DiffCheck) bool { return proto.Equal(want, check) }),
+		"unavailable registration missing from list %v", list.Checks)
+
+	t.Log("reading and rechecking the registration, then retrying Start with original and changed options")
+	reportRequest := &pb.DiffCheckRequest{Locations: locations}
+	_, err = s.diffClient.GetReport(ctx, reportRequest)
+	s.requireErrorReason(err, codes.NotFound, reason)
+	_, err = s.diffClient.Restart(ctx, reportRequest)
+	s.requireErrorReason(err, codes.NotFound, reason)
+	checkRequest := &pb.StartDiffCheckRequest{Locations: locations, User: CSyncUserKey, CheckOnlyLastVersions: true}
+	_, err = s.diffClient.Start(ctx, checkRequest)
+	r.Equal(codes.AlreadyExists, status.Code(err))
+	checkRequest.IgnoreSizes = true
+	_, err = s.diffClient.Start(ctx, checkRequest)
+	r.Equal(codes.AlreadyExists, status.Code(err))
+	registered, err := ids.IsMember(ctx, struct{}{}, id)
+	r.NoError(err)
+	r.True(registered)
+	stored, err := settings.Get(ctx, id)
+	if saved == nil {
+		r.ErrorIs(err, dom.ErrNotFound)
+	} else {
+		r.NoError(err)
+		r.Equal(*saved, stored)
+	}
+	inspector := asynq.NewInspector(util.NewRedisAsynq(s.redisConfig, s.redisConfig.QueueDB))
+	t.Cleanup(func() { r.NoError(inspector.Close()) })
+	_, err = inspector.GetQueueInfo(tasks.DiffQueue(id))
+	r.ErrorIs(err, asynq.ErrQueueNotFound)
+	_, err = inspector.GetQueueInfo(tasks.DiffFixQueue(testDiffID(neighbor)))
+	r.ErrorIs(err, asynq.ErrQueueNotFound)
+
+	t.Log("purging only the unavailable registration")
+	_, err = s.diffClient.DeleteReport(ctx, reportRequest)
+	r.NoError(err)
+	list = s.listWithNeighbor(healthy, rows[0])
+	r.Len(list.Checks, 1)
+	_, err = s.diffClient.GetReport(ctx, reportRequest)
+	s.requireErrorReason(err, codes.NotFound, noSavedReportReason)
+
+	t.Log("starting a fresh comparison with the changed options and checking its source-only row")
+	fresh := s.startCheck(locations, checkRequest)
+	r.True(fresh.IgnoreSizes)
+	r.True(fresh.IgnoreEtags)
+	r.False(fresh.Versioned)
+	r.False(fresh.Consistent)
+	freshRows := s.reportEntries(locations, smallReportPageSize)
+	r.Len(freshRows, 1)
+	wantRow := &pb.DiffCheckReportEntry{Object: sourceOnlyKey, StorageEntries: []*pb.DiffCheckStorageEntry{
+		{Storage: locations[0].Storage, Bucket: locations[0].Bucket},
+	}}
+	r.True(proto.Equal(wantRow, freshRows[0]), "fresh report row: %v", freshRows[0])
+	list = s.listWithNeighbor(healthy, rows[0])
+	r.Len(list.Checks, 2)
+	r.True(slices.ContainsFunc(list.Checks, func(check *pb.DiffCheck) bool { return proto.Equal(fresh, check) }))
+}
+
 func (s *diffSuite) TestSavedCheckUntilRecheck() {
 	t := s.T()
 	r := s.Require()
@@ -847,7 +1229,7 @@ func (s *diffSuite) TestSavedCheckUntilRecheck() {
 	t.Log("requesting a fix before the first check")
 	reportRequest := &pb.DiffCheckRequest{Locations: locations}
 	_, err := s.diffClient.Fix(ctx, &pb.StartDiffFixRequest{Locations: locations})
-	s.requireErrorReason(err, codes.NotFound, "no saved diff report")
+	s.requireErrorReason(err, codes.NotFound, noSavedReportReason)
 
 	t.Log("saving a check for identical buckets and verifying that it needs no fix")
 	checkRequest := &pb.StartDiffCheckRequest{
@@ -1195,33 +1577,14 @@ func (s *diffSuite) TestUnversionedDifferentETags() {
 	joint := s.picker.RandomJointValue()
 	jointPath := joint.GetFullPath()
 
-	objectPath := jointPath + "filewithdiffetag"
+	objectPath := jointPath + differentETagKey
 
-	err := s.storeClient.PutObject(ctx, locations[0].Bucket, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
+	err := s.storeClient.PutObject(ctx, locations[0].Bucket, objectPath, strings.NewReader(etagSourceContents), etagSourceSize)
 	r.NoError(err)
-	err = s.storeClient.PutObject(ctx, locations[1].Bucket, objectPath, bytes.NewReader([]byte{5, 6, 7, 8}), 4)
+	err = s.storeClient.PutObject(ctx, locations[1].Bucket, objectPath, strings.NewReader(etagTargetContents), etagTargetSize)
 	r.NoError(err)
 
-	s.waitForObject(objectPath, true, locations[0].Bucket, locations[1].Bucket)
-
-	t.Log("checking for two report entries for the changed object")
-	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
-	r.False(check.Consistent)
-	r.False(check.IgnoreEtags)
-	r.False(check.IgnoreSizes)
-	r.False(check.Versioned)
-
-	entries := s.reportEntries(locations, largeReportPageSize)
-	r.Len(entries, 2)
-
-	for _, entry := range entries {
-		r.Equal(objectPath, entry.Object)
-		r.NotEmpty(entry.StorageEntries)
-		for _, storageEntry := range entry.StorageEntries {
-			r.Contains([]string{CStorage1Key, CStorage2Key}, storageEntry.Storage)
-			r.Empty(storageEntry.VersionId)
-		}
-	}
+	s.checkDifferentETags(locations, objectPath, unversionedBuckets)
 
 	t.Log("repairing the destination from the source")
 	s.fixFromSource(locations)
@@ -1229,7 +1592,7 @@ func (s *diffSuite) TestUnversionedDifferentETags() {
 	s.waitForObject(objectPath, true, locations[1].Bucket)
 
 	t.Log("rechecking the repaired buckets for consistency")
-	check = s.recheck(locations)
+	check := s.recheck(locations)
 	r.True(check.Consistent)
 	r.False(check.IgnoreEtags)
 	r.False(check.IgnoreSizes)
@@ -1684,33 +2047,14 @@ func (s *diffSuite) TestVersionedDifferentETags() {
 	joint := s.picker.RandomJointValue()
 	jointPath := joint.GetFullPath()
 
-	objectPath := jointPath + "filewithdiffetag"
+	objectPath := jointPath + differentETagKey
 
-	err := s.storeClient.PutObject(ctx, locations[0].Bucket, objectPath, bytes.NewReader([]byte{1, 2, 3, 4}), 4)
+	err := s.storeClient.PutObject(ctx, locations[0].Bucket, objectPath, strings.NewReader(etagSourceContents), etagSourceSize)
 	r.NoError(err)
-	err = s.storeClient.PutObject(ctx, locations[1].Bucket, objectPath, bytes.NewReader([]byte{5, 6, 7, 8}), 4)
+	err = s.storeClient.PutObject(ctx, locations[1].Bucket, objectPath, strings.NewReader(etagTargetContents), etagTargetSize)
 	r.NoError(err)
 
-	s.waitForObject(objectPath, true, locations[0].Bucket, locations[1].Bucket)
-
-	t.Log("checking for two report entries for the changed object")
-	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
-	r.False(check.Consistent)
-	r.False(check.IgnoreEtags)
-	r.False(check.IgnoreSizes)
-	r.True(check.Versioned)
-
-	entries := s.reportEntries(locations, largeReportPageSize)
-	r.Len(entries, 2)
-
-	for _, entry := range entries {
-		r.Equal(objectPath, entry.Object)
-		r.NotEmpty(entry.StorageEntries)
-		for _, storageEntry := range entry.StorageEntries {
-			r.Contains([]string{CStorage1Key, CStorage2Key}, storageEntry.Storage)
-			r.NotEmpty(storageEntry.VersionId)
-		}
-	}
+	s.checkDifferentETags(locations, objectPath, versionedBuckets)
 
 	if s.backend == CSwiftTestStorageBackend {
 		t.Log("verified the report, skipping repair because Swift versioned bucket migration is unsupported")
@@ -1723,7 +2067,7 @@ func (s *diffSuite) TestVersionedDifferentETags() {
 	s.waitForObject(objectPath, true, locations[1].Bucket)
 
 	t.Log("rechecking the repaired buckets for consistency")
-	check = s.recheck(locations)
+	check := s.recheck(locations)
 	r.True(check.Consistent)
 	r.False(check.IgnoreEtags)
 	r.False(check.IgnoreSizes)
