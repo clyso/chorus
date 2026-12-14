@@ -64,6 +64,12 @@ type Chorus struct {
 
 func SetupChorus(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Config) Chorus {
 	t.Helper()
+	return SetupChorusWithRedis(t, testutil.SetupRedisAddr(t), workerConf, proxyConf)
+}
+
+// SetupChorusWithRedis is SetupChorus with the given Redis, e.g. to start Chorus again on the data of a previous one.
+func SetupChorusWithRedis(t testing.TB, redisAddr string, workerConf *worker.Config, proxyConf *proxy.Config) Chorus {
+	t.Helper()
 	var err error
 	workerConf, err = DeepCopyStruct(workerConf)
 	if err != nil {
@@ -77,7 +83,6 @@ func SetupChorus(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Confi
 		RetryLong:  retryLong,
 	}
 
-	redisAddr := testutil.SetupRedisAddr(t)
 	workerConf.Redis.Address = redisAddr
 	e.RedisAddr = redisAddr
 

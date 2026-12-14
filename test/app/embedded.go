@@ -146,56 +146,15 @@ func SetupEmbedded(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Con
 	proxyConf.Redis.Address = redisAddr
 	workerConf.Redis.Address = redisAddr
 
-	mainBackend := s3mem.New()
-	mainFaker := gofakes3.New(mainBackend)
-	mainTs := httptest.NewServer(mainFaker.Server())
-	t.Cleanup(func() {
-		mainTs.Close()
-	})
-
-	f1Backend := s3mem.New()
-	f1Faker := gofakes3.New(f1Backend)
-	f1Ts := httptest.NewServer(f1Faker.Server())
-	t.Cleanup(func() {
-		f1Ts.Close()
-	})
-
-	f2Backend := s3mem.New()
-	f2Faker := gofakes3.New(f2Backend)
-	f2Ts := httptest.NewServer(f2Faker.Server())
-	t.Cleanup(func() {
-		f2Ts.Close()
-	})
-
 	e.TaskClient = asynq.NewClient(asynq.RedisClientOpt{Addr: redisAddr, DB: proxyConf.Redis.QueueDB})
 	t.Cleanup(func() {
 		e.TaskClient.Close()
 	})
 
 	storages := map[string]s3.Storage{
-		"main": {
-
-			StorageAddress: s3.StorageAddress{
-				Address:  mainTs.URL,
-				Provider: "Other",
-			},
-			Credentials: map[string]s3.CredentialsV4{user: generateCredentials()},
-		},
-		"f1": {
-
-			StorageAddress: s3.StorageAddress{
-				Address:  f1Ts.URL,
-				Provider: "Other",
-			},
-			Credentials: map[string]s3.CredentialsV4{user: generateCredentials()},
-		},
-		"f2": {
-			StorageAddress: s3.StorageAddress{
-				Address:  f2Ts.URL,
-				Provider: "Other",
-			},
-			Credentials: map[string]s3.CredentialsV4{user: generateCredentials()},
-		},
+		"main": NewFakeS3Storage(t, user),
+		"f1":   NewFakeS3Storage(t, user),
+		"f2":   NewFakeS3Storage(t, user),
 	}
 	proxyDC := proxyConf.Storage.DynamicCredentials
 	proxyConf.Storage = ProxyS3Config("main", storages)
@@ -288,6 +247,24 @@ func SetupEmbedded(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Con
 	e.ChorusClient = pb.NewChorusClient(grpcConn)
 	e.DiffClient = pb.NewDiffClient(grpcConn)
 	return e
+}
+
+// NewFakeS3Storage starts an in-memory S3 server with generated credentials for the given users.
+func NewFakeS3Storage(t testing.TB, users ...string) s3.Storage {
+	t.Helper()
+	ts := httptest.NewServer(gofakes3.New(s3mem.New()).Server())
+	t.Cleanup(ts.Close)
+	creds := make(map[string]s3.CredentialsV4, len(users))
+	for _, u := range users {
+		creds[u] = generateCredentials()
+	}
+	return s3.Storage{
+		StorageAddress: s3.StorageAddress{
+			Address:  ts.URL,
+			Provider: "Other",
+		},
+		Credentials: creds,
+	}
 }
 
 func getRandomPort() (int, string) {
