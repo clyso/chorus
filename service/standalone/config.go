@@ -127,5 +127,6 @@ func GetConfig(src ...config.Opt) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &conf, err
+	conf.Storage.DisableProxy = !conf.Proxy.Enabled
+	return &conf, nil
 }

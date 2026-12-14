@@ -124,6 +124,56 @@ func TestStoragesConfig_Validate(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "main storage not set",
+			in: Config{
+				Storages: map[string]Storage{
+					"s3storage": {
+						CommonConfig: CommonConfig{Type: dom.S3},
+						S3:           &validS3,
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "disableProxy without main storage",
+			in: Config{
+				DisableProxy: true,
+				Storages: map[string]Storage{
+					"s3storage": {
+						CommonConfig: CommonConfig{Type: dom.S3},
+						S3:           &validS3,
+					},
+				},
+			},
+		},
+		{
+			name: "disableProxy ignores unknown main storage",
+			in: Config{
+				DisableProxy: true,
+				Main:         "missingstorage",
+				Storages: map[string]Storage{
+					"s3storage": {
+						CommonConfig: CommonConfig{Type: dom.S3},
+						S3:           &validS3,
+					},
+				},
+			},
+		},
+		{
+			name: "disableProxy with invalid storage config",
+			in: Config{
+				DisableProxy: true,
+				Storages: map[string]Storage{
+					"s3storage": {
+						CommonConfig: CommonConfig{Type: dom.S3},
+						S3:           &invalidS3,
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
 			name: "no storages",
 			in: Config{
 				Main:     "",

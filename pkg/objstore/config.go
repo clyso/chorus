@@ -43,6 +43,7 @@ type StoragesConfig[
 	Storages           map[string]GenericStorage[S3Config, SwiftConfig] `yaml:"storages"`
 	Main               string                                           `yaml:"main"`
 	DynamicCredentials DynamicCredentialsConfig                         `yaml:"dynamicCredentials"`
+	DisableProxy       bool                                             `yaml:"disableProxy"`
 }
 
 type GenericStorage[
@@ -58,11 +59,13 @@ func (s StoragesConfig[_, _]) Validate() error {
 	if len(s.Storages) == 0 {
 		return fmt.Errorf("%w: storages config is empty", dom.ErrInvalidStorageConfig)
 	}
-	if s.Main == "" {
-		return fmt.Errorf("%w: main storage is not set", dom.ErrInvalidStorageConfig)
-	}
-	if _, ok := s.Storages[s.Main]; !ok {
-		return fmt.Errorf("%w: main storage %q is not found in storages list", dom.ErrInvalidStorageConfig, s.Main)
+	if !s.DisableProxy {
+		if s.Main == "" {
+			return fmt.Errorf("%w: main storage is not set", dom.ErrInvalidStorageConfig)
+		}
+		if _, ok := s.Storages[s.Main]; !ok {
+			return fmt.Errorf("%w: main storage %q is not found in storages list", dom.ErrInvalidStorageConfig, s.Main)
+		}
 	}
 	for name, storConf := range s.Storages {
 		if err := storConf.Validate(); err != nil {
