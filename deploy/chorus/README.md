@@ -36,7 +36,7 @@ Key sections in `values.yaml`:
 
 ```yaml
 storage:
-  main: "main"  # Name of main storage (required)
+  main: "main"  # Name of main storage (required with the proxy)
   storages:
     main:
       type: S3  # S3 or SWIFT
