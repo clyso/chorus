@@ -199,6 +199,9 @@ Build storage config for worker (full config including authURL for Swift)
 */}}
 {{- define "chorus.workerStorageConfig" -}}
 storage:
+  {{- if not .Values.proxy.enabled }}
+  disableProxy: true
+  {{- end }}
   {{- if .Values.storage.main }}
   main: {{ .Values.storage.main | quote }}
   {{- end }}
