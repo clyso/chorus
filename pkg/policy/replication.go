@@ -213,7 +213,6 @@ func (r *policySvc) ValidateUserReplicationCreation(ctx context.Context, policy 
 	source, err := r.userReplicationPolicyStore.GetSourceStorage(ctx, policy.User)
 	switch {
 	case errors.Is(err, dom.ErrNotFound):
-		// no replications yet, good
 	case err != nil:
 		return fmt.Errorf("unable to get existing user replication source: %w", err)
 	case source != policy.FromStorage:
@@ -357,7 +356,6 @@ func (r *policySvc) ValidateBucketReplicationCreation(ctx context.Context, polic
 	source, err := r.bucketReplicationPolicyStore.GetSourceStorage(ctx, policy.LookupID())
 	switch {
 	case errors.Is(err, dom.ErrNotFound):
-		// no replications yet, good
 	case err != nil:
 		return fmt.Errorf("unable to get existing bucket replication source: %w", err)
 	case source != policy.FromStorage:

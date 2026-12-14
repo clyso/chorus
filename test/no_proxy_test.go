@@ -32,7 +32,6 @@ func noProxyStorages(t *testing.T) map[string]s3.Storage {
 	}
 }
 
-// workerConfFor returns a worker config for the storages, with storage.disableProxy if main is empty.
 func workerConfFor(t *testing.T, storages map[string]s3.Storage, main string) *worker.Config {
 	t.Helper()
 	conf, err := app.DeepCopyStruct(workerConf)
