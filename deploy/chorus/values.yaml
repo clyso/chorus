@@ -53,7 +53,7 @@ dynamicCredentials:
 # Credentials are specified separately in 'credentials' section below
 storage:
   # Name of the main storage (must match a key in storages below)
-  # Ignored with proxy.enabled: false
+  # Not required with proxy.enabled: false
   main: ""
 
   # Storage definitions

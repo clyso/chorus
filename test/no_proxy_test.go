@@ -226,6 +226,12 @@ func TestListReplications_IncludesUserMissingOnMainStorage(t *testing.T) {
 	r.NoError(err)
 	r.Len(list.Replications, 1)
 	r.True(proto.Equal(id, list.Replications[0].Id), "listed replication %v", list.Replications[0].Id)
+
+	routings, err := e.PolicyClient.ListRoutings(ctx, &pb.RoutingsRequest{HideUserRoutings: true})
+	r.NoError(err)
+	r.Len(routings.BucketRoutings, 1)
+	r.Equal(soloUser, routings.BucketRoutings[0].User)
+	r.Equal("b", routings.BucketRoutings[0].ToStorage)
 }
 
 func TestNoProxy_WorkerWithProxyRefusesToStartAfterNoProxyReplication(t *testing.T) {
