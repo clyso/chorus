@@ -272,6 +272,8 @@ message Replication {
   // Webhook endpoint URL for this replication (if event source uses webhook).
   // Read-only, computed by the server.
   string webhook_url = 16;
+  // true if replication was created with storage.disableProxy.
+  bool disable_proxy = 17;
 }
 
 // Request list of bucket available for replication for given user and from/to

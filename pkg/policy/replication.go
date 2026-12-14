@@ -267,7 +267,9 @@ func (r *policySvc) AddUserReplicationPolicy(ctx context.Context, policy entity.
 	// 2. add replication policy
 	_ = r.userReplicationPolicyStore.WithExecutor(tx).AddOp(ctx, policy)
 	// 3. add replication status
-	_ = r.userReplicationStatusStore.WithExecutor(tx).AddOp(ctx, policy, entity.StatusFromOptions(opts))
+	status := entity.StatusFromOptions(opts)
+	status.DisableProxy = r.disableProxy
+	_ = r.userReplicationStatusStore.WithExecutor(tx).AddOp(ctx, policy, status)
 	// 4. start new replication generation
 	generation := r.replicationGenerationStore.WithExecutor(tx).IncrementOp(ctx, uid)
 
@@ -414,7 +416,9 @@ func (r *policySvc) AddBucketReplicationPolicy(ctx context.Context, policy entit
 	// 2. add replication policy
 	_ = r.bucketReplicationPolicyStore.WithExecutor(tx).AddOp(ctx, policy)
 	// 3. add replication status
-	_ = r.bucketReplicationStatusStore.WithExecutor(tx).AddOp(ctx, policy, entity.StatusFromOptions(opts))
+	status := entity.StatusFromOptions(opts)
+	status.DisableProxy = r.disableProxy
+	_ = r.bucketReplicationStatusStore.WithExecutor(tx).AddOp(ctx, policy, status)
 	// 4. block routing for custom destination bucket to avoid many-to-one writes from proxy
 	if !r.disableProxy && policy.ToBucket != policy.FromBucket {
 		_ = r.bucketRoutingStore.WithExecutor(tx).BlockOp(ctx, entity.NewBucketRoutingPolicyID(policy.User, policy.ToBucket))

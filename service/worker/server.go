@@ -113,7 +113,10 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	if err != nil {
 		return err
 	}
-	policySvc := policy.NewService(confRedis, queueSvc, conf.Storage.Main, conf.Storage.DisableProxy)
+	policySvc, err := policy.NewService(ctx, confRedis, queueSvc, conf.Storage.Main, conf.Storage.DisableProxy, credsSvc.ListAllUsers())
+	if err != nil {
+		return err
+	}
 
 	limiter := ratelimit.New(appRedis, conf.Storage.RateLimitConf())
 	lockRedis := util.NewRedis(conf.Redis, conf.Redis.LockDB)

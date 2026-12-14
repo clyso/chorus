@@ -280,7 +280,7 @@ func Test_AddUserReplicationPolicy(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage, false)
+			svc := newTestService(t, c, &qs, tt.before.mainStorage, false)
 
 			ctx := t.Context()
 
@@ -664,7 +664,7 @@ func Test_AddBucketReplicationPolicy(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage, false)
+			svc := newTestService(t, c, &qs, tt.before.mainStorage, false)
 
 			ctx := t.Context()
 
@@ -928,7 +928,7 @@ func Test_DeleteBucketReplicationPolicy(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage, false)
+			svc := newTestService(t, c, &qs, tt.before.mainStorage, false)
 
 			ctx := t.Context()
 
@@ -1123,7 +1123,7 @@ func Test_DeleteUserReplicationPolicy(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage, false)
+			svc := newTestService(t, c, &qs, tt.before.mainStorage, false)
 
 			ctx := t.Context()
 
@@ -1243,7 +1243,7 @@ func Test_ReplicationGeneration(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, "main", false)
+			svc := newTestService(t, c, &qs, "main", false)
 			ctx := t.Context()
 
 			gen, err := svc.GetReplicationGeneration(ctx, tt.id)
@@ -1337,7 +1337,7 @@ func Test_DeleteReplication_ZeroDowntimeSwitchInProgress(t *testing.T) {
 				Queues: map[string]int{},
 				Paused: map[string]bool{},
 			}
-			svc := NewService(c, qs, "main", false)
+			svc := newTestService(t, c, qs, "main", false)
 			r.NoError(tt.add(svc))
 			startZeroDowntimeSwitch(t, svc, qs, tt.id)
 			for _, q := range tasks.AllReplicationQueues(tt.id) {
@@ -1359,7 +1359,7 @@ func Test_ReplicationWithoutProxy(t *testing.T) {
 		Queues: map[string]int{},
 		Paused: map[string]bool{},
 	}
-	svc := NewService(c, qs, "", true)
+	svc := newTestService(t, c, qs, "", true)
 	ctx := t.Context()
 
 	userPolicy := entity.NewUserReplicationPolicy("user", "two", "one")
@@ -1405,7 +1405,7 @@ func Test_ReplicationSingleSource(t *testing.T) {
 		t.Run(fmt.Sprintf("disableProxy=%v", disableProxy), func(t *testing.T) {
 			r := require.New(t)
 			c := testutil.SetupRedis(t)
-			svc := NewService(c, &tasks.QueueServiceMock{}, "main", disableProxy)
+			svc := newTestService(t, c, &tasks.QueueServiceMock{}, "main", disableProxy)
 			ctx := t.Context()
 
 			_, err := svc.AddUserReplicationPolicy(ctx, entity.NewUserReplicationPolicy("user", "main", "one"), entity.ReplicationOptions{})

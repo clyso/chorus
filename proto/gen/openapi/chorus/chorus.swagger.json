@@ -1517,6 +1517,10 @@
         "webhookUrl": {
           "type": "string",
           "description": "Webhook endpoint URL for this replication (if event source uses webhook).\nRead-only, computed by the server."
+        },
+        "disableProxy": {
+          "type": "boolean",
+          "description": "true if replication was created with storage.disableProxy."
         }
       },
       "description": "Represents specification and status of user-level or bucket-level\nreplication."

@@ -139,7 +139,7 @@ func Test_policySvc_SetBucketRouting(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage, false)
+			svc := newTestService(t, c, &qs, tt.before.mainStorage, false)
 			ctx := t.Context()
 
 			if tt.before.userRepl != nil {
@@ -257,7 +257,7 @@ func Test_policySvc_DeleteBucketRouting(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage, false)
+			svc := newTestService(t, c, &qs, tt.before.mainStorage, false)
 			ctx := t.Context()
 
 			if tt.before.userRepl != nil {
@@ -384,7 +384,7 @@ func Test_policySvc_SetUserRouting(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage, false)
+			svc := newTestService(t, c, &qs, tt.before.mainStorage, false)
 			ctx := t.Context()
 
 			if tt.before.userRepl != nil {
@@ -510,7 +510,7 @@ func Test_policySvc_DeleteUserRouting(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage, false)
+			svc := newTestService(t, c, &qs, tt.before.mainStorage, false)
 			ctx := t.Context()
 
 			if tt.before.userRepl != nil {
@@ -547,7 +547,7 @@ func Test_policySvc_DeleteUserRouting(t *testing.T) {
 func Test_policySvc_RoutingWithoutProxy(t *testing.T) {
 	r := require.New(t)
 	c := testutil.SetupRedis(t)
-	svc := NewService(c, &tasks.QueueServiceMock{}, "", true)
+	svc := newTestService(t, c, &tasks.QueueServiceMock{}, "", true)
 	ctx := t.Context()
 	bucketID := entity.NewBucketRoutingPolicyID("user", "bucket")
 
