@@ -17,8 +17,11 @@
 package policy
 
 import (
+	"fmt"
+
 	"github.com/redis/go-redis/v9"
 
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/tasks"
 )
@@ -30,9 +33,12 @@ type Service interface {
 	ReplicationSwitchSvc
 }
 
-func NewService(client redis.UniversalClient, queueSVC tasks.QueueService, mainStorage string) *policySvc {
+var errProxyDisabled = fmt.Errorf("%w: not supported with storage.disableProxy", dom.ErrNotImplemented)
+
+func NewService(client redis.UniversalClient, queueSVC tasks.QueueService, mainStorage string, disableProxy bool) *policySvc {
 	return &policySvc{
 		mainStorage:                  mainStorage,
+		disableProxy:                 disableProxy,
 		userRoutingStore:             store.NewUserRoutingStore(client),
 		bucketRoutingStore:           store.NewBucketRoutingStore(client),
 		bucketReplicationPolicyStore: store.NewBucketReplicationPolicyStore(client),
@@ -60,5 +66,6 @@ type policySvc struct {
 	userReplicationSwitchStore   *store.UserReplicationSwitchStore
 	bucketReplicationSwitchStore *store.BucketReplicationSwitchStore
 
-	mainStorage string
+	mainStorage  string
+	disableProxy bool
 }

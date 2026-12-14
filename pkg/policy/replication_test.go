@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -279,7 +280,7 @@ func Test_AddUserReplicationPolicy(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage)
+			svc := NewService(c, &qs, tt.before.mainStorage, false)
 
 			ctx := t.Context()
 
@@ -663,7 +664,7 @@ func Test_AddBucketReplicationPolicy(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage)
+			svc := NewService(c, &qs, tt.before.mainStorage, false)
 
 			ctx := t.Context()
 
@@ -927,7 +928,7 @@ func Test_DeleteBucketReplicationPolicy(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage)
+			svc := NewService(c, &qs, tt.before.mainStorage, false)
 
 			ctx := t.Context()
 
@@ -1122,7 +1123,7 @@ func Test_DeleteUserReplicationPolicy(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage)
+			svc := NewService(c, &qs, tt.before.mainStorage, false)
 
 			ctx := t.Context()
 
@@ -1242,7 +1243,7 @@ func Test_ReplicationGeneration(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, "main")
+			svc := NewService(c, &qs, "main", false)
 			ctx := t.Context()
 
 			gen, err := svc.GetReplicationGeneration(ctx, tt.id)
@@ -1336,7 +1337,7 @@ func Test_DeleteReplication_ZeroDowntimeSwitchInProgress(t *testing.T) {
 				Queues: map[string]int{},
 				Paused: map[string]bool{},
 			}
-			svc := NewService(c, qs, "main")
+			svc := NewService(c, qs, "main", false)
 			r.NoError(tt.add(svc))
 			startZeroDowntimeSwitch(t, svc, qs, tt.id)
 			for _, q := range tasks.AllReplicationQueues(tt.id) {
@@ -1347,6 +1348,75 @@ func Test_DeleteReplication_ZeroDowntimeSwitchInProgress(t *testing.T) {
 			for _, q := range tasks.AllReplicationQueues(tt.id) {
 				r.Contains(qs.Queues, q, "queues of replication in switch are not purged")
 			}
+		})
+	}
+}
+
+func Test_ReplicationWithoutProxy(t *testing.T) {
+	r := require.New(t)
+	c := testutil.SetupRedis(t)
+	qs := &tasks.QueueServiceMock{
+		Queues: map[string]int{},
+		Paused: map[string]bool{},
+	}
+	svc := NewService(c, qs, "", true)
+	ctx := t.Context()
+
+	userPolicy := entity.NewUserReplicationPolicy("user", "two", "one")
+	_, err := svc.AddUserReplicationPolicy(ctx, userPolicy, entity.ReplicationOptions{})
+	r.NoError(err, "user replication starts from any storage")
+	_, err = svc.AddUserReplicationPolicy(ctx, entity.NewUserReplicationPolicy("user", "two", "three"), entity.ReplicationOptions{})
+	r.NoError(err, "same source, other destination")
+
+	bucketPolicy := entity.NewBucketReplicationPolicy("other", "three", "bucket", "one", "custom")
+	_, err = svc.AddBucketReplicationPolicy(ctx, bucketPolicy, entity.ReplicationOptions{})
+	r.NoError(err, "bucket replication starts from any storage")
+
+	userRoutes, err := svc.userRoutingStore.ListRoutesOp(ctx).Get()
+	r.NoError(err)
+	r.Empty(userRoutes, "user replication does not set routing")
+	bucketRoutes, err := svc.bucketRoutingStore.ListRoutesOp(ctx, "other").Get()
+	r.NoError(err)
+	r.Empty(bucketRoutes, "bucket replication does not set routing")
+	bucketBlocks, err := svc.bucketRoutingStore.ListBlocksOp(ctx, "other").Get()
+	r.NoError(err)
+	r.Empty(bucketBlocks, "custom destination bucket is not blocked")
+
+	backwards := entity.NewBucketReplicationPolicy("other", "one", "custom", "three", "bucket")
+	r.ErrorIs(svc.ValidateBucketReplicationCreation(ctx, backwards), dom.ErrInvalidArg, "destination bucket cannot replicate back to its source")
+	chained := entity.NewBucketReplicationPolicy("other", "one", "custom", "two", "next")
+	r.ErrorIs(svc.ValidateBucketReplicationCreation(ctx, chained), dom.ErrInvalidArg, "destination bucket cannot be a source")
+
+	r.NoError(svc.DeleteBucketReplication(ctx, bucketPolicy))
+	r.NoError(svc.DeleteUserReplication(ctx, userPolicy))
+	r.NoError(svc.DeleteUserReplication(ctx, entity.NewUserReplicationPolicy("user", "two", "three")))
+	_, err = svc.bucketReplicationStatusStore.GetOp(ctx, bucketPolicy).Get()
+	r.ErrorIs(err, dom.ErrNotFound, "bucket replication is deleted")
+	_, err = svc.userReplicationStatusStore.GetOp(ctx, userPolicy).Get()
+	r.ErrorIs(err, dom.ErrNotFound, "user replication is deleted")
+
+	r.NoError(svc.ValidateUserReplicationCreation(ctx, entity.NewUserReplicationPolicy("user", "one", "two")), "deleting the last user replication frees the source")
+	r.NoError(svc.ValidateBucketReplicationCreation(ctx, entity.NewBucketReplicationPolicy("other", "one", "bucket", "two", "bucket")), "deleting the last bucket replication frees the source")
+	r.NoError(svc.ValidateBucketReplicationCreation(ctx, backwards), "deleted destination can be a source")
+}
+
+func Test_ReplicationSingleSource(t *testing.T) {
+	for _, disableProxy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disableProxy=%v", disableProxy), func(t *testing.T) {
+			r := require.New(t)
+			c := testutil.SetupRedis(t)
+			svc := NewService(c, &tasks.QueueServiceMock{}, "main", disableProxy)
+			ctx := t.Context()
+
+			_, err := svc.AddUserReplicationPolicy(ctx, entity.NewUserReplicationPolicy("user", "main", "one"), entity.ReplicationOptions{})
+			r.NoError(err)
+			err = svc.ValidateUserReplicationCreation(ctx, entity.NewUserReplicationPolicy("user", "one", "two"))
+			r.ErrorIs(err, dom.ErrInvalidArg, "user replication from second source")
+
+			_, err = svc.AddBucketReplicationPolicy(ctx, entity.NewBucketReplicationPolicy("other", "main", "bucket", "one", "bucket"), entity.ReplicationOptions{})
+			r.NoError(err)
+			err = svc.ValidateBucketReplicationCreation(ctx, entity.NewBucketReplicationPolicy("other", "one", "bucket", "two", "bucket"))
+			r.ErrorIs(err, dom.ErrInvalidArg, "bucket replication from second source")
 		})
 	}
 }

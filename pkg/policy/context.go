@@ -38,6 +38,9 @@ type ContextSvc interface {
 var _ ContextSvc = (*policySvc)(nil)
 
 func (r *policySvc) BuildProxyContext(ctx context.Context, user, bucket string) (context.Context, error) {
+	if r.disableProxy {
+		return ctx, errProxyDisabled
+	}
 	bucketRouteID := entity.NewBucketRoutingPolicyID(user, bucket)
 	if err := validate.BucketRoutingPolicyID(bucketRouteID); err != nil {
 		return ctx, fmt.Errorf("unable to validate bucket routing policy id: %w", err)
@@ -240,6 +243,9 @@ func getReplications(bucketPolicies store.OperationResult[[]entity.BucketReplica
 }
 
 func (r *policySvc) BuildProxyNoBucketContext(ctx context.Context, user string) (context.Context, error) {
+	if r.disableProxy {
+		return ctx, errProxyDisabled
+	}
 	tx := r.userRoutingStore.TxExecutor()
 	userRoutingResult := r.userRoutingStore.WithExecutor(tx).GetOp(ctx, user)
 	userActiveSwitchResult := r.userReplicationSwitchStore.WithExecutor(tx).IsZeroDowntimeActiveOp(ctx, user)

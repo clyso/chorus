@@ -206,7 +206,7 @@ func TestPolicySvc_UpdateDowntimeSwitchOpts(t *testing.T) {
 	ctx := t.Context()
 	queuesMock := &tasks.QueueServiceMock{}
 	tasks.Reset(queuesMock)
-	svc := NewService(client, queuesMock, "f")
+	svc := NewService(client, queuesMock, "f", false)
 
 	bucketRepl := entity.BucketReplicationPolicy{
 		User:        "u",
@@ -680,7 +680,7 @@ func Test_policySvc_SetDowntimeReplicationSwitch(t *testing.T) {
 				entity.TimeNow = time.Now
 			}()
 			r := require.New(t)
-			svc := NewService(c, queuesMock, "main")
+			svc := NewService(c, queuesMock, "main", false)
 
 			ctx := t.Context()
 
@@ -1128,7 +1128,7 @@ func Test_policySvc_AddZeroDowntimeSwitch(t *testing.T) {
 				entity.TimeNow = time.Now
 			}()
 			r := require.New(t)
-			svc := NewService(c, queuesMock, "main")
+			svc := NewService(c, queuesMock, "main", false)
 
 			ctx := t.Context()
 
@@ -1246,7 +1246,7 @@ func Test_policySvc_UpdateDowntimeSwitchStatus(t *testing.T) {
 
 	queuesMock := &tasks.QueueServiceMock{}
 	tasks.Reset(queuesMock)
-	svc := NewService(c, queuesMock, "f")
+	svc := NewService(c, queuesMock, "f", false)
 	validSwitch := &entity.ReplicationSwitchDowntimeOpts{
 		StartOnInitDone:     false,
 		Cron:                stringPtr("0 0 * * *"),
@@ -1634,7 +1634,7 @@ func Test_ZeroDowntimeSwitch_E2E(t *testing.T) {
 			}
 			tasks.Reset(queuesMock)
 			r := require.New(t)
-			svc := NewService(c, queuesMock, "main")
+			svc := NewService(c, queuesMock, "main", false)
 			ctx := t.Context()
 
 			// proxy ctx empty
@@ -1911,7 +1911,7 @@ func Test_DowntimeSwitch_E2E(t *testing.T) {
 			}
 			tasks.Reset(queuesMock)
 			r := require.New(t)
-			svc := NewService(c, queuesMock, "main")
+			svc := NewService(c, queuesMock, "main", false)
 			ctx := t.Context()
 			replicationPolicyExists(t, svc, replID, false)
 
@@ -2223,7 +2223,7 @@ func Test_SwitchKeepsReplicationGeneration(t *testing.T) {
 			}
 			tasks.Reset(queuesMock)
 			r := require.New(t)
-			svc := NewService(c, queuesMock, "main")
+			svc := NewService(c, queuesMock, "main", false)
 			ctx := t.Context()
 
 			if bucketID, ok := replID.AsBucketID(); ok {
@@ -2256,7 +2256,7 @@ func Test_SwitchKeepsReplicationGeneration(t *testing.T) {
 			}
 			tasks.Reset(queuesMock)
 			r := require.New(t)
-			svc := NewService(c, queuesMock, "main")
+			svc := NewService(c, queuesMock, "main", false)
 			ctx := t.Context()
 
 			opts := &entity.ReplicationSwitchDowntimeOpts{
@@ -2272,4 +2272,55 @@ func Test_SwitchKeepsReplicationGeneration(t *testing.T) {
 			r.Zero(got, "switch does not change generation of backward replication")
 		})
 	}
+}
+
+func Test_policySvc_SwitchWithoutProxy(t *testing.T) {
+	r := require.New(t)
+	c := testutil.SetupRedis(t)
+	queuesMock := &tasks.QueueServiceMock{
+		Queues: map[string]int{},
+		Paused: map[string]bool{},
+	}
+	svc := NewService(c, queuesMock, "", true)
+	ctx := t.Context()
+	policy := entity.NewUserReplicationPolicy("user", "two", "one")
+	_, err := svc.AddUserReplicationPolicy(ctx, policy, entity.ReplicationOptions{})
+	r.NoError(err)
+	replID := entity.UniversalFromUserReplication(policy)
+	queuesMock.InitReplicationDone(replID)
+
+	calls := map[string]func() error{
+		"SetDowntimeReplicationSwitch": func() error {
+			return svc.SetDowntimeReplicationSwitch(ctx, replID, nil)
+		},
+		"AddZeroDowntimeReplicationSwitch": func() error {
+			return svc.AddZeroDowntimeReplicationSwitch(ctx, replID, &entity.ReplicationSwitchZeroDowntimeOpts{MultipartTTL: time.Minute})
+		},
+		"UpdateDowntimeSwitchStatus": func() error {
+			return svc.UpdateDowntimeSwitchStatus(ctx, replID, entity.StatusInProgress, "")
+		},
+		"CompleteZeroDowntimeReplicationSwitch": func() error {
+			return svc.CompleteZeroDowntimeReplicationSwitch(ctx, replID)
+		},
+		"DeleteReplicationSwitch": func() error {
+			return svc.DeleteReplicationSwitch(ctx, replID)
+		},
+		"GetReplicationSwitchInfo": func() error {
+			_, err := svc.GetReplicationSwitchInfo(ctx, replID)
+			return err
+		},
+	}
+	for name, call := range calls {
+		err := call()
+		r.ErrorIs(err, dom.ErrNotImplemented, name)
+		r.ErrorContains(err, "storage.disableProxy", name)
+	}
+
+	info, err := svc.GetReplicationPolicyInfoExtended(ctx, replID)
+	r.NoError(err, "replication info reads switch store directly")
+	r.Nil(info.Switch)
+	list, err := svc.ListUserReplicationsInfo(ctx)
+	r.NoError(err)
+	r.Contains(list, policy)
+	r.Nil(list[policy].Switch)
 }

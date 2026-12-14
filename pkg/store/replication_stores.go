@@ -178,6 +178,10 @@ func (r *UserReplicationPolicyStore) GetOp(ctx context.Context, user string) Ope
 	})
 }
 
+func (r *UserReplicationPolicyStore) GetSourceStorage(ctx context.Context, user string) (string, error) {
+	return r.from.GetField(ctx, "", user)
+}
+
 // Add adds a new user replication policy. Validation must be done before calling this method.
 // Can be part of a transaction.
 func (r *UserReplicationPolicyStore) AddOp(ctx context.Context, id entity.UserReplicationPolicy) OperationStatus {
@@ -311,6 +315,10 @@ func (r *BucketReplicationPolicyStore) GetOp(ctx context.Context, id entity.Buck
 		})
 		return policies, nil
 	})
+}
+
+func (r *BucketReplicationPolicyStore) GetSourceStorage(ctx context.Context, id entity.BucketReplicationPolicyID) (string, error) {
+	return r.from.GetField(ctx, id.User, id.FromBucket)
 }
 
 // Add adds a new bucket replication policy. Validation must be done before calling this method.

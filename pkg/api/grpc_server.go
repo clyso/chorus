@@ -181,6 +181,9 @@ func convertApiError(ctx context.Context, err error) error {
 	case errors.Is(err, dom.ErrNotImplemented):
 		code = codes.Unimplemented
 		mappedErr = dom.ErrNotImplemented
+		details = append(details, &errdetails.ErrorInfo{
+			Reason: err.Error(),
+		})
 	case errors.Is(err, dom.ErrInvalidArg):
 		code = codes.InvalidArgument
 		mappedErr = dom.ErrInvalidArg

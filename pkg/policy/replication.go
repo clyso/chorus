@@ -199,14 +199,25 @@ func (r *policySvc) ValidateUserReplicationCreation(ctx context.Context, policy 
 	default:
 		return fmt.Errorf("unable to check existing replication status: %w", err)
 	}
-	// check if routing match
-	uid := entity.UniversalFromUserReplication(policy)
-	routeTo, err := r.getRoutingForReplication(ctx, uid)
-	if err != nil {
-		return fmt.Errorf("unable to get routing for user replication: %w", err)
+	if !r.disableProxy {
+		// check if routing match
+		uid := entity.UniversalFromUserReplication(policy)
+		routeTo, err := r.getRoutingForReplication(ctx, uid)
+		if err != nil {
+			return fmt.Errorf("unable to get routing for user replication: %w", err)
+		}
+		if routeTo != policy.FromStorage {
+			return fmt.Errorf("%w: unable to create user %s replication from %s because it is different from routing %s", dom.ErrInvalidArg, policy.User, policy.FromStorage, routeTo)
+		}
 	}
-	if routeTo != policy.FromStorage {
-		return fmt.Errorf("%w: unable to create user %s replication from %s because it is different from routing %s", dom.ErrInvalidArg, policy.User, policy.FromStorage, routeTo)
+	source, err := r.userReplicationPolicyStore.GetSourceStorage(ctx, policy.User)
+	switch {
+	case errors.Is(err, dom.ErrNotFound):
+		// no replications yet, good
+	case err != nil:
+		return fmt.Errorf("unable to get existing user replication source: %w", err)
+	case source != policy.FromStorage:
+		return fmt.Errorf("%w: unable to create user %s replication from %s because it already has replication from %s", dom.ErrInvalidArg, policy.User, policy.FromStorage, source)
 	}
 	// check if there are existing bucket replications for this user
 	bucketPolicyExists, err := r.hasBucketReplicationForUser(ctx, policy.User)
@@ -216,14 +227,16 @@ func (r *policySvc) ValidateUserReplicationCreation(ctx context.Context, policy 
 	if bucketPolicyExists {
 		return fmt.Errorf("%w: unable to create user replication when there are existing bucket replications", dom.ErrInvalidArg)
 	}
-	// bucket routing overrides user routing: writes to bucket routed elsewhere would bypass replication
-	bucketRoutings, err := r.bucketRoutingStore.ListRoutesOp(ctx, policy.User).Get()
-	if err != nil {
-		return fmt.Errorf("unable to get bucket routings for user replication: %w", err)
-	}
-	for bucket, routeTo := range bucketRoutings {
-		if routeTo != policy.FromStorage {
-			return fmt.Errorf("%w: unable to create user %s replication from %s because bucket %s is routed to %s", dom.ErrInvalidArg, policy.User, policy.FromStorage, bucket, routeTo)
+	if !r.disableProxy {
+		// bucket routing overrides user routing: writes to bucket routed elsewhere would bypass replication
+		bucketRoutings, err := r.bucketRoutingStore.ListRoutesOp(ctx, policy.User).Get()
+		if err != nil {
+			return fmt.Errorf("unable to get bucket routings for user replication: %w", err)
+		}
+		for bucket, routeTo := range bucketRoutings {
+			if routeTo != policy.FromStorage {
+				return fmt.Errorf("%w: unable to create user %s replication from %s because bucket %s is routed to %s", dom.ErrInvalidArg, policy.User, policy.FromStorage, bucket, routeTo)
+			}
 		}
 	}
 
@@ -248,7 +261,9 @@ func (r *policySvc) AddUserReplicationPolicy(ctx context.Context, policy entity.
 	uid := entity.UniversalFromUserReplication(policy)
 	tx := r.userReplicationPolicyStore.TxExecutor()
 	// 1. set explicit user-level routing
-	_ = r.userRoutingStore.WithExecutor(tx).SetOp(ctx, policy.User, policy.FromStorage)
+	if !r.disableProxy {
+		_ = r.userRoutingStore.WithExecutor(tx).SetOp(ctx, policy.User, policy.FromStorage)
+	}
 	// 2. add replication policy
 	_ = r.userReplicationPolicyStore.WithExecutor(tx).AddOp(ctx, policy)
 	// 3. add replication status
@@ -326,14 +341,25 @@ func (r *policySvc) ValidateBucketReplicationCreation(ctx context.Context, polic
 	default:
 		return fmt.Errorf("unable to check existing replication status: %w", err)
 	}
-	// check if routing match
-	uid := entity.UniversalFromBucketReplication(policy)
-	routeTo, err := r.getRoutingForReplication(ctx, uid)
-	if err != nil {
-		return fmt.Errorf("unable to get routing for bucket replication: %w", err)
+	if !r.disableProxy {
+		// check if routing match
+		uid := entity.UniversalFromBucketReplication(policy)
+		routeTo, err := r.getRoutingForReplication(ctx, uid)
+		if err != nil {
+			return fmt.Errorf("unable to get routing for bucket replication: %w", err)
+		}
+		if routeTo != policy.FromStorage {
+			return fmt.Errorf("%w: unable to create bucket %s replication from %s because it is different from routing %s", dom.ErrInvalidArg, policy.User, policy.FromStorage, routeTo)
+		}
 	}
-	if routeTo != policy.FromStorage {
-		return fmt.Errorf("%w: unable to create bucket %s replication from %s because it is different from routing %s", dom.ErrInvalidArg, policy.User, policy.FromStorage, routeTo)
+	source, err := r.bucketReplicationPolicyStore.GetSourceStorage(ctx, policy.LookupID())
+	switch {
+	case errors.Is(err, dom.ErrNotFound):
+		// no replications yet, good
+	case err != nil:
+		return fmt.Errorf("unable to get existing bucket replication source: %w", err)
+	case source != policy.FromStorage:
+		return fmt.Errorf("%w: unable to create bucket %s replication from %s because it already has replication from %s", dom.ErrInvalidArg, policy.FromBucket, policy.FromStorage, source)
 	}
 	// check if there are existing user replications for this user
 	userReplicationExists, err := r.hasUserReplication(ctx, policy.User)
@@ -364,6 +390,14 @@ func (r *policySvc) ValidateBucketReplicationCreation(ctx context.Context, polic
 	if inUse {
 		return fmt.Errorf("%w: cannot use bucket %s as destination because it is already used in another replication", dom.ErrInvalidArg, policy.ToBucket)
 	}
+	reverse := entity.NewBucketReplicationPolicy(policy.User, policy.ToStorage, policy.ToBucket, policy.FromStorage, policy.FromBucket)
+	sourceIsDestination, err := r.bucketReplicationPolicyStore.IsDestinationInUse(ctx, reverse)
+	if err != nil {
+		return fmt.Errorf("unable to check existing replications for source bucket: %w", err)
+	}
+	if sourceIsDestination {
+		return fmt.Errorf("%w: cannot use bucket %s as source because it is a destination of another replication", dom.ErrInvalidArg, policy.FromBucket)
+	}
 	return nil
 }
 
@@ -374,13 +408,15 @@ func (r *policySvc) AddBucketReplicationPolicy(ctx context.Context, policy entit
 	uid := entity.UniversalFromBucketReplication(policy)
 	tx := r.bucketReplicationPolicyStore.TxExecutor()
 	// 1. set explicit bucket-level routing
-	_ = r.bucketRoutingStore.WithExecutor(tx).SetOp(ctx, policy.RoutingID(), policy.FromStorage)
+	if !r.disableProxy {
+		_ = r.bucketRoutingStore.WithExecutor(tx).SetOp(ctx, policy.RoutingID(), policy.FromStorage)
+	}
 	// 2. add replication policy
 	_ = r.bucketReplicationPolicyStore.WithExecutor(tx).AddOp(ctx, policy)
 	// 3. add replication status
 	_ = r.bucketReplicationStatusStore.WithExecutor(tx).AddOp(ctx, policy, entity.StatusFromOptions(opts))
 	// 4. block routing for custom destination bucket to avoid many-to-one writes from proxy
-	if policy.ToBucket != policy.FromBucket {
+	if !r.disableProxy && policy.ToBucket != policy.FromBucket {
 		_ = r.bucketRoutingStore.WithExecutor(tx).BlockOp(ctx, entity.NewBucketRoutingPolicyID(policy.User, policy.ToBucket))
 	}
 	// 5. start new replication generation
@@ -427,7 +463,7 @@ func (r *policySvc) DeleteBucketReplication(ctx context.Context, policy entity.B
 	// 2. delete replication status
 	_ = r.bucketReplicationStatusStore.WithExecutor(tx).DeleteOp(ctx, policy)
 	// 3. unbock routing for custom destination bucket
-	if policy.ToBucket != policy.FromBucket {
+	if !r.disableProxy && policy.ToBucket != policy.FromBucket {
 		_ = r.bucketRoutingStore.WithExecutor(tx).UnblockOp(ctx, entity.NewBucketRoutingPolicyID(policy.User, policy.ToBucket))
 	}
 	// 4. start new replication generation to drop already created tasks

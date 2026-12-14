@@ -820,3 +820,30 @@ func TestNewBucketReplicationPolicyStore_WithExec(t *testing.T) {
 	r.Len(created, 1)
 	r.EqualValues(policy2, created[0])
 }
+
+func TestReplicationPolicyStores_GetSourceStorage(t *testing.T) {
+	r := require.New(t)
+	c := testutil.SetupRedis(t)
+	ctx := t.Context()
+
+	userStore := NewUserReplicationPolicyStore(c)
+	_, err := userStore.GetSourceStorage(ctx, "user")
+	r.ErrorIs(err, dom.ErrNotFound)
+	r.NoError(userStore.AddOp(ctx, entity.NewUserReplicationPolicy("user", "from", "to")).Get())
+	source, err := userStore.GetSourceStorage(ctx, "user")
+	r.NoError(err)
+	r.Equal("from", source)
+	_, err = userStore.GetSourceStorage(ctx, "other")
+	r.ErrorIs(err, dom.ErrNotFound, "other user has no replication")
+
+	bucketStore := NewBucketReplicationPolicyStore(c)
+	bucketPolicy := entity.NewBucketReplicationPolicy("user", "from", "bucket", "to", "bucket")
+	_, err = bucketStore.GetSourceStorage(ctx, bucketPolicy.LookupID())
+	r.ErrorIs(err, dom.ErrNotFound)
+	r.NoError(bucketStore.AddOp(ctx, bucketPolicy).Get())
+	source, err = bucketStore.GetSourceStorage(ctx, bucketPolicy.LookupID())
+	r.NoError(err)
+	r.Equal("from", source)
+	_, err = bucketStore.GetSourceStorage(ctx, entity.BucketReplicationPolicyID{User: "user", FromBucket: "other"})
+	r.ErrorIs(err, dom.ErrNotFound, "other bucket has no replication")
+}
