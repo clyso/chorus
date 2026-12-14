@@ -1407,16 +1407,22 @@ func Test_ReplicationSingleSource(t *testing.T) {
 			c := testutil.SetupRedis(t)
 			svc := newTestService(t, c, &tasks.QueueServiceMock{}, "main", disableProxy)
 			ctx := t.Context()
+			wantErr := "different from routing"
+			if disableProxy {
+				wantErr = "already has replication from"
+			}
 
 			_, err := svc.AddUserReplicationPolicy(ctx, entity.NewUserReplicationPolicy("user", "main", "one"), entity.ReplicationOptions{})
 			r.NoError(err)
 			err = svc.ValidateUserReplicationCreation(ctx, entity.NewUserReplicationPolicy("user", "one", "two"))
 			r.ErrorIs(err, dom.ErrInvalidArg, "user replication from second source")
+			r.ErrorContains(err, wantErr)
 
 			_, err = svc.AddBucketReplicationPolicy(ctx, entity.NewBucketReplicationPolicy("other", "main", "bucket", "one", "bucket"), entity.ReplicationOptions{})
 			r.NoError(err)
 			err = svc.ValidateBucketReplicationCreation(ctx, entity.NewBucketReplicationPolicy("other", "one", "bucket", "two", "bucket"))
 			r.ErrorIs(err, dom.ErrInvalidArg, "bucket replication from second source")
+			r.ErrorContains(err, wantErr)
 		})
 	}
 }
