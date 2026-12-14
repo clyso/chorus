@@ -249,7 +249,6 @@ func SetupEmbedded(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Con
 	return e
 }
 
-// NewFakeS3Storage starts an in-memory S3 server with generated credentials for the given users.
 func NewFakeS3Storage(t testing.TB, users ...string) s3.Storage {
 	t.Helper()
 	ts := httptest.NewServer(gofakes3.New(s3mem.New()).Server())

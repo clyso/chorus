@@ -67,7 +67,6 @@ func SetupChorus(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Confi
 	return SetupChorusWithRedis(t, testutil.SetupRedisAddr(t), workerConf, proxyConf)
 }
 
-// SetupChorusWithRedis is SetupChorus with the given Redis, e.g. to start Chorus again on the data of a previous one.
 func SetupChorusWithRedis(t testing.TB, redisAddr string, workerConf *worker.Config, proxyConf *proxy.Config) Chorus {
 	t.Helper()
 	var err error
