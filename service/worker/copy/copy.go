@@ -394,7 +394,36 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to F
 		putObjectOpts.DisableContentSha256 = true
 	}
 	source := &sourceReader{obj: fromObject}
-	info, err := toClient.S3().PutObject(ctx, to.Bucket, to.Name, source, stat.Size, putObjectOpts)
+	var body io.Reader = source
+	if stat.Size >= resumeMinSize {
+		resumed := newResumeReader(ctx, io.NopCloser(source), stat.Size, func(offset int64) (io.ReadCloser, error) {
+			opts := minio.GetObjectOptions{VersionID: from.Version}
+			if err := opts.SetRange(offset, 0); err != nil {
+				return nil, err
+			}
+			if stat.ETag != "" {
+				// the rest must belong to the same content the copy started with
+				if err := opts.SetMatchETag(stat.ETag); err != nil {
+					return nil, err
+				}
+			}
+			zerolog.Ctx(ctx).Warn().Int64("offset", offset).Int64("size", stat.Size).
+				Msg("source object read interrupted: resuming from offset")
+			obj, err := fromClient.S3().GetObject(ctx, from.Bucket, from.Name, opts)
+			if err != nil {
+				return nil, err
+			}
+			// keep reading through source so that its error still tells a deleted source object
+			source.obj = obj
+			return struct {
+				io.Reader
+				io.Closer
+			}{source, obj}, nil
+		})
+		defer resumed.Close()
+		body = resumed
+	}
+	info, err := toClient.S3().PutObject(ctx, to.Bucket, to.Name, body, stat.Size, putObjectOpts)
 	if err != nil {
 		if isNotFound(source.err) {
 			return dom.ErrNotFound
