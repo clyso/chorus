@@ -139,7 +139,7 @@ func Test_policySvc_SetBucketRouting(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage)
+			svc := NewService(c, &qs, tt.before.mainStorage, false)
 			ctx := t.Context()
 
 			if tt.before.userRepl != nil {
@@ -257,7 +257,7 @@ func Test_policySvc_DeleteBucketRouting(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage)
+			svc := NewService(c, &qs, tt.before.mainStorage, false)
 			ctx := t.Context()
 
 			if tt.before.userRepl != nil {
@@ -384,7 +384,7 @@ func Test_policySvc_SetUserRouting(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage)
+			svc := NewService(c, &qs, tt.before.mainStorage, false)
 			ctx := t.Context()
 
 			if tt.before.userRepl != nil {
@@ -510,7 +510,7 @@ func Test_policySvc_DeleteUserRouting(t *testing.T) {
 				Paused: map[string]bool{},
 			}
 			r := require.New(t)
-			svc := NewService(c, &qs, tt.before.mainStorage)
+			svc := NewService(c, &qs, tt.before.mainStorage, false)
 			ctx := t.Context()
 
 			if tt.before.userRepl != nil {
@@ -541,5 +541,45 @@ func Test_policySvc_DeleteUserRouting(t *testing.T) {
 				r.False(exists)
 			}
 		})
+	}
+}
+
+func Test_policySvc_RoutingWithoutProxy(t *testing.T) {
+	r := require.New(t)
+	c := testutil.SetupRedis(t)
+	svc := NewService(c, &tasks.QueueServiceMock{}, "", true)
+	ctx := t.Context()
+	bucketID := entity.NewBucketRoutingPolicyID("user", "bucket")
+
+	calls := map[string]func() error{
+		"SetUserRouting":       func() error { return svc.SetUserRouting(ctx, "user", "one") },
+		"DeleteUserRouting":    func() error { return svc.DeleteUserRouting(ctx, "user") },
+		"BlockUserRouting":     func() error { return svc.BlockUserRouting(ctx, "user") },
+		"UnblockUserRouting":   func() error { return svc.UnblockUserRouting(ctx, "user") },
+		"SetBucketRouting":     func() error { return svc.SetBucketRouting(ctx, bucketID, "one") },
+		"DeleteBucketRouting":  func() error { return svc.DeleteBucketRouting(ctx, bucketID) },
+		"BlockBucketRouting":   func() error { return svc.BlockBucketRouting(ctx, bucketID) },
+		"UnblockBucketRouting": func() error { return svc.UnblockBucketRouting(ctx, bucketID) },
+		"GetUserRoutings": func() error {
+			_, err := svc.GetUserRoutings(ctx)
+			return err
+		},
+		"GetUserRoutingBlocks": func() error {
+			_, err := svc.GetUserRoutingBlocks(ctx)
+			return err
+		},
+		"GetBucketRoutings": func() error {
+			_, err := svc.GetBucketRoutings(ctx, "user")
+			return err
+		},
+		"GetBucketRoutingBlocks": func() error {
+			_, err := svc.GetBucketRoutingBlocks(ctx, "user")
+			return err
+		},
+	}
+	for name, call := range calls {
+		err := call()
+		r.ErrorIs(err, dom.ErrNotImplemented, name)
+		r.ErrorContains(err, "storage.disableProxy", name)
 	}
 }

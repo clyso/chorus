@@ -314,7 +314,7 @@ func Test_getActiveZeroDowntimeSwitch(t *testing.T) {
 	c := testutil.SetupRedis(t)
 	qs := &tasks.QueueServiceMock{}
 	tasks.Reset(qs)
-	svc := NewService(c, qs, "main")
+	svc := NewService(c, qs, "main", false)
 	ctx := t.Context()
 
 	t.Run("active res errors", func(t *testing.T) {
@@ -428,7 +428,7 @@ func Test_BuildProxyContext(t *testing.T) {
 	t.Run("empty", func(t *testing.T) {
 		c := testutil.SetupRedis(t)
 		r := require.New(t)
-		svc := NewService(c, &tasks.QueueServiceMock{}, "main")
+		svc := NewService(c, &tasks.QueueServiceMock{}, "main", false)
 		ctx := t.Context()
 
 		proxyCtx, err := svc.BuildProxyContext(ctx, "user", "bucket")
@@ -453,7 +453,7 @@ func Test_BuildProxyContext(t *testing.T) {
 		qs := &tasks.QueueServiceMock{}
 		tasks.Reset(qs)
 		r := require.New(t)
-		svc := NewService(c, qs, "main")
+		svc := NewService(c, qs, "main", false)
 		ctx := t.Context()
 
 		//setup: add user replication
@@ -650,7 +650,7 @@ func Test_BuildProxyContext(t *testing.T) {
 	t.Run("multiple user replications", func(t *testing.T) {
 		c := testutil.SetupRedis(t)
 		r := require.New(t)
-		svc := NewService(c, &tasks.QueueServiceMock{}, "main")
+		svc := NewService(c, &tasks.QueueServiceMock{}, "main", false)
 		ctx := t.Context()
 
 		//setup: add user replication
@@ -717,7 +717,7 @@ func Test_BuildProxyContext(t *testing.T) {
 		qs := &tasks.QueueServiceMock{}
 		tasks.Reset(qs)
 		r := require.New(t)
-		svc := NewService(c, qs, "main")
+		svc := NewService(c, qs, "main", false)
 		ctx := t.Context()
 
 		//setup: add bucket replication
@@ -1020,7 +1020,7 @@ func Test_ContextReplicationGenerations(t *testing.T) {
 			c := testutil.SetupRedis(t)
 			qs := &tasks.QueueServiceMock{}
 			tasks.Reset(qs)
-			svc := NewService(c, qs, "main")
+			svc := NewService(c, qs, "main", false)
 			ctx := t.Context()
 
 			r.NoError(tt.add(svc))
@@ -1073,4 +1073,27 @@ func Test_ContextReplicationGenerations(t *testing.T) {
 			r.Nil(xctx.GetReplicationGenerations(agentCtx), "agent creates tasks only for replication policies")
 		})
 	}
+}
+
+func Test_ContextWithoutProxy(t *testing.T) {
+	r := require.New(t)
+	c := testutil.SetupRedis(t)
+	svc := NewService(c, &tasks.QueueServiceMock{}, "", true)
+	ctx := t.Context()
+	policy := entity.NewBucketReplicationPolicy("user", "two", "bucket", "one", "bucket")
+	_, err := svc.AddBucketReplicationPolicy(ctx, policy, entity.ReplicationOptions{})
+	r.NoError(err)
+
+	_, err = svc.BuildProxyContext(ctx, "user", "bucket")
+	r.ErrorIs(err, dom.ErrNotImplemented)
+	r.ErrorContains(err, "storage.disableProxy")
+	_, err = svc.BuildProxyNoBucketContext(ctx, "user")
+	r.ErrorIs(err, dom.ErrNotImplemented)
+	r.ErrorContains(err, "storage.disableProxy")
+
+	agentCtx, err := svc.BuildAgentContext(ctx, "user", "bucket")
+	r.NoError(err)
+	uid := entity.UniversalFromBucketReplication(policy)
+	r.Equal([]entity.UniversalReplicationID{uid}, xctx.GetReplications(agentCtx))
+	r.EqualValues(1, xctx.GetReplicationGeneration(agentCtx, uid))
 }

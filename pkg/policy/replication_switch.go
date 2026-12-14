@@ -45,6 +45,9 @@ type ReplicationSwitchSvc interface {
 var _ ReplicationSwitchSvc = (*policySvc)(nil)
 
 func (r *policySvc) SetDowntimeReplicationSwitch(ctx context.Context, policy entity.UniversalReplicationID, opts *entity.ReplicationSwitchDowntimeOpts) error {
+	if r.disableProxy {
+		return errProxyDisabled
+	}
 	if err := policy.Validate(); err != nil {
 		return fmt.Errorf("unable to validate replication id: %w", err)
 	}
@@ -161,6 +164,9 @@ func (r *policySvc) updateDowntimeSwitchOpts(ctx context.Context, existing entit
 }
 
 func (r *policySvc) AddZeroDowntimeReplicationSwitch(ctx context.Context, policy entity.UniversalReplicationID, opts *entity.ReplicationSwitchZeroDowntimeOpts) error {
+	if r.disableProxy {
+		return errProxyDisabled
+	}
 	if opts == nil || opts.MultipartTTL <= 0 {
 		return fmt.Errorf("%w: multipartTTL must be set to zero downtime switch options", dom.ErrInvalidArg)
 	}
@@ -234,6 +240,9 @@ func (r *policySvc) validateZeroDowntimeSwitchCreation(ctx context.Context, requ
 }
 
 func (r *policySvc) DeleteReplicationSwitch(ctx context.Context, replID entity.UniversalReplicationID) error {
+	if r.disableProxy {
+		return errProxyDisabled
+	}
 	existing, err := r.GetReplicationSwitchInfo(ctx, replID)
 	if err != nil {
 		return err
@@ -259,6 +268,9 @@ func (r *policySvc) DeleteReplicationSwitch(ctx context.Context, replID entity.U
 }
 
 func (r *policySvc) GetReplicationSwitchInfo(ctx context.Context, replID entity.UniversalReplicationID) (info entity.ReplicationSwitchInfo, err error) {
+	if r.disableProxy {
+		return entity.ReplicationSwitchInfo{}, errProxyDisabled
+	}
 	if err := replID.Validate(); err != nil {
 		return entity.ReplicationSwitchInfo{}, fmt.Errorf("unable to validate replication id: %w", err)
 	}
@@ -285,6 +297,9 @@ func (r *policySvc) GetReplicationSwitchInfo(ctx context.Context, replID entity.
 // UpdateDowntimeSwitchStatus handles downtime switch status transitions
 // and performs corresponding idempotent operations with replication and routing policies
 func (r *policySvc) UpdateDowntimeSwitchStatus(ctx context.Context, replID entity.UniversalReplicationID, newStatus entity.ReplicationSwitchStatus, description string) error {
+	if r.disableProxy {
+		return errProxyDisabled
+	}
 	// validate input
 	if newStatus == "" || newStatus == entity.StatusNotStarted {
 		return fmt.Errorf("status cannot be %s: %w", newStatus, dom.ErrInvalidArg)
@@ -346,6 +361,9 @@ func (r *policySvc) UpdateDowntimeSwitchStatus(ctx context.Context, replID entit
 }
 
 func (r *policySvc) CompleteZeroDowntimeReplicationSwitch(ctx context.Context, replID entity.UniversalReplicationID) error {
+	if r.disableProxy {
+		return errProxyDisabled
+	}
 	info, err := r.GetReplicationSwitchInfo(ctx, replID)
 	if err != nil {
 		return err
