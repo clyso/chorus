@@ -71,8 +71,17 @@ func TestGetConfig(t *testing.T) {
 
 func TestGetConfigDefaults(t *testing.T) {
 	r := require.New(t)
-	_, err := GetConfig()
+	conf, err := GetConfig()
 	r.NoError(err)
+	r.False(conf.Storage.DisableProxy)
+}
+
+func TestGetConfig_DisableProxyEnv(t *testing.T) {
+	r := require.New(t)
+	t.Setenv("CFG_STORAGE_DISABLEPROXY", "true")
+	conf, err := GetConfig()
+	r.NoError(err)
+	r.True(conf.Storage.DisableProxy)
 }
 
 // TestHelmEnvOverrides tests env vars from deploy/chorus/templates/worker/deployment-worker.yaml

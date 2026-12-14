@@ -23,12 +23,38 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/clyso/chorus/pkg/config"
+	"github.com/clyso/chorus/pkg/dom"
 )
 
 func TestGetConfigDefaults(t *testing.T) {
 	r := require.New(t)
-	_, err := GetConfig()
+	conf, err := GetConfig()
 	r.NoError(err)
+	r.False(conf.Storage.DisableProxy)
+}
+
+func TestConfig_Validate_DisableProxy(t *testing.T) {
+	r := require.New(t)
+	const conf = `storage:
+  main: s3
+  storages:
+    s3:
+      type: S3
+      provider: Ceph
+      credentials:
+        user1:
+          accessKeyID: key
+          secretAccessKey: secret
+      address: s3.example.com
+auth:
+  useStorage: s3`
+	t.Setenv("CFG_STORAGE_DISABLEPROXY", "true")
+	res, err := GetConfig(config.Reader(strings.NewReader(conf), "test"))
+	r.NoError(err)
+	r.True(res.Storage.DisableProxy)
+	err = res.Validate()
+	r.ErrorIs(err, dom.ErrInvalidStorageConfig)
+	r.ErrorContains(err, "storage.disableProxy")
 }
 
 // TestHelmEnvOverrides tests env vars from deploy/chorus/templates/proxy/deployment-proxy.yaml

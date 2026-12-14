@@ -91,9 +91,10 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 			fake[name] = fakePort
 			conf.Storage.Storages[name].S3.IsSecure = false
 			conf.Storage.Storages[name].S3.Address = httpLocalhost(fakePort)
-
-			conf.Proxy.Storage.Storages[name].S3.IsSecure = false
-			conf.Proxy.Storage.Storages[name].S3.Address = httpLocalhost(fakePort)
+			if conf.Proxy.Enabled {
+				conf.Proxy.Storage.Storages[name].S3.IsSecure = false
+				conf.Proxy.Storage.Storages[name].S3.Address = httpLocalhost(fakePort)
+			}
 		}
 	}
 

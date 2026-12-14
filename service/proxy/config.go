@@ -59,6 +59,9 @@ func (c *Config) Validate() error {
 	if err := c.Common.Validate(); err != nil {
 		return err
 	}
+	if c.Storage.DisableProxy {
+		return fmt.Errorf("%w: proxy cannot run with storage.disableProxy enabled", dom.ErrInvalidStorageConfig)
+	}
 	if err := c.Storage.Validate(); err != nil {
 		return err
 	}
