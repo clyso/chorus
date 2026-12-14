@@ -510,7 +510,9 @@ type Replication struct {
 	EventSource EventSource `protobuf:"varint,15,opt,name=event_source,json=eventSource,proto3,enum=chorus.EventSource" json:"event_source,omitempty"`
 	// Webhook endpoint URL for this replication (if event source uses webhook).
 	// Read-only, computed by the server.
-	WebhookUrl    string `protobuf:"bytes,16,opt,name=webhook_url,json=webhookUrl,proto3" json:"webhook_url,omitempty"`
+	WebhookUrl string `protobuf:"bytes,16,opt,name=webhook_url,json=webhookUrl,proto3" json:"webhook_url,omitempty"`
+	// true if replication was created with storage.disableProxy.
+	DisableProxy  bool `protobuf:"varint,17,opt,name=disable_proxy,json=disableProxy,proto3" json:"disable_proxy,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -655,6 +657,13 @@ func (x *Replication) GetWebhookUrl() string {
 		return x.WebhookUrl
 	}
 	return ""
+}
+
+func (x *Replication) GetDisableProxy() bool {
+	if x != nil {
+		return x.DisableProxy
+	}
+	return false
 }
 
 // Request list of bucket available for replication for given user and from/to
@@ -2021,7 +2030,7 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\r_event_sourceJ\x04\b\n" +
 	"\x10\v\"S\n" +
 	"\x18ListReplicationsResponse\x127\n" +
-	"\freplications\x18\x01 \x03(\v2\x13.chorus.ReplicationR\freplications\"\xbf\x05\n" +
+	"\freplications\x18\x01 \x03(\v2\x13.chorus.ReplicationR\freplications\"\xe4\x05\n" +
 	"\vReplication\x12%\n" +
 	"\x02id\x18\x01 \x01(\v2\x15.chorus.ReplicationIDR\x02id\x12+\n" +
 	"\x04opts\x18\x02 \x01(\v2\x17.chorus.ReplicationOptsR\x04opts\x129\n" +
@@ -2047,7 +2056,8 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"switchInfo\x88\x01\x01\x126\n" +
 	"\fevent_source\x18\x0f \x01(\x0e2\x13.chorus.EventSourceR\veventSource\x12\x1f\n" +
 	"\vwebhook_url\x18\x10 \x01(\tR\n" +
-	"webhookUrlB\x0e\n" +
+	"webhookUrl\x12#\n" +
+	"\rdisable_proxy\x18\x11 \x01(\bR\fdisableProxyB\x0e\n" +
 	"\f_switch_info\"\x98\x01\n" +
 	"\x17AvailableBucketsRequest\x12\x12\n" +
 	"\x04user\x18\x01 \x01(\tR\x04user\x12!\n" +

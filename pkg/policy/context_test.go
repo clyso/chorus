@@ -314,7 +314,7 @@ func Test_getActiveZeroDowntimeSwitch(t *testing.T) {
 	c := testutil.SetupRedis(t)
 	qs := &tasks.QueueServiceMock{}
 	tasks.Reset(qs)
-	svc := NewService(c, qs, "main", false)
+	svc := newTestService(t, c, qs, "main", false)
 	ctx := t.Context()
 
 	t.Run("active res errors", func(t *testing.T) {
@@ -428,7 +428,7 @@ func Test_BuildProxyContext(t *testing.T) {
 	t.Run("empty", func(t *testing.T) {
 		c := testutil.SetupRedis(t)
 		r := require.New(t)
-		svc := NewService(c, &tasks.QueueServiceMock{}, "main", false)
+		svc := newTestService(t, c, &tasks.QueueServiceMock{}, "main", false)
 		ctx := t.Context()
 
 		proxyCtx, err := svc.BuildProxyContext(ctx, "user", "bucket")
@@ -453,7 +453,7 @@ func Test_BuildProxyContext(t *testing.T) {
 		qs := &tasks.QueueServiceMock{}
 		tasks.Reset(qs)
 		r := require.New(t)
-		svc := NewService(c, qs, "main", false)
+		svc := newTestService(t, c, qs, "main", false)
 		ctx := t.Context()
 
 		//setup: add user replication
@@ -650,7 +650,7 @@ func Test_BuildProxyContext(t *testing.T) {
 	t.Run("multiple user replications", func(t *testing.T) {
 		c := testutil.SetupRedis(t)
 		r := require.New(t)
-		svc := NewService(c, &tasks.QueueServiceMock{}, "main", false)
+		svc := newTestService(t, c, &tasks.QueueServiceMock{}, "main", false)
 		ctx := t.Context()
 
 		//setup: add user replication
@@ -717,7 +717,7 @@ func Test_BuildProxyContext(t *testing.T) {
 		qs := &tasks.QueueServiceMock{}
 		tasks.Reset(qs)
 		r := require.New(t)
-		svc := NewService(c, qs, "main", false)
+		svc := newTestService(t, c, qs, "main", false)
 		ctx := t.Context()
 
 		//setup: add bucket replication
@@ -1020,7 +1020,7 @@ func Test_ContextReplicationGenerations(t *testing.T) {
 			c := testutil.SetupRedis(t)
 			qs := &tasks.QueueServiceMock{}
 			tasks.Reset(qs)
-			svc := NewService(c, qs, "main", false)
+			svc := newTestService(t, c, qs, "main", false)
 			ctx := t.Context()
 
 			r.NoError(tt.add(svc))
@@ -1078,7 +1078,7 @@ func Test_ContextReplicationGenerations(t *testing.T) {
 func Test_ContextWithoutProxy(t *testing.T) {
 	r := require.New(t)
 	c := testutil.SetupRedis(t)
-	svc := NewService(c, &tasks.QueueServiceMock{}, "", true)
+	svc := newTestService(t, c, &tasks.QueueServiceMock{}, "", true)
 	ctx := t.Context()
 	policy := entity.NewBucketReplicationPolicy("user", "two", "bucket", "one", "bucket")
 	_, err := svc.AddBucketReplicationPolicy(ctx, policy, entity.ReplicationOptions{})

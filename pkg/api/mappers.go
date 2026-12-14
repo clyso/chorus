@@ -55,6 +55,7 @@ func replicationToPb(id entity.UniversalReplicationID, value entity.ReplicationS
 		SwitchInfo:    toPbSwitchStatus(value.Switch),
 		EventSource:   eventSourceFromStatus(value.ReplicationStatus),
 		WebhookUrl:    webhookURLFromStatus(value.ReplicationStatus),
+		DisableProxy:  value.DisableProxy,
 	}
 }
 
