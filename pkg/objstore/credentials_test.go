@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"runtime"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -904,4 +905,79 @@ func Test_credsSvc_LegacyKey(t *testing.T) {
 	got, err := svc.GetS3Credentials("s3storage", "legacy_user")
 	r.NoError(err)
 	r.Equal(creds, got)
+}
+
+func Test_credsSvc_ListAllUsers(t *testing.T) {
+	s3Creds := func(users ...string) *s3.Storage {
+		res := &s3.Storage{Credentials: map[string]s3.CredentialsV4{}, StorageAddress: validS3.StorageAddress}
+		for _, u := range users {
+			res.Credentials[u] = s3.CredentialsV4{AccessKeyID: u + "_id", SecretAccessKey: u + "_key"}
+		}
+		return res
+	}
+	swiftCreds := func(users ...string) *swift.Storage {
+		res := &swift.Storage{Credentials: map[string]swift.Credentials{}, StorageAddress: validSwift.StorageAddress}
+		for _, u := range users {
+			res.Credentials[u] = swift.Credentials{Username: u, Password: "password", DomainName: "domain", TenantName: "tenant"}
+		}
+		return res
+	}
+	tests := []struct {
+		name     string
+		storages map[string]Storage
+		want     []string
+	}{
+		{
+			name: "single storage",
+			storages: map[string]Storage{
+				"a": {CommonConfig: CommonConfig{Type: dom.S3}, S3: s3Creds("u2", "u1")},
+			},
+			want: []string{"u1", "u2"},
+		},
+		{
+			name: "overlapping users across storages and types",
+			storages: map[string]Storage{
+				"a": {CommonConfig: CommonConfig{Type: dom.S3}, S3: s3Creds("u3", "u1")},
+				"b": {CommonConfig: CommonConfig{Type: dom.S3}, S3: s3Creds("u1", "u2")},
+				"c": {CommonConfig: CommonConfig{Type: dom.Swift}, Swift: swiftCreds("u4", "u1")},
+			},
+			want: []string{"u1", "u2", "u3", "u4"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := require.New(t)
+			s, err := NewCredsSvc(t.Context(), &Config{Storages: tt.storages}, nil)
+			r.NoError(err)
+			r.Equal(tt.want, s.ListAllUsers())
+		})
+	}
+
+	t.Run("dynamic credentials", func(t *testing.T) {
+		r := require.New(t)
+		ctx := t.Context()
+		pollInterval := 50 * time.Millisecond
+		conf := &Config{
+			Storages: map[string]Storage{
+				"a": {CommonConfig: CommonConfig{Type: dom.S3}, S3: s3Creds("u1")},
+				"b": {CommonConfig: CommonConfig{Type: dom.S3}, S3: s3Creds("u2")},
+				"c": {CommonConfig: CommonConfig{Type: dom.Swift}, Swift: swiftCreds("u1")},
+			},
+			DynamicCredentials: DynamicCredentialsConfig{
+				Enabled:           true,
+				DisableEncryption: true,
+				PollInterval:      pollInterval,
+			},
+		}
+		s, err := NewCredsSvc(ctx, conf, testutil.SetupRedis(t))
+		r.NoError(err)
+		r.Equal([]string{"u1", "u2"}, s.ListAllUsers())
+
+		r.NoError(s.SetS3Credentials(ctx, "b", "u1", s3.CredentialsV4{AccessKeyID: "dyn_id1", SecretAccessKey: "dyn_key1"}))
+		r.NoError(s.SetS3Credentials(ctx, "b", "u3", s3.CredentialsV4{AccessKeyID: "dyn_id3", SecretAccessKey: "dyn_key3"}))
+		r.NoError(s.SetSwiftCredentials(ctx, "c", "u0", swift.Credentials{Username: "u0", Password: "password", DomainName: "domain", TenantName: "tenant"}))
+		r.Eventually(func() bool {
+			return slices.Equal([]string{"u0", "u1", "u2", "u3"}, s.ListAllUsers())
+		}, pollInterval*10, pollInterval/2, "dynamic users must be merged with config users, deduplicated and sorted")
+	})
 }

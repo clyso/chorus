@@ -23,7 +23,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,6 +60,7 @@ type CredsService interface {
 	ValidateReplicationID(id entity.UniversalReplicationID) error
 	HasUser(storage, user string) error
 	ListUsers(storage string) []string
+	ListAllUsers() []string
 
 	GetSwiftCredentials(storage, user string) (swift.Credentials, error)
 	GetS3Credentials(storage, user string) (s3.CredentialsV4, error)
@@ -254,6 +257,16 @@ func (s *credsSvc) ListUsers(storage string) []string {
 		panic(fmt.Sprintf("unsupported storage type %q", storageConf.CommonConfig.Type))
 	}
 	return users
+}
+
+func (s *credsSvc) ListAllUsers() []string {
+	users := map[string]struct{}{}
+	for storage := range s.config.Storages {
+		for _, user := range s.ListUsers(storage) {
+			users[user] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(users))
 }
 
 func (s *credsSvc) MainStorage() string {

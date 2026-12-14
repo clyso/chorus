@@ -445,7 +445,7 @@ func (h *policyHandlers) ListReplications(ctx context.Context, req *pb.ListRepli
 }
 
 func (h *policyHandlers) listBucketReplications(ctx context.Context, filter *pb.ListReplicationsRequest_Filter) ([]*pb.Replication, error) {
-	users := h.credsSvc.ListUsers(h.credsSvc.MainStorage())
+	users := h.credsSvc.ListAllUsers()
 	if filter != nil && filter.User != nil && *filter.User != "" {
 		// filter by user if set
 		users = []string{*filter.User}
@@ -841,7 +841,7 @@ func (h *policyHandlers) ListRoutings(ctx context.Context, req *pb.RoutingsReque
 		Main: h.credsSvc.MainStorage(),
 	}
 
-	users := h.credsSvc.ListUsers(h.credsSvc.MainStorage())
+	users := h.credsSvc.ListAllUsers()
 	if req.Filter != nil && req.Filter.User != nil && *req.Filter.User != "" {
 		// filter by user if set
 		users = []string{*req.Filter.User}
