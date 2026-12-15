@@ -19,11 +19,13 @@ api:
     grpcPort: 0 # host grpc webhook on a separate port. By default will be hosted with management API
     httpPort: 0 # host http webhook on a separate port. By default will be hosted with management API
     baseUrl: "" # externally reachable base URL for webhook endpoints, used for S3 notification push endpoint
+# Define credentialProviders at the root. See docs/dynamic-creds.md#credential-providers.
 storage:
   disableProxy: false # set true to run without chorus proxy. Main storage is not required then
   # main: my_s3_storage # one of the storages in should be main
+  # Deprecated. Applies only to storages that omit credentialProvider.
   dynamicCredentials:
-    enabled: false # set true to enable to manage storage credentials via API
+    enabled: false # When enabled, Redis supplies aliases missing from inline credentials.
     disableEncryption: false
     masterPassword: "" # master password to encrypt/decrypt storage credentials.
     pollInterval: 3s # poll interval to check for updated credentials by chorus replicas

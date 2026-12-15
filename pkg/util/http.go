@@ -35,6 +35,15 @@ func WriteError(ctx context.Context, w http.ResponseWriter, err error) {
 	logLevel := zerolog.ErrorLevel
 
 	switch {
+	case errors.Is(err, dom.ErrCredentialsUnavailable):
+		logLevel = zerolog.WarnLevel
+		s3Err = mclient.ErrorResponse{
+			Code:       "ServiceUnavailable",
+			Message:    "Storage credentials are temporarily unavailable.",
+			BucketName: xctx.GetBucket(ctx),
+			Key:        xctx.GetObject(ctx),
+			StatusCode: http.StatusServiceUnavailable,
+		}
 	case errors.As(err, &s3Err):
 		logLevel = zerolog.InfoLevel
 	case errors.Is(err, dom.ErrAuth):

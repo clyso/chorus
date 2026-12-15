@@ -44,9 +44,18 @@ type RoutingSvc interface {
 
 var _ RoutingSvc = (*policySvc)(nil)
 
-func (r *policySvc) SetBucketRouting(ctx context.Context, id entity.BucketRoutingPolicyID, toStorage string) error {
+// CheckRoutingEnabled lets callers reject routing requests before looking up
+// credentials that a Worker-only deployment may not have.
+func (r *policySvc) CheckRoutingEnabled() error {
 	if r.disableProxy {
 		return fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	}
+	return nil
+}
+
+func (r *policySvc) SetBucketRouting(ctx context.Context, id entity.BucketRoutingPolicyID, toStorage string) error {
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return err
 	}
 	//check if there are no active user-level replications for the user
 	userReplExists, err := r.hasUserReplication(ctx, id.User)
@@ -72,8 +81,8 @@ func (r *policySvc) SetBucketRouting(ctx context.Context, id entity.BucketRoutin
 }
 
 func (r *policySvc) SetUserRouting(ctx context.Context, user string, toStorage string) error {
-	if r.disableProxy {
-		return fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return err
 	}
 	//check if there are no active user-level replications
 	userReplExists, err := r.hasUserReplication(ctx, user)
@@ -88,8 +97,8 @@ func (r *policySvc) SetUserRouting(ctx context.Context, user string, toStorage s
 }
 
 func (r *policySvc) DeleteBucketRouting(ctx context.Context, id entity.BucketRoutingPolicyID) error {
-	if r.disableProxy {
-		return fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return err
 	}
 	// check if there are no dependent bucket-level replications and it is safe to delete
 	bucketReplExists, err := r.hasBucketReplication(ctx, entity.BucketReplicationPolicyID{
@@ -106,8 +115,8 @@ func (r *policySvc) DeleteBucketRouting(ctx context.Context, id entity.BucketRou
 }
 
 func (r *policySvc) DeleteUserRouting(ctx context.Context, user string) error {
-	if r.disableProxy {
-		return fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return err
 	}
 	// check if there are no active user-level replications and it is safe to delete
 	userReplExists, err := r.hasUserReplication(ctx, user)
@@ -121,57 +130,57 @@ func (r *policySvc) DeleteUserRouting(ctx context.Context, user string) error {
 }
 
 func (r *policySvc) GetBucketRoutings(ctx context.Context, user string) (map[string]string, error) {
-	if r.disableProxy {
-		return nil, fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return nil, err
 	}
 	return r.bucketRoutingStore.ListRoutesOp(ctx, user).Get()
 }
 
 func (r *policySvc) GetUserRoutings(ctx context.Context) (map[string]string, error) {
-	if r.disableProxy {
-		return nil, fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return nil, err
 	}
 	return r.userRoutingStore.ListRoutesOp(ctx).Get()
 }
 
 func (r *policySvc) BlockBucketRouting(ctx context.Context, id entity.BucketRoutingPolicyID) error {
-	if r.disableProxy {
-		return fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return err
 	}
 	return r.bucketRoutingStore.BlockOp(ctx, id).Get()
 }
 
 func (r *policySvc) BlockUserRouting(ctx context.Context, user string) error {
-	if r.disableProxy {
-		return fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return err
 	}
 	return r.userRoutingStore.BlockOp(ctx, user).Get()
 }
 
 func (r *policySvc) UnblockBucketRouting(ctx context.Context, id entity.BucketRoutingPolicyID) error {
-	if r.disableProxy {
-		return fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return err
 	}
 	return r.bucketRoutingStore.UnblockOp(ctx, id).Get()
 }
 
 func (r *policySvc) UnblockUserRouting(ctx context.Context, user string) error {
-	if r.disableProxy {
-		return fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return err
 	}
 	return r.userRoutingStore.UnblockOp(ctx, user).Get()
 }
 
 func (r *policySvc) GetBucketRoutingBlocks(ctx context.Context, user string) (map[string]bool, error) {
-	if r.disableProxy {
-		return nil, fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return nil, err
 	}
 	return r.bucketRoutingStore.ListBlocksOp(ctx, user).Get()
 }
 
 func (r *policySvc) GetUserRoutingBlocks(ctx context.Context) (map[string]bool, error) {
-	if r.disableProxy {
-		return nil, fmt.Errorf("%w: routing is not supported with storage.disableProxy", dom.ErrNotImplemented)
+	if err := r.CheckRoutingEnabled(); err != nil {
+		return nil, err
 	}
 	return r.userRoutingStore.ListBlocksOp(ctx).Get()
 }

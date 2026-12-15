@@ -131,7 +131,9 @@ func unaryServerAccessLog(ctx context.Context, req interface{}, info *grpc.Unary
 
 func rpcLogHandler(l zerolog.Logger, err error, _ string) {
 	s := status.Convert(err)
-	code, msg := s.Code(), s.Message()
+	code := s.Code()
+	msg := s.Message()
+
 	switch code {
 	case codes.OK, codes.Canceled, codes.NotFound:
 		l.Debug().Str("grpc_code", code.String()).Str("response_status", "success").Msg(msg)
@@ -193,6 +195,22 @@ func convertApiError(ctx context.Context, err error) error {
 	case errors.Is(err, dom.ErrAuth):
 		code = codes.Unauthenticated
 		mappedErr = dom.ErrAuth
+
+	case errors.Is(err, dom.ErrCredentialsUnavailable):
+		code = codes.Unavailable
+		mappedErr = dom.ErrCredentialsUnavailable
+	case errors.Is(err, dom.ErrCredentialsReadOnly):
+		// Clients distinguish read-only configuration from a denied write by its public reason.
+		code = codes.PermissionDenied
+		mappedErr = dom.ErrCredentialsReadOnly
+		details = append(details, &errdetails.ErrorInfo{Reason: mappedErr.Error()})
+	case errors.Is(err, dom.ErrCredentialsWriteDenied):
+		code = codes.PermissionDenied
+		mappedErr = dom.ErrCredentialsWriteDenied
+	case errors.Is(err, dom.ErrCredentialsConflict):
+		code = codes.Aborted
+		mappedErr = dom.ErrCredentialsConflict
+
 	case errors.Is(err, dom.ErrInvalidStorageConfig):
 		code = codes.InvalidArgument
 		mappedErr = dom.ErrInvalidStorageConfig

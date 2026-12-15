@@ -7,17 +7,16 @@ Hosts management [gRPC](../../proto/chorus/chorus.proto) API on port `:9670` and
 
 Set storage and Redis credentials in [config.yaml](./config.yaml) and run.
 
-The config file contains commented examples for:
-- S3 storage configuration
-- Swift storage configuration (requires `authURL` and Keystone credentials)
-- Dynamic credentials (manage credentials via API instead of config)
+The config file contains commented examples for S3, Swift (requires `authURL` and Keystone credentials) and dynamic credentials.
 
 ## Configuration
 
 See [config.yaml](./config.yaml) for all options with examples.
 
-Key settings:
-- `storage.storages` - S3 and Swift storage definitions with credentials
-- `storage.dynamicCredentials` - enable API-based credential management
+- `storage.storages` - S3 and Swift storage definitions with credentials or a `credentialProvider` name
+- `credentialProviders` - [named Redis, Vault and filesystem providers](../../docs/dynamic-creds.md#credential-providers) for individual storages
+- `storage.dynamicCredentials` - legacy Redis credentials for storages without a named provider
 - `api.enabled` - enable management API (required for chorctl)
 - `concurrency` - max parallel replication tasks
+
+See [dynamic credentials](../../docs/dynamic-creds.md) for setup, migration and rotation.

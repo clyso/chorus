@@ -17,20 +17,35 @@ package env
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	_ "embed"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 
+	"git.deuxfleurs.fr/garage-sdk/garage-admin-sdk-golang"
 	"github.com/alicebob/miniredis/v2"
+	"github.com/containerd/errdefs"
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack"
 	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/domains"
@@ -43,21 +58,38 @@ import (
 	"github.com/johannesboyne/gofakes3"
 	"github.com/johannesboyne/gofakes3/backend/s3mem"
 	"github.com/moby/moby/api/types/container"
+	vaultapi "github.com/openbao/openbao/api/v2"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/network"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-func init() {
-	// Disable HTTP keep-alive for the default transport.
-	// Keystone's uwsgi http-socket mode closes connections between requests,
-	// causing EOF errors when Go's HTTP client reuses pooled connections.
-	if t, ok := http.DefaultTransport.(*http.Transport); ok {
-		t.DisableKeepAlives = true
-	}
-}
-
 const (
+	CVaultImage           = "hashicorp/vault@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6"
+	COpenBaoImage         = "quay.io/openbao/openbao@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9"
+	CVaultPort            = 8200
+	CVaultMount           = "chorus-kv"
+	CVaultCommand         = "vault"
+	COpenBaoCommand       = "bao"
+	CVaultConfigPath      = "/etc/chorus-vault.hcl"
+	CVaultCertificatePath = "/etc/chorus-vault.crt"
+	CVaultKeyPath         = "/etc/chorus-vault.key"
+	CVaultCAFile          = "ca.pem"
+	CVaultFileMode        = 0o600
+	// Docker copies files as root. The isolated test servers run as vault or openbao.
+	CVaultContainerFileMode = 0o444
+	CVaultStartupTimeout    = 45 * time.Second
+	CVaultRequestTimeout    = 5 * time.Second
+	CVaultBodyLimit         = 1 << 20
+	CVaultTokenTTL          = 10 * time.Minute
+	CVaultCertValidity      = 24 * time.Hour
+	CVaultCertClockSkew     = time.Minute
+	CVaultCASerial          = 1
+	CVaultServerSerial      = 2
+	CVaultUnsealShares      = 1
+	CVaultEngine            = "kv-v2"
+	CVaultLogTimeout        = time.Second
+
 	CRedisImage    = "redis:8.4.0-alpine"
 	CRedisPort     = 6379
 	CRedisPassword = "password"
@@ -101,19 +133,21 @@ const (
 
 	CGarageImage             = "dxflrs/garage:v1.0.1"
 	CGarageReplicationFactor = 1
+	CGarageLayoutVersion     = 1
 	CGarageRPCSecret         = "d90f9a1e0d5c4a5d8f1b7c3e6a2d4b8f0c1e3a5d7b9f2c4e6a8d0b1f3c5e7a9d"
 	CGarageS3Port            = 3900
 	CGarageRPCPort           = 3901
 	CGarageAdminPort         = 3903
 	CGarageRegion            = "garage"
 	CGarageZone              = "dc1"
-	CGarageKeyPermPath       = "/v1/key"
-	CGarageCapacityBytes     = 1_000_000_000
-	CGarageKeyName           = "chorus"
-	CGarageAccessToken       = "GK0123456789abcdef01234567"
-	CGarageSecretToken       = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	CGarageAdminToken        = "garage-admin-token"
-	CGarageConfigPath        = "/etc/garage.toml"
+
+	CGarageCapacityBytes  = 1_000_000_000
+	CGarageKeyName        = "chorus"
+	CGarageAccessToken    = "GK0123456789abcdef01234567"
+	CGarageSecretToken    = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	CGarageAdminToken     = "garage-admin-token"
+	CGarageConfigPath     = "/etc/garage.toml"
+	CGarageHealthInterval = 200 * time.Millisecond
 
 	CSeaweedFSImage        = "chrislusf/seaweedfs:3.80"
 	CSeaweedFSS3Port       = 8333
@@ -132,7 +166,8 @@ const (
 	CCephSystemUserSecretToken = "superuser"
 	CCephAPIPort               = 8080
 
-	CContainerStopDeadline = 10 * time.Second
+	CContainerStopDeadline   = 10 * time.Second
+	CComponentCleanupTimeout = 30 * time.Second
 
 	CNATPortTemplate = "%d/tcp"
 )
@@ -142,13 +177,24 @@ var (
 	proxyServerConf string
 	//go:embed ceph-keystone.conf
 	cephKeystoneConf string
+	//go:embed vault.hcl
+	vaultConf string
 	//go:embed garage.toml
 	garageConf string
 	//go:embed seaweedfs-s3.json
 	seaweedFSS3Conf string
 )
 
-// ComponentOption interface to support Functional options for test-containers.
+func init() {
+	// Disable HTTP keep-alive for the default transport.
+	// Keystone's uwsgi http-socket mode closes connections between requests,
+	// causing EOF errors when Go's HTTP client reuses pooled connections.
+	if t, ok := http.DefaultTransport.(*http.Transport); ok {
+		t.DisableKeepAlives = true
+	}
+}
+
+// ComponentOption configures a test container before it starts.
 type ComponentOption interface {
 	apply(*ComponentCreationConfig)
 }
@@ -248,6 +294,11 @@ type ContainerPort struct {
 	Forwarded int
 }
 
+// LocalAddress uses the mapped port reachable from the test process.
+func (host ContainerHost) LocalAddress(port ContainerPort) string {
+	return net.JoinHostPort(host.Local, strconv.Itoa(port.Forwarded))
+}
+
 type ComponentCreationConfig struct {
 	InstantiateFunc func(context.Context, *TestEnvironment, string, *ComponentCreationConfig) error
 	Region          string
@@ -255,6 +306,13 @@ type ComponentCreationConfig struct {
 	DisabledLogs    []string
 	HostAccessPorts []int
 	Container       bool
+}
+
+type VaultAccessConfig struct {
+	Host      ContainerHost
+	RootToken string
+	CAPEM     []byte
+	Port      ContainerPort
 }
 
 type RedisAccessConfig struct {
@@ -285,6 +343,15 @@ type KeystoneAccessConfig struct {
 	TenantName     string
 	ExternalPort   ContainerPort
 	AdminPort      ContainerPort
+}
+
+func keystoneIdentityEndpoint(host string, port int) string {
+	endpoint := url.URL{
+		Scheme: "http",
+		Host:   net.JoinHostPort(host, strconv.Itoa(port)),
+		Path:   "/v3",
+	}
+	return endpoint.String()
 }
 
 type StorageKeystoneAccessConfig struct {
@@ -346,6 +413,12 @@ type SwiftProxyConfigTemplateValues struct {
 	ExternalAuthPort int
 }
 
+type VaultConfigTemplateValues struct {
+	CertificatePath string
+	KeyPath         string
+	Port            int
+}
+
 type GarageConfigTemplateValues struct {
 	RPCSecret         string
 	AdminToken        string
@@ -381,6 +454,7 @@ type TestEnvironment struct {
 	network         *testcontainers.DockerNetwork
 	accessConfigs   map[string]any
 	terminators     map[string]Terminator
+	lock            sync.Mutex
 }
 
 func NewTestEnvironment(ctx context.Context, envConfig map[string]ComponentCreationConfig) (*TestEnvironment, error) {
@@ -391,33 +465,80 @@ func NewTestEnvironment(ctx context.Context, envConfig map[string]ComponentCreat
 		terminators:     make(map[string]Terminator, configLen),
 	}
 
+	cleanupCtx := context.WithoutCancel(ctx)
 	for componentName, componentConfig := range envConfig {
 		if err := instantiate(ctx, env, componentName, &componentConfig); err != nil {
-			return nil, fmt.Errorf("unable to create component instance %s: %w", componentName, err)
+			setupErr := fmt.Errorf("unable to create component instance %s: %w", componentName, err)
+			return nil, errors.Join(setupErr, env.Terminate(cleanupCtx))
 		}
 	}
 
-	go func() {
-		<-ctx.Done()
-		_ = env.Terminate(ctx)
-	}()
+	context.AfterFunc(ctx, func() {
+		// Callers that rely on cancellation have no return path for cleanup errors.
+		if err := env.Terminate(cleanupCtx); err != nil {
+			log.Printf("unable to clean up test environment after cancellation: %v", err)
+		}
+	})
 
 	return env, nil
 }
 
 func (r *TestEnvironment) Terminate(ctx context.Context) error {
+	// Cancellation can race with explicit teardown. Retry only resources still in use.
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	var errs []error
 	for name, terminate := range r.terminators {
-		if err := terminate(ctx); err != nil {
-			return fmt.Errorf("unable to stop component %s: %w", name, err)
+		// Containers stop serially. One slow stop must not exhaust the next one's grace period.
+		stopCtx, cancel := context.WithTimeout(ctx, CComponentCleanupTimeout)
+		err := terminate(stopCtx)
+		cancel()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("unable to stop component %s: %w", name, err))
+			continue
 		}
+
+		// A retry should only visit resources that failed to terminate.
+		delete(r.terminators, name)
 	}
+
+	if err := r.removeNetwork(ctx); err != nil {
+		errs = append(errs, err)
+	}
+
+	return errors.Join(errs...)
+}
+
+func (r *TestEnvironment) removeNetwork(ctx context.Context) error {
 	if r.network == nil {
 		return nil
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, CComponentCleanupTimeout)
+	defer cancel()
+
 	if err := r.network.Remove(ctx); err != nil {
 		return fmt.Errorf("unable to remove network: %w", err)
 	}
+
+	// The cancellation callback may run after an explicit Terminate.
+	r.network = nil
 	return nil
+}
+
+func (r *TestEnvironment) GetVaultAccessConfig(instanceName string) (*VaultAccessConfig, error) {
+	instanceAccessCfg, ok := r.accessConfigs[instanceName]
+	if !ok {
+		return nil, fmt.Errorf("unable to find instance %s", instanceName)
+	}
+
+	vaultAccessCfg, ok := instanceAccessCfg.(VaultAccessConfig)
+	if !ok {
+		return nil, fmt.Errorf("instance %s has no Vault access configuration", instanceName)
+	}
+
+	return &vaultAccessCfg, nil
 }
 
 func (r *TestEnvironment) GetRedisAccessConfig(instanceName string) (*RedisAccessConfig, error) {
@@ -561,6 +682,31 @@ func AsMinio(opts ...ComponentOption) ComponentCreationConfig {
 	return cfg
 }
 
+// AsVault starts Vault CE with a TLS listener and a KV v2 mount requiring check-and-set.
+// The test certificate covers localhost and both loopback addresses. Run the
+// Vault and OpenBao components with Docker ports published on the local host.
+func AsVault(opts ...ComponentOption) ComponentCreationConfig {
+	return vaultComponent(CVaultImage, CVaultCommand, opts...)
+}
+
+// AsOpenBao uses the same KV v2 configuration as AsVault.
+func AsOpenBao(opts ...ComponentOption) ComponentCreationConfig {
+	return vaultComponent(COpenBaoImage, COpenBaoCommand, opts...)
+}
+
+func vaultComponent(image, command string, opts ...ComponentOption) ComponentCreationConfig {
+	cfg := ComponentCreationConfig{
+		InstantiateFunc: func(ctx context.Context, env *TestEnvironment, name string, config *ComponentCreationConfig) error {
+			return startVaultInstance(ctx, env, name, config, image, command)
+		},
+		Container: true,
+	}
+	for _, opt := range opts {
+		opt.apply(&cfg)
+	}
+	return cfg
+}
+
 func AsRedis(opts ...ComponentOption) ComponentCreationConfig {
 	cfg := ComponentCreationConfig{
 		InstantiateFunc: startRedisInstance,
@@ -676,7 +822,7 @@ func startSwiftInstance(ctx context.Context, env *TestEnvironment, componentName
 	}
 
 	providerClient, err := openstack.AuthenticatedClient(ctx, gophercloud.AuthOptions{
-		IdentityEndpoint: fmt.Sprintf("http://%s:%d/v3", keystoneEnv.Host.Local, keystoneEnv.ExternalPort.Forwarded),
+		IdentityEndpoint: keystoneIdentityEndpoint(keystoneEnv.Host.Local, keystoneEnv.ExternalPort.Forwarded),
 		Username:         keystoneEnv.User,
 		Password:         keystoneEnv.Password,
 		DomainName:       CKeystoneAdminDomainName,
@@ -732,9 +878,7 @@ func startSwiftInstance(ctx context.Context, env *TestEnvironment, componentName
 
 	swiftService, err := services.Create(ctx, identityClient, services.CreateOpts{
 		Type: CKeystoneObjectStoreServiceType,
-		Extra: map[string]any{
-			"name": CKeystoneSwiftServiceName,
-		},
+		Name: CKeystoneSwiftServiceName,
 	}).Extract()
 	if err != nil {
 		return fmt.Errorf("unable to create swift service: %w", err)
@@ -777,18 +921,17 @@ func startSwiftInstance(ctx context.Context, env *TestEnvironment, componentName
 		return fmt.Errorf("unable to create proxy config out of template: %w", err)
 	}
 
-	natPortString := fmt.Sprintf(CNATPortTemplate, CSwiftPort)
-	natPort := natPortString
+	natPort := fmt.Sprintf(CNATPortTemplate, CSwiftPort)
+
 	req := testcontainers.ContainerRequest{
 		Image:      CSwiftImage,
 		WaitingFor: wait.ForHTTP("/healthcheck").WithPort(natPort).WithStartupTimeout(5 * time.Minute),
 		HostConfigModifier: func(hc *container.HostConfig) {
-			hc.AutoRemove = true
 			// swift.common.utils.checksum opens an AF_ALG socket at import,
 			// which the default seccomp profile denies.
 			hc.SecurityOpt = []string{"seccomp=unconfined"}
 		},
-		ExposedPorts: []string{natPortString},
+		ExposedPorts: []string{natPort},
 		Networks:     []string{env.network.Name},
 		Files: []testcontainers.ContainerFile{
 			{
@@ -803,7 +946,7 @@ func startSwiftInstance(ctx context.Context, env *TestEnvironment, componentName
 		},
 	}
 
-	container, err := startContainer(ctx, req)
+	container, err := env.startContainer(ctx, componentName, req)
 	if err != nil {
 		return fmt.Errorf("unable to start swift container: %w", err)
 	}
@@ -865,18 +1008,14 @@ func startSwiftInstance(ctx context.Context, env *TestEnvironment, componentName
 			ResellerRole: resellerRole,
 		},
 	}
-	env.terminators[componentName] = func(ctx context.Context) error {
-		return stopContainer(ctx, container)
-	}
 
 	return nil
 }
 
 func startKeystoneInstance(ctx context.Context, env *TestEnvironment, componentName string, componentConfig *ComponentCreationConfig) error {
-	adminNATPortString := fmt.Sprintf(CNATPortTemplate, CKeystoneAdminPort)
-	externalNATPortString := fmt.Sprintf(CNATPortTemplate, CKeystoneExternalPort)
-	adminNATPort := adminNATPortString
-	externalNATPort := externalNATPortString
+	adminNATPort := fmt.Sprintf(CNATPortTemplate, CKeystoneAdminPort)
+	externalNATPort := fmt.Sprintf(CNATPortTemplate, CKeystoneExternalPort)
+
 	req := testcontainers.ContainerRequest{
 		Image:      CKeystoneImage,
 		WaitingFor: wait.ForHTTP("/v3").WithPort(externalNATPort),
@@ -885,18 +1024,18 @@ func startKeystoneInstance(ctx context.Context, env *TestEnvironment, componentN
 			"ADMIN_USERNAME":    CKeystoneAdminUsername,
 			"ADMIN_PASSWORD":    CKeystoneAdminPassword,
 		},
-		HostConfigModifier: func(hc *container.HostConfig) {
-			hc.AutoRemove = true
+		ExposedPorts: []string{
+			adminNATPort,
+			externalNATPort,
 		},
-		ExposedPorts: []string{adminNATPortString, externalNATPortString},
-		Networks:     []string{env.network.Name},
+		Networks: []string{env.network.Name},
 		LogConsumerCfg: &testcontainers.LogConsumerConfig{
 			Opts:      []testcontainers.LogProductionOption{testcontainers.WithLogProductionTimeout(1 * time.Second)},
 			Consumers: []testcontainers.LogConsumer{NewContainerLogConsumer(componentName, componentConfig.DisabledLogs)},
 		},
 	}
 
-	container, err := startContainer(ctx, req)
+	container, err := env.startContainer(ctx, componentName, req)
 	if err != nil {
 		return fmt.Errorf("unable to start keystone container: %w", err)
 	}
@@ -922,7 +1061,7 @@ func startKeystoneInstance(ctx context.Context, env *TestEnvironment, componentN
 	}
 
 	providerClient, err := openstack.AuthenticatedClient(ctx, gophercloud.AuthOptions{
-		IdentityEndpoint: fmt.Sprintf("http://%s:%d/v3", containerHost, externalForwardedPort.Num()),
+		IdentityEndpoint: keystoneIdentityEndpoint(containerHost, int(externalForwardedPort.Num())),
 		Username:         CKeystoneAdminUsername,
 		Password:         CKeystoneAdminPassword,
 		DomainName:       CKeystoneAdminDomainName,
@@ -987,27 +1126,442 @@ func startKeystoneInstance(ctx context.Context, env *TestEnvironment, componentN
 		TenantName:     CKeystoneAdminTenantName,
 		ServiceProject: serviceProject,
 	}
-	env.terminators[componentName] = func(ctx context.Context) error {
-		return stopContainer(ctx, container)
+
+	return nil
+}
+
+type vaultCertificates struct {
+	ca     []byte
+	server []byte
+	key    []byte
+}
+
+func newVaultCertificates() (*vaultCertificates, error) {
+	now := time.Now()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("unable to generate CA key: %w", err)
+	}
+
+	ca := &x509.Certificate{
+		SerialNumber:          big.NewInt(CVaultCASerial),
+		Subject:               pkix.Name{CommonName: "Chorus Vault test CA"},
+		NotBefore:             now.Add(-CVaultCertClockSkew),
+		NotAfter:              now.Add(CVaultCertValidity),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+
+	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create CA certificate: %w", err)
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("unable to generate server key: %w", err)
+	}
+
+	cert := &x509.Certificate{
+		SerialNumber: big.NewInt(CVaultServerSerial),
+		Subject:      pkix.Name{CommonName: "Chorus Vault server"},
+		NotBefore:    ca.NotBefore,
+		NotAfter:     ca.NotAfter,
+		DNSNames:     []string{"localhost"},
+		IPAddresses: []net.IP{
+			net.IPv4(127, 0, 0, 1),
+			net.IPv6loopback,
+		},
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+
+	certDER, err := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, caKey)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create server certificate: %w", err)
+	}
+
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("unable to marshal server key: %w", err)
+	}
+
+	return &vaultCertificates{
+		ca: pem.EncodeToMemory(&pem.Block{
+			Type:  "CERTIFICATE",
+			Bytes: caDER,
+		}),
+		server: pem.EncodeToMemory(&pem.Block{
+			Type:  "CERTIFICATE",
+			Bytes: certDER,
+		}),
+		key: pem.EncodeToMemory(&pem.Block{
+			Type:  "PRIVATE KEY",
+			Bytes: keyDER,
+		}),
+	}, nil
+}
+
+func (cfg *VaultAccessConfig) Address() string {
+	address := url.URL{
+		Scheme: "https",
+		Host:   cfg.Host.LocalAddress(cfg.Port),
+	}
+	return address.String()
+}
+
+func (cfg *VaultAccessConfig) tlsConfig() (*tls.Config, error) {
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(cfg.CAPEM) {
+		return nil, errors.New("invalid Vault CA certificate")
+	}
+
+	return &tls.Config{
+		RootCAs:    roots,
+		MinVersion: tls.VersionTLS12,
+	}, nil
+}
+
+// Client creates an independent SDK client for the caller's chosen identity.
+func (cfg *VaultAccessConfig) Client(token string) (*vaultapi.Client, error) {
+	tlsConfig, err := cfg.tlsConfig()
+	if err != nil {
+		return nil, err
+	}
+
+	// NewConfig ignores VAULT_* and BAO_* from the developer's environment.
+	config := vaultapi.NewConfig()
+	config.Address = cfg.Address()
+	config.Timeout = CVaultRequestTimeout
+	config.MaxRetries = 0
+	config.DisableRedirects = true
+
+	config.HttpClient.Timeout = CVaultRequestTimeout
+	config.HttpClient.Transport = &http.Transport{
+		TLSClientConfig:   tlsConfig,
+		DisableKeepAlives: true,
+	}
+
+	client, err := vaultapi.NewClient(config)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create Vault client: %w", err)
+	}
+
+	client.SetToken(token)
+	return client.WithResponseCallbacks(limitVaultResponse), nil
+}
+
+func limitVaultResponse(resp *vaultapi.Response) {
+	// The SDK buffers error bodies before returning them to the caller.
+	resp.Body = http.MaxBytesReader(nil, resp.Body, CVaultBodyLimit)
+}
+
+type vaultKVConfig struct {
+	CASRequired bool `json:"cas_required"`
+}
+
+// Each bootstrap or policy installation gets its own sequence of SDK calls.
+// The SDK treats all 2xx and 3xx statuses as success and hides the HTTP result.
+type vaultSetupClient struct {
+	client *vaultapi.Client
+	status int
+}
+
+func newVaultSetupClient(client *vaultapi.Client) *vaultSetupClient {
+	setup := new(vaultSetupClient)
+	setup.client = client.WithResponseCallbacks(limitVaultResponse, func(resp *vaultapi.Response) {
+		setup.status = resp.StatusCode
+	})
+
+	return setup
+}
+
+func (setup *vaultSetupClient) checkResponse(expected int, err error) error {
+	status := setup.status
+	setup.status = 0
+
+	if status == 0 && err != nil {
+		return err
+	}
+	if status != expected {
+		return fmt.Errorf("unexpected Vault HTTP status %d, expected %d", status, expected)
+	}
+
+	// Even a successful HTTP response can surface provider text in an SDK
+	// decoding error. Keep transport and cancellation errors inspectable.
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if _, ok := errors.AsType[net.Error](err); ok {
+		return err
+	}
+
+	return fmt.Errorf("invalid Vault response for HTTP status %d", status)
+}
+
+func (setup *vaultSetupClient) initialize(ctx context.Context) (string, error) {
+	// Each test server has a single node and a single unseal share.
+	sys := setup.client.Sys()
+	initialized, err := sys.InitWithContext(ctx, &vaultapi.InitRequest{
+		SecretShares:    CVaultUnsealShares,
+		SecretThreshold: CVaultUnsealShares,
+	})
+	if err := setup.checkResponse(http.StatusOK, err); err != nil {
+		return "", fmt.Errorf("unable to initialize Vault: %w", err)
+	}
+
+	if initialized.RootToken == "" || len(initialized.KeysB64) != CVaultUnsealShares {
+		return "", errors.New("invalid Vault initialization response")
+	}
+
+	state, err := sys.UnsealWithContext(ctx, initialized.KeysB64[0])
+	if err := setup.checkResponse(http.StatusOK, err); err != nil {
+		return "", fmt.Errorf("unable to unseal Vault: %w", err)
+	}
+
+	if state.Sealed {
+		return "", errors.New("vault server is still sealed")
+	}
+
+	setup.client.SetToken(initialized.RootToken)
+	mount := &vaultapi.MountInput{Type: CVaultEngine}
+	err = sys.MountWithContext(ctx, CVaultMount, mount)
+	if err := setup.checkResponse(http.StatusNoContent, err); err != nil {
+		return "", fmt.Errorf("unable to mount KV v2 at %q: %w", CVaultMount, err)
+	}
+
+	if err := setup.requireCheckAndSet(ctx); err != nil {
+		return "", err
+	}
+
+	return initialized.RootToken, nil
+}
+
+func (setup *vaultSetupClient) requireCheckAndSet(ctx context.Context) error {
+	body, err := json.Marshal(vaultKVConfig{CASRequired: true})
+	if err != nil {
+		return fmt.Errorf("unable to encode Vault KV settings: %w", err)
+	}
+
+	// WriteBytes can return a nil result for other statuses. Only 204
+	// confirms that the mount accepted the check-and-set requirement.
+	configPath := path.Join(CVaultMount, "config")
+	_, err = setup.client.Logical().WriteBytesWithContext(ctx, configPath, body)
+	if err := setup.checkResponse(http.StatusNoContent, err); err != nil {
+		return fmt.Errorf("unable to require check-and-set at %q: %w", CVaultMount, err)
 	}
 
 	return nil
 }
 
+// VaultPolicy grants an isolated test identity access to specific KV paths.
+type VaultPolicy struct {
+	Name  string
+	rules []vaultRule
+}
+
+type vaultRule struct {
+	path         string
+	capabilities []string
+}
+
+func (p *VaultPolicy) Grant(path string, capabilities ...string) {
+	// CreateToken serializes the grants later, after the caller may have reused its slice.
+	p.rules = append(p.rules, vaultRule{
+		path:         path,
+		capabilities: slices.Clone(capabilities),
+	})
+}
+
+func (p *VaultPolicy) CreateToken(ctx context.Context, admin *vaultapi.Client) (string, error) {
+	var rules strings.Builder
+	for _, rule := range p.rules {
+		capabilities, err := json.Marshal(rule.capabilities)
+		if err != nil {
+			return "", fmt.Errorf("unable to encode Vault policy %q: %w", p.Name, err)
+		}
+
+		fmt.Fprintf(&rules, "path %q { capabilities = %s }\n", rule.path, capabilities)
+	}
+
+	setup := newVaultSetupClient(admin)
+	err := setup.client.Sys().PutPolicyWithContext(ctx, p.Name, rules.String())
+	if err := setup.checkResponse(http.StatusNoContent, err); err != nil {
+		return "", fmt.Errorf("unable to install Vault policy %q: %w", p.Name, err)
+	}
+
+	token, err := setup.client.Auth().Token().CreateWithContext(ctx, &vaultapi.TokenCreateRequest{
+		Policies:        []string{p.Name},
+		NoDefaultPolicy: true,
+		TTL:             CVaultTokenTTL.String(),
+	})
+	if err := setup.checkResponse(http.StatusOK, err); err != nil {
+		return "", fmt.Errorf("unable to issue a token for Vault policy %q: %w", p.Name, err)
+	}
+
+	if token == nil || token.Auth == nil || token.Auth.ClientToken == "" {
+		return "", fmt.Errorf("vault returned an empty token for policy %q", p.Name)
+	}
+
+	return token.Auth.ClientToken, nil
+}
+
+func vaultContainerFiles(certs *vaultCertificates) ([]testcontainers.ContainerFile, error) {
+	config, err := template.New(CVaultConfigPath).Parse(vaultConf)
+	if err != nil {
+		return nil, fmt.Errorf("unable to parse Vault config template: %w", err)
+	}
+
+	var content bytes.Buffer
+	if err := config.Execute(&content, VaultConfigTemplateValues{
+		Port:            CVaultPort,
+		CertificatePath: CVaultCertificatePath,
+		KeyPath:         CVaultKeyPath,
+	}); err != nil {
+		return nil, fmt.Errorf("unable to render Vault config: %w", err)
+	}
+
+	return []testcontainers.ContainerFile{
+		{
+			Reader:            &content,
+			ContainerFilePath: CVaultConfigPath,
+			FileMode:          CVaultContainerFileMode,
+		},
+		{
+			Reader:            bytes.NewReader(certs.server),
+			ContainerFilePath: CVaultCertificatePath,
+			FileMode:          CVaultContainerFileMode,
+		},
+		{
+			Reader:            bytes.NewReader(certs.key),
+			ContainerFilePath: CVaultKeyPath,
+			FileMode:          CVaultContainerFileMode,
+		},
+	}, nil
+}
+
+func startVaultInstance(
+	ctx context.Context, env *TestEnvironment, componentName string, componentConfig *ComponentCreationConfig, image, command string,
+) error {
+	ctx, cancel := context.WithTimeout(ctx, CVaultStartupTimeout)
+	defer cancel()
+
+	certs, err := newVaultCertificates()
+	if err != nil {
+		return err
+	}
+
+	files, err := vaultContainerFiles(certs)
+	if err != nil {
+		return err
+	}
+
+	cfg := VaultAccessConfig{CAPEM: certs.ca}
+	tlsConfig, err := cfg.tlsConfig()
+	if err != nil {
+		return err
+	}
+
+	natPort := fmt.Sprintf(CNATPortTemplate, CVaultPort)
+
+	req := testcontainers.ContainerRequest{
+		Image:      image,
+		Entrypoint: []string{command},
+		Cmd: []string{
+			"server",
+			"-config",
+			CVaultConfigPath,
+		},
+		Files:        files,
+		ExposedPorts: []string{natPort},
+		Networks:     []string{env.network.Name},
+		LogConsumerCfg: &testcontainers.LogConsumerConfig{
+			Opts:      []testcontainers.LogProductionOption{testcontainers.WithLogProductionTimeout(CVaultLogTimeout)},
+			Consumers: []testcontainers.LogConsumer{NewContainerLogConsumer(componentName, componentConfig.DisabledLogs)},
+		},
+		// A new server reports HTTP 501 until we initialize it below.
+		WaitingFor: wait.ForHTTP("/v1/sys/health").
+			WithPort(natPort).
+			WithTLS(true, tlsConfig).
+			WithStatusCodeMatcher(func(code int) bool { return code == http.StatusNotImplemented }),
+	}
+	if image == CVaultImage {
+		// Avoid anonymous volumes for the directories declared by the Vault image.
+		req.Tmpfs = map[string]string{
+			"/vault/file": "rw",
+			"/vault/logs": "rw",
+		}
+	}
+
+	instance, err := env.startContainer(ctx, componentName, req)
+	if err != nil {
+		return fmt.Errorf("unable to start %s container: %w", command, err)
+	}
+
+	ip, err := instance.ContainerIP(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to get %s container IP: %w", command, err)
+	}
+
+	host, err := instance.Host(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to get %s container host: %w", command, err)
+	}
+
+	port, err := instance.MappedPort(ctx, natPort)
+	if err != nil {
+		return fmt.Errorf("unable to get %s forwarded port: %w", command, err)
+	}
+
+	cfg.Host = ContainerHost{
+		NAT:   ip,
+		Local: host,
+	}
+	cfg.Port = ContainerPort{
+		Exposed:   CVaultPort,
+		Forwarded: int(port.Num()),
+	}
+
+	bootstrap, err := cfg.Client("")
+	if err != nil {
+		return err
+	}
+
+	setup := newVaultSetupClient(bootstrap)
+	cfg.RootToken, err = setup.initialize(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to prepare %s for credential tests: %w", command, err)
+	}
+
+	env.accessConfigs[componentName] = cfg
+	return nil
+}
+
 func startRedisInstance(ctx context.Context, env *TestEnvironment, componentName string, componentConfig *ComponentCreationConfig) error {
-	natPortString := fmt.Sprintf(CNATPortTemplate, CRedisPort)
-	natPort := natPortString
+	natPort := fmt.Sprintf(CNATPortTemplate, CRedisPort)
+
 	req := testcontainers.ContainerRequest{
 		Image: CRedisImage,
-		Cmd:   []string{"redis-server", "--save", "\"\"", "--appendonly", "no", "--requirepass", CRedisPassword},
+		Cmd: []string{
+			"redis-server",
+			"--save",
+			"\"\"",
+			"--appendonly",
+			"no",
+			"--requirepass",
+			CRedisPassword,
+		},
 		WaitingFor: wait.ForAll(
-			wait.ForExec([]string{"redis-cli", "-a", CRedisPassword, "ping"}),
+			wait.ForExec([]string{
+				"redis-cli",
+				"-a",
+				CRedisPassword,
+				"ping",
+			}),
 			wait.ForListeningPort(natPort),
 		),
-		HostConfigModifier: func(hc *container.HostConfig) {
-			hc.AutoRemove = true
-		},
-		ExposedPorts: []string{natPortString},
+		ExposedPorts: []string{natPort},
 		Networks:     []string{env.network.Name},
 		LogConsumerCfg: &testcontainers.LogConsumerConfig{
 			Opts:      []testcontainers.LogProductionOption{testcontainers.WithLogProductionTimeout(1 * time.Second)},
@@ -1015,7 +1569,7 @@ func startRedisInstance(ctx context.Context, env *TestEnvironment, componentName
 		},
 	}
 
-	container, err := startContainer(ctx, req)
+	container, err := env.startContainer(ctx, componentName, req)
 	if err != nil {
 		return fmt.Errorf("unable to start redis container: %w", err)
 	}
@@ -1045,9 +1599,6 @@ func startRedisInstance(ctx context.Context, env *TestEnvironment, componentName
 			Local: containerHost,
 		},
 		Password: CRedisPassword,
-	}
-	env.terminators[componentName] = func(ctx context.Context) error {
-		return stopContainer(ctx, container)
 	}
 
 	return nil
@@ -1119,10 +1670,9 @@ func startGoFakeS3instance(ctx context.Context, env *TestEnvironment, componentN
 }
 
 func startMinioInstance(ctx context.Context, env *TestEnvironment, componentName string, componentConfig *ComponentCreationConfig) error {
-	s3NATPortString := fmt.Sprintf(CNATPortTemplate, CMinioS3Port)
-	s3NATPort := s3NATPortString
-	managementNATPortString := fmt.Sprintf(CNATPortTemplate, CMinioManagementPort)
-	managementNATPort := managementNATPortString
+	s3NATPort := fmt.Sprintf(CNATPortTemplate, CMinioS3Port)
+	managementNATPort := fmt.Sprintf(CNATPortTemplate, CMinioManagementPort)
+
 	minioEnv := map[string]string{
 		"MINIO_ROOT_USER":     CMinioUsername,
 		"MINIO_ROOT_PASSWORD": CMinioPassword,
@@ -1130,23 +1680,31 @@ func startMinioInstance(ctx context.Context, env *TestEnvironment, componentName
 	if componentConfig.Region != "" {
 		minioEnv["MINIO_SITE_REGION"] = componentConfig.Region
 	}
+
 	req := testcontainers.ContainerRequest{
 		Image:      CMinioImage,
 		WaitingFor: wait.ForHTTP("/minio/health/live").WithPort(s3NATPort),
-		Cmd:        []string{"server", "/data", "--address", fmt.Sprintf(":%d", CMinioS3Port), "--console-address", fmt.Sprintf(":%d", CMinioManagementPort)},
-		Env:        minioEnv,
-		HostConfigModifier: func(hc *container.HostConfig) {
-			hc.AutoRemove = true
+		Cmd: []string{
+			"server",
+			"/data",
+			"--address",
+			net.JoinHostPort("", strconv.Itoa(CMinioS3Port)),
+			"--console-address",
+			net.JoinHostPort("", strconv.Itoa(CMinioManagementPort)),
 		},
-		ExposedPorts: []string{s3NATPortString, managementNATPortString},
-		Networks:     []string{env.network.Name},
+		Env: minioEnv,
+		ExposedPorts: []string{
+			s3NATPort,
+			managementNATPort,
+		},
+		Networks: []string{env.network.Name},
 		LogConsumerCfg: &testcontainers.LogConsumerConfig{
 			Opts:      []testcontainers.LogProductionOption{testcontainers.WithLogProductionTimeout(1 * time.Second)},
 			Consumers: []testcontainers.LogConsumer{NewContainerLogConsumer(componentName, componentConfig.DisabledLogs)},
 		},
 	}
 
-	container, err := startContainer(ctx, req)
+	container, err := env.startContainer(ctx, componentName, req)
 	if err != nil {
 		return fmt.Errorf("unable to start minio container: %w", err)
 	}
@@ -1168,7 +1726,7 @@ func startMinioInstance(ctx context.Context, env *TestEnvironment, componentName
 
 	managementForwardedPort, err := container.MappedPort(ctx, managementNATPort)
 	if err != nil {
-		return fmt.Errorf("unable to get minio api forwarded port: %w", err)
+		return fmt.Errorf("unable to get minio management port: %w", err)
 	}
 
 	env.accessConfigs[componentName] = MinioAccessConfig{
@@ -1187,92 +1745,86 @@ func startMinioInstance(ctx context.Context, env *TestEnvironment, componentName
 		User:     CMinioUsername,
 		Password: CMinioPassword,
 	}
-	env.terminators[componentName] = func(ctx context.Context) error {
-		return stopContainer(ctx, container)
-	}
 
 	return nil
 }
 
-type garageAdmin struct {
-	baseURL string
-	token   string
-}
+// The v1 SDK matches the admin endpoints exposed by the pinned Garage image.
+func configureGarage(ctx context.Context, address string) error {
+	config := garage.NewConfiguration()
+	config.Host = address
+	config.Scheme = "http"
 
-func (r garageAdmin) do(ctx context.Context, method string, path string, body any, out any) error {
-	var payload io.Reader
-	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			return fmt.Errorf("unable to encode %s %s body: %w", method, path, err)
-		}
-		payload = bytes.NewReader(encoded)
-	}
+	client := garage.NewAPIClient(config)
+	ctx = context.WithValue(ctx, garage.ContextAccessToken, CGarageAdminToken)
 
-	req, err := http.NewRequestWithContext(ctx, method, r.baseURL+path, payload)
+	status, _, err := client.NodesApi.GetNodes(ctx).Execute()
 	if err != nil {
-		return fmt.Errorf("unable to create %s %s request: %w", method, path, err)
+		return fmt.Errorf("unable to get Garage status: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+r.token)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	node := status.GetNode()
+	if node == "" {
+		return errors.New("missing node ID in Garage status")
 	}
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("unable to perform %s %s: %w", method, path, err)
+	role := garage.NodeRoleUpdate{
+		Id:   node,
+		Zone: CGarageZone,
+		Tags: []string{},
 	}
-	defer resp.Body.Close()
+	role.SetCapacity(CGarageCapacityBytes)
 
-	responseBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("unable to read %s %s response: %w", method, path, err)
+	roles := []garage.NodeRoleChange{garage.NodeRoleUpdateAsNodeRoleChange(&role)}
+	if _, _, err := client.LayoutApi.AddLayout(ctx).NodeRoleChange(roles).Execute(); err != nil {
+		return fmt.Errorf("unable to stage Garage layout: %w", err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s %s returned %d: %s", method, path, resp.StatusCode, string(responseBody))
+
+	layout := garage.LayoutVersion{Version: CGarageLayoutVersion}
+	if _, _, err := client.LayoutApi.ApplyLayout(ctx).LayoutVersion(layout).Execute(); err != nil {
+		return fmt.Errorf("unable to apply Garage layout: %w", err)
 	}
-	if out == nil {
-		return nil
+
+	key := garage.ImportKeyRequest{
+		AccessKeyId:     CGarageAccessToken,
+		SecretAccessKey: CGarageSecretToken,
 	}
-	if err := json.Unmarshal(responseBody, out); err != nil {
-		return fmt.Errorf("unable to decode %s %s response %s: %w", method, path, string(responseBody), err)
+	key.SetName(CGarageKeyName)
+	if _, _, err := client.KeyApi.ImportKey(ctx).ImportKeyRequest(key).Execute(); err != nil {
+		return fmt.Errorf("unable to import Garage key: %w", err)
 	}
-	return nil
+
+	permissions := garage.UpdateKeyRequest{
+		Allow: &garage.UpdateKeyRequestAllow{CreateBucket: garage.PtrBool(true)},
+	}
+	if _, _, err := client.KeyApi.UpdateKey(ctx).Id(key.AccessKeyId).UpdateKeyRequest(permissions).Execute(); err != nil {
+		return fmt.Errorf("unable to allow the Garage key to create buckets: %w", err)
+	}
+
+	return waitForGarageStorage(ctx, client, time.Minute)
 }
 
-type garageStatus struct {
-	Node string `json:"node"`
-}
+func waitForGarageStorage(ctx context.Context, client *garage.APIClient, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
-type garageRole struct {
-	ID       string   `json:"id"`
-	Zone     string   `json:"zone"`
-	Tags     []string `json:"tags"`
-	Capacity int64    `json:"capacity"`
-}
-
-type garageHealth struct {
-	StorageNodesOk int `json:"storageNodesOk"`
-}
-
-func waitForGarageStorage(ctx context.Context, admin garageAdmin, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
 	var lastErr error
-	for time.Now().Before(deadline) {
-		var health garageHealth
-		if lastErr = admin.do(ctx, http.MethodGet, "/v1/health", nil, &health); lastErr == nil {
-			if health.StorageNodesOk > 0 {
+	for ctx.Err() == nil {
+		health, _, err := client.NodesApi.GetHealth(ctx).Execute()
+		lastErr = err
+		if err == nil {
+			if health.GetStorageNodesOk() > 0 {
 				return nil
 			}
-			lastErr = fmt.Errorf("no storage node is ready yet")
+			lastErr = errors.New("no storage node is ready yet")
 		}
+
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(CGarageHealthInterval):
 		}
 	}
-	return fmt.Errorf("garage storage did not become ready in %s: %w", timeout, lastErr)
+
+	return fmt.Errorf("garage storage did not become ready: %w", errors.Join(ctx.Err(), lastErr))
 }
 
 func s3GatewayReady(port string, timeout time.Duration) wait.Strategy {
@@ -1283,16 +1835,15 @@ func s3GatewayReady(port string, timeout time.Duration) wait.Strategy {
 }
 
 func startGarageInstance(ctx context.Context, env *TestEnvironment, componentName string, componentConfig *ComponentCreationConfig) error {
-	s3NATPortString := fmt.Sprintf(CNATPortTemplate, CGarageS3Port)
-	s3NATPort := s3NATPortString
-	adminNATPortString := fmt.Sprintf(CNATPortTemplate, CGarageAdminPort)
-	adminNATPort := adminNATPortString
-	rpcNATPortString := fmt.Sprintf(CNATPortTemplate, CGarageRPCPort)
+	s3NATPort := fmt.Sprintf(CNATPortTemplate, CGarageS3Port)
+	adminNATPort := fmt.Sprintf(CNATPortTemplate, CGarageAdminPort)
+	rpcNATPort := fmt.Sprintf(CNATPortTemplate, CGarageRPCPort)
 
 	garageTemplate, err := template.New("garage.toml").Parse(garageConf)
 	if err != nil {
 		return fmt.Errorf("unable to parse garage config template: %w", err)
 	}
+
 	templateBuffer := &bytes.Buffer{}
 	if err := garageTemplate.Execute(templateBuffer, &GarageConfigTemplateValues{
 		RPCSecret:         CGarageRPCSecret,
@@ -1307,14 +1858,15 @@ func startGarageInstance(ctx context.Context, env *TestEnvironment, componentNam
 	}
 
 	req := testcontainers.ContainerRequest{
-		Image:      CGarageImage,
-		WaitingFor: wait.ForHTTP("/health").WithPort(adminNATPort).WithStartupTimeout(2 * time.Minute),
-		HostConfigModifier: func(hc *container.HostConfig) {
-			hc.AutoRemove = true
-		},
+		Image:           CGarageImage,
+		WaitingFor:      wait.ForHTTP("/health").WithPort(adminNATPort).WithStartupTimeout(2 * time.Minute),
 		HostAccessPorts: append([]int{CGarageS3Port}, componentConfig.HostAccessPorts...),
-		ExposedPorts:    []string{s3NATPortString, adminNATPortString, rpcNATPortString},
-		Networks:        []string{env.network.Name},
+		ExposedPorts: []string{
+			s3NATPort,
+			adminNATPort,
+			rpcNATPort,
+		},
+		Networks: []string{env.network.Name},
 		Files: []testcontainers.ContainerFile{
 			{
 				Reader:            templateBuffer,
@@ -1328,7 +1880,7 @@ func startGarageInstance(ctx context.Context, env *TestEnvironment, componentNam
 		},
 	}
 
-	container, err := startContainer(ctx, req)
+	container, err := env.startContainer(ctx, componentName, req)
 	if err != nil {
 		return fmt.Errorf("unable to start garage container: %w", err)
 	}
@@ -1353,48 +1905,8 @@ func startGarageInstance(ctx context.Context, env *TestEnvironment, componentNam
 		return fmt.Errorf("unable to get garage admin forwarded port: %w", err)
 	}
 
-	admin := garageAdmin{
-		baseURL: fmt.Sprintf("http://%s:%d", containerHost, adminForwardedPort.Num()),
-		token:   CGarageAdminToken,
-	}
-
-	var status garageStatus
-	if err := admin.do(ctx, http.MethodGet, "/v1/status", nil, &status); err != nil {
-		return fmt.Errorf("unable to get garage status: %w", err)
-	}
-	if status.Node == "" {
-		return errors.New("garage reported an empty node id")
-	}
-
-	if err := admin.do(ctx, http.MethodPost, "/v1/layout", []garageRole{{
-		ID:       status.Node,
-		Zone:     CGarageZone,
-		Capacity: CGarageCapacityBytes,
-		Tags:     []string{},
-	}}, nil); err != nil {
-		return fmt.Errorf("unable to stage garage layout: %w", err)
-	}
-
-	if err := admin.do(ctx, http.MethodPost, "/v1/layout/apply",
-		map[string]int{"version": 1}, nil); err != nil {
-		return fmt.Errorf("unable to apply garage layout: %w", err)
-	}
-
-	if err := admin.do(ctx, http.MethodPost, "/v1/key/import", map[string]string{
-		"accessKeyId":     CGarageAccessToken,
-		"secretAccessKey": CGarageSecretToken,
-		"name":            CGarageKeyName,
-	}, nil); err != nil {
-		return fmt.Errorf("unable to import garage key: %w", err)
-	}
-
-	if err := admin.do(ctx, http.MethodPost,
-		fmt.Sprintf("%s?id=%s", CGarageKeyPermPath, CGarageAccessToken),
-		map[string]any{"allow": map[string]bool{"createBucket": true}}, nil); err != nil {
-		return fmt.Errorf("unable to allow garage key to create buckets: %w", err)
-	}
-
-	if err := waitForGarageStorage(ctx, admin, time.Minute); err != nil {
+	adminAddress := net.JoinHostPort(containerHost, strconv.Itoa(int(adminForwardedPort.Num())))
+	if err := configureGarage(ctx, adminAddress); err != nil {
 		return err
 	}
 
@@ -1416,24 +1928,20 @@ func startGarageInstance(ctx context.Context, env *TestEnvironment, componentNam
 		SecretToken: CGarageSecretToken,
 		AdminToken:  CGarageAdminToken,
 	}
-	env.terminators[componentName] = func(ctx context.Context) error {
-		return stopContainer(ctx, container)
-	}
 
 	return nil
 }
 
 func startSeaweedFSInstance(ctx context.Context, env *TestEnvironment, componentName string, componentConfig *ComponentCreationConfig) error {
-	s3NATPortString := fmt.Sprintf(CNATPortTemplate, CSeaweedFSS3Port)
-	s3NATPort := s3NATPortString
-	masterNATPortString := fmt.Sprintf(CNATPortTemplate, CSeaweedFSMasterPort)
-	masterNATPort := masterNATPortString
-	filerNATPortString := fmt.Sprintf(CNATPortTemplate, CSeaweedFSFilerPort)
+	s3NATPort := fmt.Sprintf(CNATPortTemplate, CSeaweedFSS3Port)
+	masterNATPort := fmt.Sprintf(CNATPortTemplate, CSeaweedFSMasterPort)
+	filerNATPort := fmt.Sprintf(CNATPortTemplate, CSeaweedFSFilerPort)
 
 	seaweedFSTemplate, err := template.New("seaweedfs-s3.json").Parse(seaweedFSS3Conf)
 	if err != nil {
 		return fmt.Errorf("unable to parse seaweedfs s3 config template: %w", err)
 	}
+
 	templateBuffer := &bytes.Buffer{}
 	if err := seaweedFSTemplate.Execute(templateBuffer, &SeaweedFSS3ConfigTemplateValues{
 		Name:        CSeaweedFSIdentityName,
@@ -1453,13 +1961,14 @@ func startSeaweedFSInstance(ctx context.Context, env *TestEnvironment, component
 			fmt.Sprintf("-s3.port=%d", CSeaweedFSS3Port),
 			fmt.Sprintf("-s3.config=%s", CSeaweedFSS3ConfigPath),
 		},
-		WaitingFor: s3GatewayReady(s3NATPort, 2*time.Minute),
-		HostConfigModifier: func(hc *container.HostConfig) {
-			hc.AutoRemove = true
-		},
+		WaitingFor:      s3GatewayReady(s3NATPort, 2*time.Minute),
 		HostAccessPorts: append([]int{CSeaweedFSS3Port}, componentConfig.HostAccessPorts...),
-		ExposedPorts:    []string{s3NATPortString, masterNATPortString, filerNATPortString},
-		Networks:        []string{env.network.Name},
+		ExposedPorts: []string{
+			s3NATPort,
+			masterNATPort,
+			filerNATPort,
+		},
+		Networks: []string{env.network.Name},
 		Files: []testcontainers.ContainerFile{
 			{
 				Reader:            templateBuffer,
@@ -1473,7 +1982,7 @@ func startSeaweedFSInstance(ctx context.Context, env *TestEnvironment, component
 		},
 	}
 
-	container, err := startContainer(ctx, req)
+	container, err := env.startContainer(ctx, componentName, req)
 	if err != nil {
 		return fmt.Errorf("unable to start seaweedfs container: %w", err)
 	}
@@ -1514,8 +2023,34 @@ func startSeaweedFSInstance(ctx context.Context, env *TestEnvironment, component
 		AccessToken: CSeaweedFSAccessToken,
 		SecretToken: CSeaweedFSSecretToken,
 	}
-	env.terminators[componentName] = func(ctx context.Context) error {
-		return stopContainer(ctx, container)
+
+	return nil
+}
+
+func createCephSystemUser(ctx context.Context, instance testcontainers.Container) error {
+	command := []string{
+		"radosgw-admin",
+		"user",
+		"create",
+		"--uid",
+		CCephSystemUserUID,
+		"--display-name",
+		CCephSystemUserDisplayName,
+		"--access-key",
+		CCephSystemUserAccessToken,
+		"--secret-key",
+		CCephSystemUserSecretToken,
+		"--system",
+	}
+
+	code, _, err := instance.Exec(ctx, command)
+	if err != nil {
+		return fmt.Errorf("unable to create Ceph system user: %w", err)
+	}
+
+	if code != 0 {
+		// The command's output may contain the user's credentials.
+		return fmt.Errorf("unable to create Ceph system user, radosgw-admin exited with code %d", code)
 	}
 
 	return nil
@@ -1537,7 +2072,7 @@ func startCephInstanceWithKeystone(ctx context.Context, env *TestEnvironment, co
 	}
 
 	providerClient, err := openstack.AuthenticatedClient(ctx, gophercloud.AuthOptions{
-		IdentityEndpoint: fmt.Sprintf("http://%s:%d/v3", keystoneEnv.Host.Local, keystoneEnv.ExternalPort.Forwarded),
+		IdentityEndpoint: keystoneIdentityEndpoint(keystoneEnv.Host.Local, keystoneEnv.ExternalPort.Forwarded),
 		Username:         keystoneEnv.User,
 		Password:         keystoneEnv.Password,
 		DomainName:       CKeystoneAdminDomainName,
@@ -1628,20 +2163,17 @@ func startCephInstanceWithKeystone(ctx context.Context, env *TestEnvironment, co
 		return fmt.Errorf("unable to create keystone config out of template: %w", err)
 	}
 
-	apiNatPortString := fmt.Sprintf(CNATPortTemplate, CCephAPIPort)
-	apiNatPort := apiNatPortString
+	apiNATPort := fmt.Sprintf(CNATPortTemplate, CCephAPIPort)
+
 	req := testcontainers.ContainerRequest{
 		Image:      CCephImage,
-		WaitingFor: wait.ForHTTP("/").WithStartupTimeout(5 * time.Minute).WithPort(apiNatPort),
+		WaitingFor: wait.ForHTTP("/").WithStartupTimeout(5 * time.Minute).WithPort(apiNATPort),
 		Env: map[string]string{
 			"CEPH_DEMO_UID":   CCephDemoUID,
 			"CEPH_EXTRA_CONF": templateBuffer.String(),
 		},
-		HostConfigModifier: func(hc *container.HostConfig) {
-			hc.AutoRemove = true
-		},
 		HostAccessPorts: []int{CCephAPIPort},
-		ExposedPorts:    []string{apiNatPortString},
+		ExposedPorts:    []string{apiNATPort},
 		Networks:        []string{env.network.Name},
 		LogConsumerCfg: &testcontainers.LogConsumerConfig{
 			Opts:      []testcontainers.LogProductionOption{testcontainers.WithLogProductionTimeout(1 * time.Second)},
@@ -1649,28 +2181,13 @@ func startCephInstanceWithKeystone(ctx context.Context, env *TestEnvironment, co
 		},
 	}
 
-	container, err := startContainer(ctx, req)
+	container, err := env.startContainer(ctx, componentName, req)
 	if err != nil {
 		return fmt.Errorf("unable to start ceph container: %w", err)
 	}
 
-	retCode, outReader, err := container.Exec(ctx,
-		[]string{"radosgw-admin", "user", "create",
-			"--uid", CCephSystemUserUID,
-			"--display-name", CCephSystemUserDisplayName,
-			"--access-key", CCephSystemUserAccessToken,
-			"--secret-key", CCephSystemUserSecretToken,
-			"--system"})
-	if err != nil {
-		return fmt.Errorf("unable to execute command: %w", err)
-	}
-	if retCode != 0 {
-		outBytes, err := io.ReadAll(outReader)
-		if err != nil {
-			return fmt.Errorf("unable to read output: %w", err)
-		}
-		out := string(outBytes)
-		return fmt.Errorf("command exit code %d: %s", retCode, out)
+	if err := createCephSystemUser(ctx, container); err != nil {
+		return err
 	}
 
 	containerIP, err := container.ContainerIP(ctx)
@@ -1683,7 +2200,7 @@ func startCephInstanceWithKeystone(ctx context.Context, env *TestEnvironment, co
 		return fmt.Errorf("unable to get ceph container host: %w", err)
 	}
 
-	apiForwardedPort, err := container.MappedPort(ctx, apiNatPort)
+	apiForwardedPort, err := container.MappedPort(ctx, apiNATPort)
 	if err != nil {
 		return fmt.Errorf("unable to get ceph api forwarded port: %w", err)
 	}
@@ -1695,9 +2212,7 @@ func startCephInstanceWithKeystone(ctx context.Context, env *TestEnvironment, co
 		var err error
 		cephService, err = services.Create(ctx, identityClient, services.CreateOpts{
 			Type: CKeystoneObjectStoreServiceType,
-			Extra: map[string]any{
-				"name": CKeystoneCephServiceName,
-			},
+			Name: CKeystoneCephServiceName,
 		}).Extract()
 		return err
 	}); err != nil {
@@ -1746,28 +2261,22 @@ func startCephInstanceWithKeystone(ctx context.Context, env *TestEnvironment, co
 		SystemUser:     CCephSystemUserAccessToken,
 		SystemPassword: CCephSystemUserSecretToken,
 	}
-	env.terminators[componentName] = func(ctx context.Context) error {
-		return stopContainer(ctx, container)
-	}
 
 	return nil
 }
 
 func startStandaloneCephInstance(ctx context.Context, env *TestEnvironment, componentName string, componentConfig *ComponentCreationConfig) error {
-	apiNatPortString := fmt.Sprintf(CNATPortTemplate, CCephAPIPort)
-	apiNatPort := apiNatPortString
+	apiNATPort := fmt.Sprintf(CNATPortTemplate, CCephAPIPort)
+
 	req := testcontainers.ContainerRequest{
 		Image:      CCephImage,
-		WaitingFor: wait.ForHTTP("/").WithStartupTimeout(5 * time.Minute).WithPort(apiNatPort),
+		WaitingFor: wait.ForHTTP("/").WithStartupTimeout(5 * time.Minute).WithPort(apiNATPort),
 		Env: map[string]string{
 			"CEPH_DEMO_UID":   CCephDemoUID,
 			"CEPH_EXTRA_CONF": "[client.rgw.demo]\nrgw dns name = localhost",
 		},
-		HostConfigModifier: func(hc *container.HostConfig) {
-			hc.AutoRemove = true
-		},
 		HostAccessPorts: append([]int{CCephAPIPort}, componentConfig.HostAccessPorts...),
-		ExposedPorts:    []string{apiNatPortString},
+		ExposedPorts:    []string{apiNATPort},
 		Networks:        []string{env.network.Name},
 		LogConsumerCfg: &testcontainers.LogConsumerConfig{
 			Opts:      []testcontainers.LogProductionOption{testcontainers.WithLogProductionTimeout(1 * time.Second)},
@@ -1775,28 +2284,13 @@ func startStandaloneCephInstance(ctx context.Context, env *TestEnvironment, comp
 		},
 	}
 
-	container, err := startContainer(ctx, req)
+	container, err := env.startContainer(ctx, componentName, req)
 	if err != nil {
 		return fmt.Errorf("unable to start ceph container: %w", err)
 	}
 
-	retCode, outReader, err := container.Exec(ctx,
-		[]string{"radosgw-admin", "user", "create",
-			"--uid", CCephSystemUserUID,
-			"--display-name", CCephSystemUserDisplayName,
-			"--access-key", CCephSystemUserAccessToken,
-			"--secret-key", CCephSystemUserSecretToken,
-			"--system"})
-	if err != nil {
-		return fmt.Errorf("unable to execute command: %w", err)
-	}
-	if retCode != 0 {
-		outBytes, err := io.ReadAll(outReader)
-		if err != nil {
-			return fmt.Errorf("unable to read output: %w", err)
-		}
-		out := string(outBytes)
-		return fmt.Errorf("command exit code %d: %s", retCode, out)
+	if err := createCephSystemUser(ctx, container); err != nil {
+		return err
 	}
 
 	containerIP, err := container.ContainerIP(ctx)
@@ -1809,7 +2303,7 @@ func startStandaloneCephInstance(ctx context.Context, env *TestEnvironment, comp
 		return fmt.Errorf("unable to get ceph container host: %w", err)
 	}
 
-	apiForwardedPort, err := container.MappedPort(ctx, apiNatPort)
+	apiForwardedPort, err := container.MappedPort(ctx, apiNATPort)
 	if err != nil {
 		return fmt.Errorf("unable to get ceph api forwarded port: %w", err)
 	}
@@ -1826,30 +2320,61 @@ func startStandaloneCephInstance(ctx context.Context, env *TestEnvironment, comp
 		SystemUser:     CCephSystemUserAccessToken,
 		SystemPassword: CCephSystemUserSecretToken,
 	}
-	env.terminators[componentName] = func(ctx context.Context) error {
-		return stopContainer(ctx, container)
-	}
 
 	return nil
 }
 
-func startContainer(ctx context.Context, req testcontainers.ContainerRequest) (testcontainers.Container, error) {
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+func (r *TestEnvironment) startContainer(ctx context.Context, name string, req testcontainers.ContainerRequest) (testcontainers.Container, error) {
+	instance, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: req,
 		Started:          true,
 	})
+
+	// A readiness check can fail after Docker creates the container. Register it
+	// before checking the error so startup and normal teardown share one owner.
+	if instance != nil {
+		r.terminators[name] = func(ctx context.Context) error {
+			return stopContainer(ctx, instance)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("unable to create container: %w", err)
 	}
-	return container, nil
+
+	return instance, nil
 }
 
-func stopContainer(ctx context.Context, container testcontainers.Container) error {
-	stopDuration := CContainerStopDeadline
-	if err := container.Stop(ctx, &stopDuration); err != nil {
-		return fmt.Errorf("unable to stop container: %w", err)
+func stopContainer(ctx context.Context, instance testcontainers.Container) error {
+	// Let testcontainers own removal. The same deadline covers both stopping
+	// the service and removing the container and its volumes.
+	err := instance.Terminate(ctx, testcontainers.StopTimeout(CContainerStopDeadline))
+	if err != nil && !onlyContainerNotFound(err) {
+		return fmt.Errorf("unable to terminate container: %w", err)
 	}
+
 	return nil
+}
+
+type joinedErrors interface {
+	error
+	Unwrap() []error
+}
+
+// Terminate can join a failed stop hook with a successful prior removal.
+// Only an already absent container makes every part of cleanup safe to skip.
+func onlyContainerNotFound(err error) bool {
+	group, ok := errors.AsType[joinedErrors](err)
+	if !ok {
+		return errdefs.IsNotFound(err)
+	}
+
+	for _, cause := range group.Unwrap() {
+		if !onlyContainerNotFound(cause) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // closeIdleConns closes idle HTTP connections in the default transport.

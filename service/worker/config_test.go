@@ -24,11 +24,16 @@ import (
 
 	"github.com/clyso/chorus/pkg/config"
 	"github.com/clyso/chorus/pkg/dom"
+	"github.com/clyso/chorus/pkg/s3"
 )
 
-func TestGetConfig(t *testing.T) {
-	r := require.New(t)
-	const storagesOverride = `storage:
+const (
+	workerMainStorage  = "my_s3_storage"
+	helmLegacyPassword = "encryption-key!!"
+)
+
+const (
+	mixedStoragesYAML = `storage:
   main: my_s3_storage
   storages:
     my_s3_storage:
@@ -53,14 +58,45 @@ func TestGetConfig(t *testing.T) {
       storageEndpointName: swift
       authURL: http://auth.url/v3`
 
-	res, err := GetConfig(config.Reader(strings.NewReader(storagesOverride), "test"))
+	nestedProviderYAML = `storage:
+  credentialProviders:
+    managedRedis:
+      type: redis
+`
+
+	helmStoragesYAML = `storage:
+  main: s3
+  dynamicCredentials:
+    enabled: true
+    disableEncryption: false
+    pollInterval: 3s
+  storages:
+    s3:
+      type: S3
+      provider: Ceph
+      address: s3.example.com`
+
+	helmCredentialsYAML = `storage:
+  storages:
+    s3:
+      credentials:
+        user1:
+          accessKeyID: key
+          secretAccessKey: secret
+`
+)
+
+func TestGetConfig(t *testing.T) {
+	r := require.New(t)
+
+	res, err := GetConfig(config.Reader(strings.NewReader(mixedStoragesYAML), "test"))
 	r.NoError(err)
 	r.NoError(res.Validate())
 
-	r.Equal("my_s3_storage", res.Storage.Main)
+	r.Equal(workerMainStorage, res.Storage.Main)
 	r.Len(res.Storage.Storages, 2)
 
-	s3Storage := res.Storage.Storages["my_s3_storage"]
+	s3Storage := res.Storage.Storages[workerMainStorage]
 	r.Equal(dom.S3, s3Storage.Type)
 	r.Len(s3Storage.S3.Credentials, 2)
 
@@ -84,24 +120,20 @@ func TestGetConfig_DisableProxyEnv(t *testing.T) {
 	r.True(conf.Storage.DisableProxy)
 }
 
+func TestRejectNestedCredentialProviders(t *testing.T) {
+	r := require.New(t)
+
+	t.Log("reject a misplaced registry even when no storage refers to it")
+	_, err := GetConfig(config.Reader(strings.NewReader(nestedProviderYAML), "nested provider settings"))
+	r.ErrorContains(err, "credentialProviders belongs at the root")
+}
+
 // TestHelmEnvOverrides tests env vars from deploy/chorus/templates/worker/deployment-worker.yaml
 func TestHelmEnvOverrides(t *testing.T) {
-	const storagesOverride = `storage:
-  main: s3
-  storages:
-    s3:
-      type: S3
-      provider: Ceph
-      credentials:
-        user1:
-          accessKeyID: key
-          secretAccessKey: secret
-      address: s3.example.com`
-
 	t.Run("CFG_REDIS_PASSWORD", func(t *testing.T) {
 		r := require.New(t)
 		t.Setenv("CFG_REDIS_PASSWORD", "secret-from-helm")
-		conf, err := GetConfig(config.Reader(strings.NewReader(storagesOverride), "test"))
+		conf, err := GetConfig(config.Reader(strings.NewReader(helmStoragesYAML), "test"))
 		r.NoError(err)
 		r.Equal("secret-from-helm", conf.Redis.Password)
 	})
@@ -109,16 +141,32 @@ func TestHelmEnvOverrides(t *testing.T) {
 	t.Run("CFG_REDIS_SENTINEL_MASTERNAME", func(t *testing.T) {
 		r := require.New(t)
 		t.Setenv("CFG_REDIS_SENTINEL_MASTERNAME", "mymaster")
-		conf, err := GetConfig(config.Reader(strings.NewReader(storagesOverride), "test"))
+		conf, err := GetConfig(config.Reader(strings.NewReader(helmStoragesYAML), "test"))
 		r.NoError(err)
 		r.Equal("mymaster", conf.Redis.Sentinel.MasterName)
 	})
 
 	t.Run("CFG_STORAGE_DYNAMICCREDENTIALS_MASTERPASSWORD", func(t *testing.T) {
 		r := require.New(t)
-		t.Setenv("CFG_STORAGE_DYNAMICCREDENTIALS_MASTERPASSWORD", "encryption-key!!")
-		conf, err := GetConfig(config.Reader(strings.NewReader(storagesOverride), "test"))
+
+		t.Log("Merge the Helm credential secret with legacy dynamic credentials and an environment override")
+		t.Setenv("CFG_STORAGE_DYNAMICCREDENTIALS_MASTERPASSWORD", helmLegacyPassword)
+
+		conf, err := GetConfig(
+			config.Reader(strings.NewReader(helmStoragesYAML), "Helm storage config"),
+			config.Reader(strings.NewReader(helmCredentialsYAML), "Helm credentials secret"),
+		)
 		r.NoError(err)
-		r.Equal("encryption-key!!", conf.Storage.DynamicCredentials.MasterPassword)
+		r.NoError(conf.Validate())
+
+		t.Log("Check that the legacy Redis password and inline user both survive the merge")
+		r.True(conf.Storage.DynamicCredentials.Enabled)
+		r.True(conf.Storage.DynamicCredentials.MasterPassword == helmLegacyPassword, "legacy Redis password override missing")
+
+		want := s3.CredentialsV4{
+			AccessKeyID:     "key",
+			SecretAccessKey: "secret",
+		}
+		r.True(conf.Storage.Storages["s3"].S3.Credentials["user1"] == want, "unexpected inline user credentials")
 	})
 }

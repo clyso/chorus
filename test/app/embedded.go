@@ -17,13 +17,11 @@ package app
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,16 +31,12 @@ import (
 	"github.com/aws/aws-sdk-go/aws/endpoints"
 	"github.com/aws/aws-sdk-go/aws/session"
 	aws_s3 "github.com/aws/aws-sdk-go/service/s3"
-	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/hibiken/asynq"
 	"github.com/johannesboyne/gofakes3"
 	"github.com/johannesboyne/gofakes3/backend/s3mem"
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
-	"github.com/rs/xid"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/errgroup"
-	"google.golang.org/grpc"
 	"gopkg.in/yaml.v3"
 
 	"github.com/clyso/chorus/pkg/dom"
@@ -51,9 +45,17 @@ import (
 	"github.com/clyso/chorus/pkg/swift"
 	"github.com/clyso/chorus/pkg/testutil"
 	"github.com/clyso/chorus/pkg/util"
+	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/service/proxy"
 	"github.com/clyso/chorus/service/proxy/router"
 	"github.com/clyso/chorus/service/worker"
+)
+
+// SetupEmbedded creates the same three storage bindings for Worker and Proxy.
+const (
+	EmbeddedMain           = "main"
+	EmbeddedFirstFollower  = "f1"
+	embeddedSecondFollower = "f2"
 )
 
 const (
@@ -111,178 +113,117 @@ func (e *EmbeddedEnv) CreateMainFollowerUserReplications(t testing.TB) {
 	ctx := t.Context()
 	r := require.New(t)
 
-	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{
-		Id: &pb.ReplicationID{
-			User:        user,
-			FromStorage: "main",
-			ToStorage:   "f1",
+	for _, follower := range []string{
+		EmbeddedFirstFollower,
+		embeddedSecondFollower,
+	} {
+		_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{
+			Id: &pb.ReplicationID{
+				User:        user,
+				FromStorage: EmbeddedMain,
+				ToStorage:   follower,
+			},
+		})
+		r.NoError(err, "unable to create replication to %s", follower)
+	}
+}
+
+// NewFakeS3Storage starts an in-memory S3 endpoint with a distinct key pair per user.
+func NewFakeS3Storage(t testing.TB, users ...string) s3.Storage {
+	t.Helper()
+
+	backend := gofakes3.New(s3mem.New())
+	server := httptest.NewServer(backend.Server())
+	t.Cleanup(server.Close)
+
+	creds := make(map[string]s3.CredentialsV4, len(users))
+	for _, alias := range users {
+		creds[alias] = s3.CredentialsV4{
+			AccessKeyID:     rand.Text(),
+			SecretAccessKey: rand.Text(),
+		}
+	}
+
+	return s3.Storage{
+		StorageAddress: s3.StorageAddress{
+			Address:  server.URL,
+			Provider: s3.ProviderOther,
 		},
-	})
-	r.NoError(err)
-	_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{
-		Id: &pb.ReplicationID{
-			User:        user,
-			FromStorage: "main",
-			ToStorage:   "f2",
-		},
-	})
-	r.NoError(err)
+		Credentials: creds,
+	}
 }
 
 func SetupEmbedded(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Config) EmbeddedEnv {
 	t.Helper()
+	r := require.New(t)
 
-	var err error
 	e := EmbeddedEnv{
 		WaitShort:  waitShort,
 		RetryShort: retryShort,
 		WaitLong:   waitLong,
 		RetryLong:  retryLong,
 	}
+
 	workerConf.Worker = &WorkerRetryConf
 
 	redisAddr := testutil.SetupRedisAddr(t)
+	proxyConf.Redis.Addresses = []string{redisAddr}
+	workerConf.Redis.Addresses = []string{redisAddr}
 
-	proxyConf.Redis.Address = redisAddr
-	workerConf.Redis.Address = redisAddr
+	e.TaskClient = asynq.NewClient(util.NewRedisAsynq(workerConf.Redis, workerConf.Redis.QueueDB))
+	t.Cleanup(func() { r.NoError(e.TaskClient.Close(), "unable to close the task client") })
 
-	e.TaskClient = asynq.NewClient(asynq.RedisClientOpt{Addr: redisAddr, DB: proxyConf.Redis.QueueDB})
-	t.Cleanup(func() {
-		e.TaskClient.Close()
-	})
+	main := NewFakeS3Storage(t, user)
+	first := NewFakeS3Storage(t, user)
+	second := NewFakeS3Storage(t, user)
 
 	storages := map[string]s3.Storage{
-		"main": NewFakeS3Storage(t, user),
-		"f1":   NewFakeS3Storage(t, user),
-		"f2":   NewFakeS3Storage(t, user),
+		EmbeddedMain:           main,
+		EmbeddedFirstFollower:  first,
+		embeddedSecondFollower: second,
 	}
+
 	proxyDC := proxyConf.Storage.DynamicCredentials
-	proxyConf.Storage = ProxyS3Config("main", storages)
+	proxyConf.Storage = ProxyS3Config(EmbeddedMain, storages)
 	proxyConf.Storage.DynamicCredentials = proxyDC
+	proxyConf.Auth.UseStorage = EmbeddedMain
 
 	workerDC := workerConf.Storage.DynamicCredentials
-	workerConf.Storage = WorkerS3Config("main", storages)
+	workerConf.Storage = WorkerS3Config(EmbeddedMain, storages)
 	workerConf.Storage.DynamicCredentials = workerDC
-	// deep copy proxy config
-	pcBytes, err := yaml.Marshal(&workerConf.Storage)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = yaml.Unmarshal(pcBytes, &workerConf.Storage)
-	if err != nil {
-		t.Fatal(err)
-	}
 
-	proxyConf.Auth.UseStorage = "main"
-	e.MainClient, e.MpMainClient = CreateClient(t, storages["main"].StorageAddress, storages["main"].Credentials[user])
-	e.F1Client, e.MpF1Client = CreateClient(t, storages["f1"].StorageAddress, storages["f1"].Credentials[user])
-	e.F2Client, e.MpF2Client = CreateClient(t, storages["f2"].StorageAddress, storages["f2"].Credentials[user])
+	e.MainClient, e.MpMainClient = CreateClient(t, main.StorageAddress, main.Credentials[user])
+	e.F1Client, e.MpF1Client = CreateClient(t, first.StorageAddress, first.Credentials[user])
+	e.F2Client, e.MpF2Client = CreateClient(t, second.StorageAddress, second.Credentials[user])
 
-	addr := ""
-	proxyConf.Port, addr = getRandomPort()
+	var ports ServicePorts
+	proxyConf.Port, proxyConf.Address = ports.Reserve(t, 0)
 	workerConf.Api.Enabled = true
-	proxyConf.Address = addr
-	grpcAddr := ""
-	workerConf.Api.GrpcPort, grpcAddr = getRandomPort()
-	workerConf.Api.HttpPort, e.UrlHttpApi = getRandomPort()
-	e.UrlHttpApi = "http://" + e.UrlHttpApi
-	ctx := t.Context()
 
-	// do deep copy of configs before passing to goroutines to avoid panic on concurrent hashmap usage:
+	var grpcAddr string
+	workerConf.Api.GrpcPort, grpcAddr = ports.Reserve(t, 0)
+	workerConf.Api.HttpPort, e.UrlHttpApi = ports.Reserve(t, 0)
+	e.UrlHttpApi = httpEndpoint(e.UrlHttpApi)
+
+	// Callers inspect these settings while the services normalize their own copies.
 	proxyConfCopy, err := DeepCopyStruct(proxyConf)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r.NoError(err, "unable to copy Proxy settings")
+
 	workerConfCopy, err := DeepCopyStruct(workerConf)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r.NoError(err, "unable to copy Worker settings")
 
-	wg, ctx := errgroup.WithContext(ctx)
-	wg.Go(func() error {
-		app := dom.AppInfo{
-			Version: "test",
-			App:     "proxy",
-			AppID:   xid.New().String(),
-		}
-		return proxy.Start(ctx, app, proxyConfCopy)
-	})
-	wg.Go(func() error {
-		app := dom.AppInfo{
-			Version: "test",
-			App:     "worker",
-			AppID:   xid.New().String(),
-		}
-		return worker.Start(ctx, app, workerConfCopy)
-	})
-	t.Cleanup(func() {
-		err := wg.Wait()
-		if util.IsServerError(err) {
-			t.Error("embedded env services exited with error:", err)
-		}
-	})
-	e.ProxyClient, e.MpProxyClient = CreateClient(t,
-		s3.StorageAddress{
-			Address:  addr,
-			IsSecure: false,
-		},
-		storages["main"].Credentials[user])
-	e.ProxyAwsClient = newAWSClient(s3.Storage{
-		StorageAddress: s3.StorageAddress{
-			Address:  addr,
-			IsSecure: false,
-		},
-		Credentials: storages["main"].Credentials,
-	})
+	ports.Release(t)
+	ctx, _ := startChorusServices(t, workerConfCopy, proxyConfCopy)
 
-	grpcConn, err := grpc.DialContext(ctx, grpcAddr,
-		grpc.WithInsecure(),
-		grpc.WithBackoffMaxDelay(time.Second),
-		grpc.WithBlock(),
-	)
-	if err != nil {
-		panic(err)
-	}
+	proxyAddress := s3.StorageAddress{Address: proxyConf.Address}
+	e.ProxyClient, e.MpProxyClient = CreateClient(t, proxyAddress, main.Credentials[user])
+	e.ProxyAwsClient = newAWSClient(t, proxyAddress, main.Credentials[user])
+
+	grpcConn := connectGRPC(t, ctx, grpcAddr)
 	e.PolicyClient = pb.NewPolicyClient(grpcConn)
 	e.ChorusClient = pb.NewChorusClient(grpcConn)
 	e.DiffClient = pb.NewDiffClient(grpcConn)
 	return e
-}
-
-func NewFakeS3Storage(t testing.TB, users ...string) s3.Storage {
-	t.Helper()
-	ts := httptest.NewServer(gofakes3.New(s3mem.New()).Server())
-	t.Cleanup(ts.Close)
-	creds := make(map[string]s3.CredentialsV4, len(users))
-	for _, u := range users {
-		creds[u] = generateCredentials()
-	}
-	return s3.Storage{
-		StorageAddress: s3.StorageAddress{
-			Address:  ts.URL,
-			Provider: "Other",
-		},
-		Credentials: creds,
-	}
-}
-
-func getRandomPort() (int, string) {
-	l, err := net.Listen("tcp", "localhost:0")
-	if err != nil {
-		panic(err)
-	}
-	addr := l.Addr().String()
-	addrs := strings.Split(addr, ":")
-	err = l.Close()
-	if err != nil {
-		panic(err)
-	}
-
-	port, err := strconv.Atoi(addrs[len(addrs)-1])
-	if err != nil {
-		panic(err)
-	}
-	return port, addr
 }
 
 func CreateClient(t testing.TB, storAddr s3.StorageAddress, cred s3.CredentialsV4) (*mclient.Client, *mclient.Core) {
@@ -324,91 +265,36 @@ func CreateClient(t testing.TB, storAddr s3.StorageAddress, cred s3.CredentialsV
 	return mc, core
 }
 
-func generateCredentials() s3.CredentialsV4 {
-	res := s3.CredentialsV4{}
-	const (
+// The migration switch tests still use the AWS multipart request types.
+func newAWSClient(t testing.TB, conf s3.StorageAddress, pair s3.CredentialsV4) *aws_s3.S3 {
+	t.Helper()
+	r := require.New(t)
 
-		// Maximum length for MinIO access key.
-		// There is no max length enforcement for access keys
-		accessKeyMaxLen = 20
-
-		// Maximum secret key length for MinIO, this
-		// is used when autogenerating new credentials.
-		// There is no max length enforcement for secret keys
-		secretKeyMaxLen = 40
-
-		// Alpha numeric table used for generating access keys.
-		alphaNumericTable = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-
-		// Total length of the alpha numeric table.
-		alphaNumericTableLen = byte(len(alphaNumericTable))
-	)
-	readBytes := func(size int) (data []byte, err error) {
-		data = make([]byte, size)
-		var n int
-		if n, err = rand.Read(data); err != nil {
-			return nil, err
-		} else if n != size {
-			panic(fmt.Sprintf("Not enough data. Expected to read: %v bytes, got: %v bytes", size, n))
-		}
-		return data, nil
+	cred := aws_credentials.NewStaticCredentials(pair.AccessKeyID, pair.SecretAccessKey, "")
+	endpoint := url.URL{
+		Scheme: "http",
+		Host:   conf.Address,
+	}
+	if conf.IsSecure {
+		endpoint.Scheme = "https"
 	}
 
-	// Generate access key.
-	keyBytes, err := readBytes(accessKeyMaxLen)
-	if err != nil {
-		panic(err)
-	}
-	for i := 0; i < accessKeyMaxLen; i++ {
-		keyBytes[i] = alphaNumericTable[keyBytes[i]%alphaNumericTableLen]
-	}
-	res.AccessKeyID = string(keyBytes)
-
-	// Generate secret key.
-	keyBytes, err = readBytes(secretKeyMaxLen)
-	if err != nil {
-		panic(err)
-	}
-
-	res.SecretAccessKey = strings.ReplaceAll(string([]byte(base64.StdEncoding.EncodeToString(keyBytes))[:secretKeyMaxLen]),
-		"/", "+")
-
-	return res
-}
-
-func newAWSClient(conf s3.Storage) *aws_s3.S3 {
-	cred := aws_credentials.NewCredentials(&aws_credentials.StaticProvider{Value: aws_credentials.Value{
-		AccessKeyID:     conf.Credentials[user].AccessKeyID,
-		SecretAccessKey: conf.Credentials[user].SecretAccessKey,
-	}})
-	endpoint := conf.Address
-	if !strings.HasPrefix(endpoint, "http") {
-		if conf.IsSecure {
-			endpoint = "https://" + endpoint
-		} else {
-			endpoint = "http://" + endpoint
-		}
-	}
 	awsConfig := aws.NewConfig().
 		WithMaxRetries(3).
 		WithCredentials(cred).
 		WithHTTPClient(&http.Client{Timeout: conf.HttpTimeout}).
 		WithS3ForcePathStyle(true).
 		WithDisableSSL(!conf.IsSecure).
-		WithEndpoint(endpoint).
+		WithEndpoint(endpoint.String()).
 		WithRegion("us-east-1").
 		WithS3UsEast1RegionalEndpoint(endpoints.RegionalS3UsEast1Endpoint)
 
-	ses, err := session.NewSessionWithOptions(session.Options{
-		Config: *awsConfig,
-	})
-	if err != nil {
-		panic(err)
-	}
+	ses, err := session.NewSession(awsConfig)
+	r.NoError(err, "unable to create the multipart test client")
 	return aws_s3.New(ses)
 }
 
-// generic parameter function to deepcopy struct using yaml marshal/unmarshal
+// DeepCopyStruct isolates configuration changes made during service startup.
 func DeepCopyStruct[T any](in T) (out T, err error) {
 	b, err := yaml.Marshal(in)
 	if err != nil {

@@ -59,7 +59,11 @@ func (h *chorusHandlers) GetAppVersion(_ context.Context, _ *emptypb.Empty) (*pb
 }
 
 func (h *chorusHandlers) GetStorages(_ context.Context, _ *emptypb.Empty) (*pb.GetStoragesResponse, error) {
-	res := toPbStorages(h.credsSvc)
+	res, err := toPbStorages(h.credsSvc)
+	if err != nil {
+		return nil, fmt.Errorf("unable to list storages: %w", err)
+	}
+
 	return &pb.GetStoragesResponse{Storages: res}, nil
 }
 

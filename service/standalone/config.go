@@ -23,6 +23,7 @@ import (
 	"slices"
 
 	"github.com/clyso/chorus/pkg/config"
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/service/proxy"
 	"github.com/clyso/chorus/service/proxy/auth"
 	"github.com/clyso/chorus/service/proxy/cors"
@@ -51,19 +52,21 @@ func testConfig() fs.File {
 	return testFile
 }
 
+type ProxyConfig struct {
+	Storage proxy.Storages `yaml:"storage,omitempty"`
+	Enabled bool           `yaml:"enabled"`
+	Auth    *auth.Config   `yaml:"auth,omitempty"`
+	Port    int            `yaml:"port"`
+	Address string         `yaml:"address"`
+	Cors    *cors.Config   `yaml:"cors"`
+}
+
 type Config struct {
 	worker.Config `yaml:",inline,omitempty" mapstructure:",squash"`
 
 	UIPort int `yaml:"uiPort"`
 
-	Proxy struct {
-		Storage proxy.Storages `yaml:"storage,omitempty"`
-		Enabled bool           `yaml:"enabled"`
-		Auth    *auth.Config   `yaml:"auth,omitempty"`
-		Port    int            `yaml:"port"`
-		Address string         `yaml:"address"`
-		Cors    *cors.Config   `yaml:"cors"`
-	} `yaml:"proxy"`
+	Proxy ProxyConfig `yaml:"proxy"`
 }
 
 func (c *Config) Validate() error {
@@ -71,19 +74,20 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if c.UIPort <= 0 {
-		return fmt.Errorf("chorus config: uiPort must be positive: %d", c.Concurrency)
+		return fmt.Errorf("chorus config: uiPort must be positive: %d", c.UIPort)
 	}
 
 	if c.Proxy.Enabled {
-		if err := proxy.ValidateAuth(c.Proxy.Storage, c.Proxy.Auth); err != nil {
-			return err
-		}
 		if c.Proxy.Port <= 0 {
 			return fmt.Errorf("chorus config: Port must be positive: %d", c.Proxy.Port)
 		}
-		if err := c.Proxy.Storage.Validate(); err != nil {
+		if err := c.Proxy.Storage.ValidateWithProviders(c.CredentialProviders, dom.S3); err != nil {
 			return fmt.Errorf("chorus config: invalid proxy storage config: %w", err)
 		}
+		if err := proxy.ValidateAuth(c.Proxy.Storage, c.Proxy.Auth); err != nil {
+			return err
+		}
+
 		// check that proxy and worker storage configs match
 		if c.Storage.Main != c.Proxy.Storage.Main {
 			return fmt.Errorf("chorus config: proxy main storage %q does not match worker main storage %q", c.Proxy.Storage.Main, c.Storage.Main)

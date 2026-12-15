@@ -132,25 +132,13 @@ func toPbSwitchStatus(in *entity.ReplicationSwitchInfo) *pb.ReplicationSwitch {
 		return nil
 	}
 
-	id := in.ReplicationID()
-	fromBucket, toBucket := "", ""
-	if bucketID, ok := id.AsBucketID(); ok {
-		fromBucket = bucketID.FromBucket
-		toBucket = bucketID.ToBucket
-	}
 	res := &pb.ReplicationSwitch{
 		LastStatus:    toPbSwitchWithDowntimeStatus(in.LastStatus),
 		ZeroDowntime:  in.IsZeroDowntime(),
 		LastStartedAt: tsToPb(in.LastStartedAt),
 		DoneAt:        tsToPb(in.DoneAt),
 		History:       in.History,
-		ReplicationId: &pb.ReplicationID{
-			User:        id.User(),
-			ToBucket:    strPtr(toBucket),
-			FromStorage: id.FromStorage(),
-			ToStorage:   id.ToStorage(),
-			FromBucket:  strPtr(fromBucket),
-		},
+		ReplicationId: replicationIDToPb(in.ReplicationID()),
 	}
 	if in.IsZeroDowntime() {
 		res.MultipartTtl = durationToPb(in.MultipartTTL)
@@ -196,7 +184,7 @@ func toPbDowntimeOpts(in entity.ReplicationSwitchDowntimeOpts) *pb.SwitchDowntim
 	}
 }
 
-func toPbStorages(credsSvc objstore.CredsService) []*pb.Storage {
+func toPbStorages(credsSvc objstore.CredsService) ([]*pb.Storage, error) {
 	storages := credsSvc.Storages()
 	res := make([]*pb.Storage, 0, len(storages))
 	for name, storType := range storages {
@@ -205,41 +193,34 @@ func toPbStorages(credsSvc objstore.CredsService) []*pb.Storage {
 			IsMain:   name == credsSvc.MainStorage(),
 			Provider: pb.Storage_Type(pb.Storage_Type_value[string(storType)]),
 		}
-		users := credsSvc.ListUsers(name)
+
+		users, err := objstore.ListUserIdentities(credsSvc, name)
+		if err != nil {
+			return nil, fmt.Errorf("unable to list credentials for storage %q: %w", name, err)
+		}
+
+		for _, user := range users {
+			storage.Credentials = append(storage.Credentials, &pb.Credential{
+				Alias:     user.Alias,
+				AccessKey: user.AccessKey,
+			})
+		}
+
 		switch storType {
 		case dom.S3:
-			for _, user := range users {
-				creds, err := credsSvc.GetS3Credentials(name, user)
-				if err != nil {
-					continue
-				}
-				storage.Credentials = append(storage.Credentials, &pb.Credential{
-					Alias:     user,
-					AccessKey: creds.AccessKeyID,
-				})
-			}
 			addr, err := credsSvc.GetS3Address(name)
 			if err != nil {
 				continue
 			}
 			storage.Address = addr.Address
 		case dom.Swift:
-			for _, user := range users {
-				creds, err := credsSvc.GetSwiftCredentials(name, user)
-				if err != nil {
-					continue
-				}
-				storage.Credentials = append(storage.Credentials, &pb.Credential{
-					Alias:     user,
-					AccessKey: creds.Username,
-				})
-			}
 			storConf, err := credsSvc.GetSwiftAddress(name)
 			if err != nil {
 				continue
 			}
 			storage.Address = fmt.Sprintf("[%s, Endpoint: %s]", storConf.AuthURL, storConf.StorageEndpointName)
 		}
+
 		slices.SortFunc(storage.Credentials, func(a, b *pb.Credential) int {
 			if n := strings.Compare(a.Alias, b.Alias); n != 0 {
 				return n
@@ -248,52 +229,42 @@ func toPbStorages(credsSvc objstore.CredsService) []*pb.Storage {
 		})
 		res = append(res, storage)
 	}
-	return res
+
+	return res, nil
 }
 
 func pbToReplicationID(in *pb.ReplicationID) (entity.UniversalReplicationID, error) {
 	if in == nil {
 		return entity.UniversalReplicationID{}, fmt.Errorf("%w: replication ID is not set", dom.ErrInvalidArg)
 	}
-	fromBucket, toBucket := dereferStr(in.FromBucket), dereferStr(in.ToBucket)
-	isUser := fromBucket == "" && toBucket == ""
+
+	fromBucket := in.GetFromBucket()
+	toBucket := in.GetToBucket()
+
 	var result entity.UniversalReplicationID
-	if isUser {
-		// user replication
-		result = entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy(in.User, in.FromStorage, in.ToStorage))
+	if fromBucket == "" && toBucket == "" {
+		policy := entity.NewUserReplicationPolicy(in.User, in.FromStorage, in.ToStorage)
+		result = entity.UniversalFromUserReplication(policy)
 	} else {
-		// bucket replication
-		result = entity.UniversalFromBucketReplication(entity.BucketReplicationPolicy{
-			User:        in.User,
-			FromStorage: in.FromStorage,
-			FromBucket:  fromBucket,
-			ToStorage:   in.ToStorage,
-			ToBucket:    toBucket,
-		})
+		policy := entity.NewBucketReplicationPolicy(in.User, in.FromStorage, fromBucket, in.ToStorage, toBucket)
+		result = entity.UniversalFromBucketReplication(policy)
 	}
+
 	return result, result.Validate()
 }
 
 func replicationIDToPb(in entity.UniversalReplicationID) *pb.ReplicationID {
-	fromBucket, toBucket := "", ""
-	if bucketID, ok := in.AsBucketID(); ok {
-		fromBucket = bucketID.FromBucket
-		toBucket = bucketID.ToBucket
-	}
-	return &pb.ReplicationID{
+	result := &pb.ReplicationID{
 		User:        in.User(),
 		FromStorage: in.FromStorage(),
 		ToStorage:   in.ToStorage(),
-		FromBucket:  strPtr(fromBucket),
-		ToBucket:    strPtr(toBucket),
 	}
-}
+	if bucket, ok := in.AsBucketID(); ok {
+		result.FromBucket = strPtr(bucket.FromBucket)
+		result.ToBucket = strPtr(bucket.ToBucket)
+	}
 
-func dereferStr(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
+	return result
 }
 
 func toUserRoutingsPb(filter *pb.RoutingsRequest_Filter, routings map[string]string, blocks map[string]bool) []*pb.UserRouting {

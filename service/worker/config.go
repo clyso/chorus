@@ -40,8 +40,9 @@ func defaultConfig() fs.File {
 }
 
 type Config struct {
-	config.Common `yaml:",inline,omitempty" mapstructure:",squash"`
-	Storage       objstore.Config `yaml:"storage,omitempty"`
+	config.Common       `yaml:",inline,omitempty" mapstructure:",squash"`
+	CredentialProviders objstore.CredentialProviders `yaml:"credentialProviders,omitempty"`
+	Storage             objstore.Config              `yaml:"storage,omitempty"`
 
 	Concurrency     int           `yaml:"concurrency"`
 	ShutdownTimeout time.Duration `yaml:"shutdownTimeout"`
@@ -59,7 +60,7 @@ func (c *Config) Validate() error {
 	if err := c.Common.Validate(); err != nil {
 		return err
 	}
-	if err := c.Storage.Validate(); err != nil {
+	if err := c.Storage.ValidateWithProviders(c.CredentialProviders); err != nil {
 		return err
 	}
 	if c.Worker == nil {

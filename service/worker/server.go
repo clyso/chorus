@@ -55,8 +55,15 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	if err := conf.Validate(); err != nil {
 		return err
 	}
+
 	features.Set(conf.Features)
 	logger := log.GetLogger(conf.Log, app.App, app.AppID)
+	return Serve(ctx, app, conf, logger)
+}
+
+// Serve runs the worker with validated settings in a process that already
+// initialized its logger and feature flags. Use Start for a standalone service.
+func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Logger) error {
 	logger.Info().
 		Str("version", app.Version).
 		Str("commit", app.Commit).
@@ -93,10 +100,14 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		return fmt.Errorf("%w: unable to instrument tracing app redis", err)
 	}
 
-	credsSvc, err := objstore.NewCredsSvc(ctx, &conf.Storage, appRedis)
+	credentialCtx, stopCredentialRefresh := context.WithCancel(ctx)
+	defer stopCredentialRefresh()
+
+	credsSvc, err := objstore.NewCredsSvcWithProviders(credentialCtx, &conf.Storage, conf.CredentialProviders, appRedis)
 	if err != nil {
-		return err
+		return fmt.Errorf("unable to initialize storage credentials: %w", err)
 	}
+
 	metricsSvc := metrics.NewS3Service(conf.Metrics.Enabled)
 	clientRegistry, err := objstore.NewRegistry(ctx, credsSvc, metricsSvc)
 	if err != nil {
@@ -113,7 +124,20 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	if err != nil {
 		return err
 	}
-	policySvc, err := policy.NewService(ctx, confRedis, queueSvc, conf.Storage.Main, conf.Storage.DisableProxy, credsSvc.ListAllUsers())
+
+	// Named providers load asynchronously. A partial list of aliases would
+	// let the Worker start with incompatible Worker-only replications.
+	var users []string
+	if !conf.Storage.UsesCredentialProviders() {
+		users = credsSvc.ListAllUsers()
+	} else if !conf.Storage.DisableProxy {
+		users, err = store.NewBucketReplicationStatusStore(confRedis).ListUsers(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	policySvc, err := policy.NewService(ctx, confRedis, queueSvc, conf.Storage.Main, conf.Storage.DisableProxy, users)
 	if err != nil {
 		return err
 	}

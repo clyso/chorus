@@ -39,6 +39,10 @@ import (
 )
 
 const (
+	demoPollInterval = 3 * time.Second
+)
+
+const (
 	//nolint:staticcheck //character used to set terminal color
 	connectInfo = `[92m_________ .__
 \_   ___ \|  |__   ___________ __ __  ______
@@ -63,11 +67,80 @@ Storage list:
 `
 )
 
+// Each service validates and normalizes its own settings. Complete both copies
+// before starting either service so their maps and pointers cannot be shared.
+func (c *Config) serviceConfigs() (*worker.Config, *proxy.Config, error) {
+	workerConfig, err := copyServiceConfig(c.Config)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to copy Worker settings: %w", err)
+	}
+	if err := workerConfig.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("invalid Worker settings: %w", err)
+	}
+
+	if !c.Proxy.Enabled {
+		return workerConfig, nil, nil
+	}
+
+	proxyConfig, err := copyServiceConfig(proxy.Config{
+		Common:              c.Common,
+		CredentialProviders: c.CredentialProviders,
+		Auth:                c.Proxy.Auth,
+		Port:                c.Proxy.Port,
+		Address:             c.Proxy.Address,
+		Storage:             c.Proxy.Storage,
+		Cors:                c.Proxy.Cors,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to copy Proxy settings: %w", err)
+	}
+
+	if err := proxyConfig.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("invalid Proxy settings: %w", err)
+	}
+
+	return workerConfig, proxyConfig, nil
+}
+
+func copyServiceConfig[T worker.Config | proxy.Config](in T) (*T, error) {
+	raw, err := yaml.Marshal(in)
+	if err != nil {
+		return nil, fmt.Errorf("unable to encode service configuration: %w", err)
+	}
+
+	var out T
+	if err := yaml.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("unable to decode service configuration: %w", err)
+	}
+	return &out, nil
+}
+
+func (c *Config) startEmbeddedRedis(hasFakeS3 bool) (*miniredis.Miniredis, error) {
+	redisSvc, err := miniredis.Run()
+	if err != nil {
+		return nil, fmt.Errorf("unable to start embedded Redis: %w", err)
+	}
+	c.Redis.Addresses = []string{redisSvc.Addr()}
+
+	// Only the bundled demo needs the plaintext Redis overlay. Applying it
+	// to a named provider could change encryption and write permissions.
+	if hasFakeS3 && len(c.CredentialProviders) == 0 {
+		c.Storage.DynamicCredentials = objstore.DynamicCredentialsConfig{
+			Enabled:           true,
+			DisableEncryption: true,
+			PollInterval:      demoPollInterval,
+		}
+		c.Proxy.Storage.DynamicCredentials = c.Storage.DynamicCredentials
+	}
+
+	return redisSvc, nil
+}
+
 func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	// detect fake s3 storages in config
 	fake := map[string]int{}
 	for name, storage := range conf.Storage.Storages {
-		if storage.Type != dom.S3 {
+		if storage.Type != dom.S3 || storage.S3 == nil {
 			// only fake s3 storages supported
 			continue
 		}
@@ -89,11 +162,12 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		}
 		if isFake {
 			fake[name] = fakePort
-			conf.Storage.Storages[name].S3.IsSecure = false
-			conf.Storage.Storages[name].S3.Address = httpLocalhost(fakePort)
-			if conf.Proxy.Enabled {
-				conf.Proxy.Storage.Storages[name].S3.IsSecure = false
-				conf.Proxy.Storage.Storages[name].S3.Address = httpLocalhost(fakePort)
+			storage.S3.IsSecure = false
+			storage.S3.Address = httpLocalhost(fakePort)
+
+			if target := conf.Proxy.Storage.Storages[name].S3; conf.Proxy.Enabled && target != nil {
+				target.IsSecure = false
+				target.Address = storage.S3.Address
 			}
 		}
 	}
@@ -109,28 +183,19 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		Str("commit", app.Commit).
 		Msg("app starting...")
 
-	embededRedis := false
-	if len(conf.Config.Redis.Addresses) == 0 {
-		embededRedis = true
-		// start embedded redis:
-		redisSvc, err := miniredis.Run()
+	embeddedRedis := len(conf.Config.Redis.Addresses) == 0
+	if embeddedRedis {
+		redisSvc, err := conf.startEmbeddedRedis(len(fake) > 0)
 		if err != nil {
-			return fmt.Errorf("%w: unable to start redis", err)
+			return err
 		}
-		// Closed only after g.Wait(), services still send redis
-		// commands while shutting down, and a dead server makes those dials retry.
+		// Shutdown still needs Redis until both services have stopped.
 		defer redisSvc.Close()
-		conf.Config.Redis.Addresses = []string{redisSvc.Addr()}
 	}
 
-	if embededRedis && len(fake) > 0 {
-		// enable dynamic creds without encryption for fake redis + s3 setup
-		conf.Storage.DynamicCredentials.Enabled = true
-		conf.Storage.DynamicCredentials.DisableEncryption = true
-		conf.Storage.DynamicCredentials.PollInterval = time.Second * 3
-		conf.Proxy.Storage.DynamicCredentials.Enabled = true
-		conf.Proxy.Storage.DynamicCredentials.DisableEncryption = true
-		conf.Proxy.Storage.DynamicCredentials.PollInterval = time.Second * 3
+	workerConf, proxyConf, err := conf.serviceConfigs()
+	if err != nil {
+		return err
 	}
 
 	// start fake s3 storages
@@ -142,49 +207,15 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		})
 	}
 
-	proxyURL := "\u001B[91m<disabled in config>\u001B[0m"
-	if conf.Proxy.Enabled {
-		proxyURL = httpLocalhost(conf.Proxy.Port)
-	}
-
-	workerConf := conf.Config
-	// deep copy worker config
-	wcBytes, err := yaml.Marshal(&workerConf)
-	if err != nil {
-		return err
-	}
-	err = yaml.Unmarshal(wcBytes, &workerConf)
-	if err != nil {
-		return err
-	}
-	// start worker
 	g.Go(func() error {
-		return worker.Start(ctx, app, &workerConf)
+		return worker.Serve(ctx, app, workerConf, logger)
 	})
 
-	if conf.Proxy.Enabled {
-		proxyConf := proxy.Config{
-			Common:  conf.Common,
-			Auth:    conf.Proxy.Auth,
-			Port:    conf.Proxy.Port,
-			Address: conf.Proxy.Address,
-			Storage: conf.Proxy.Storage,
-			Cors:    conf.Proxy.Cors,
-		}
-		proxyConf.Redis = workerConf.Redis
-
-		// deep copy proxy config
-		pcBytes, err := yaml.Marshal(&proxyConf)
-		if err != nil {
-			return err
-		}
-		err = yaml.Unmarshal(pcBytes, &proxyConf)
-		if err != nil {
-			return err
-		}
-		// start proxy
+	proxyURL := "\u001B[91m<disabled in config>\u001B[0m"
+	if proxyConf != nil {
+		proxyURL = httpLocalhost(proxyConf.Port)
 		g.Go(func() error {
-			return proxy.Start(ctx, app, &proxyConf)
+			return proxy.Serve(ctx, app, proxyConf, logger)
 		})
 	}
 
@@ -200,13 +231,13 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		return err
 	}
 
-	_, useFakeStorageCreds := fake[conf.Proxy.Auth.UseStorage]
-
-	redisURL := conf.Config.Redis.Address
-	if len(conf.Config.Redis.Addresses) != 0 {
-		redisURL = conf.Config.Redis.Addresses[0]
+	var useFakeStorageCreds bool
+	if proxyConf != nil && proxyConf.Auth != nil {
+		_, useFakeStorageCreds = fake[proxyConf.Auth.UseStorage]
 	}
-	if embededRedis {
+
+	redisURL := conf.Redis.GetAddresses()[0]
+	if embeddedRedis {
 		redisURL += "  \u001B[33m(embedded)\u001B[0m"
 	}
 	fmt.Printf(connectInfo,
@@ -231,17 +262,19 @@ func localhost(port int) string {
 }
 
 func printCreds(conf *Config, printSecrets bool) string {
-	if !conf.Proxy.Enabled {
+	if !conf.Proxy.Enabled || conf.Proxy.Auth == nil {
 		return ""
 	}
+
 	var creds map[string]s3.CredentialsV4
 	if conf.Proxy.Auth.UseStorage != "" {
-		if s3torageConf, ok := conf.Proxy.Storage.S3Storages()[conf.Proxy.Auth.UseStorage]; ok {
-			creds = s3torageConf.Credentials
+		if storage, ok := conf.Proxy.Storage.S3Storages()[conf.Proxy.Auth.UseStorage]; ok {
+			creds = storage.Credentials
 		}
 	} else {
 		creds = conf.Proxy.Auth.Custom
 	}
+
 	if len(creds) == 0 {
 		return "<no credentials provided in config>"
 	}

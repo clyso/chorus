@@ -1,6 +1,8 @@
 package store
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +12,101 @@ import (
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/testutil"
 )
+
+// GetAllIDs requests 100 keys per scan. Exercise the next page as well.
+const bucketOwnersAcrossPages = 125
+
+func TestBucketReplicationOwners(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	statuses := NewBucketReplicationStatusStore(testutil.SetupRedis(t))
+
+	t.Log("save bucket statuses for more owners than one Redis scan page")
+	owners := make([]string, bucketOwnersAcrossPages)
+	for i := range owners {
+		owners[i] = fmt.Sprintf("owner-%d", i)
+		id := entity.NewBucketReplicationPolicy(owners[i], "source", "bucket", "destination", "bucket")
+		r.NoError(statuses.AddOp(ctx, id, entity.ReplicationStatus{}).Get())
+	}
+
+	t.Log("remove one owner's last replication before checking the saved owners")
+	removed := entity.NewBucketReplicationPolicy("removed", "source", "bucket", "destination", "bucket")
+	r.NoError(statuses.AddOp(ctx, removed, entity.ReplicationStatus{}).Get())
+	r.NoError(statuses.DeleteOp(ctx, removed).Get())
+
+	got, err := statuses.ListUsers(ctx)
+	r.NoError(err)
+	r.ElementsMatch(owners, got)
+
+	t.Log("a canceled lookup must not be interpreted as an empty index")
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = statuses.ListUsers(canceled)
+	r.ErrorIs(err, context.Canceled)
+}
+
+func TestBucketReplicationOwnerWithDelimiter(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	statuses := NewBucketReplicationStatusStore(testutil.SetupRedis(t))
+
+	t.Log("a legacy alias must not be mistaken for a different owner sharing its prefix")
+	id := entity.NewBucketReplicationPolicy("team:owner", "source", "bucket", "destination", "bucket")
+	r.NoError(statuses.AddOp(ctx, id, entity.ReplicationStatus{DisableProxy: true}).Get())
+
+	users, err := statuses.ListUsers(ctx)
+	r.NoError(err)
+	r.Equal([]string{"team:owner"}, users)
+}
+
+func TestBucketReplicationStatusDeletedDuringList(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	statuses := NewBucketReplicationStatusStore(testutil.SetupRedis(t))
+	active := entity.NewBucketReplicationPolicy("owner", "source", "active", "destination", "active")
+	deleted := entity.NewBucketReplicationPolicy("owner", "source", "deleted", "destination", "deleted")
+	r.NoError(statuses.AddOp(ctx, active, entity.ReplicationStatus{DisableProxy: true}).Get())
+	r.NoError(statuses.AddOp(ctx, deleted, entity.ReplicationStatus{}).Get())
+
+	t.Log("simulate a deletion after reading the owner's index and before reading the statuses")
+	_, err := statuses.status.Drop(ctx, deleted)
+	r.NoError(err)
+
+	got, err := statuses.List(ctx, active.User)
+	r.NoError(err)
+	r.Len(got, 1)
+	r.True(got[active].DisableProxy, "the surviving Worker-only bucket must still prevent a proxy restart")
+
+	t.Log("preserve the empty-list result when no bucket status survives")
+	_, err = statuses.status.Drop(ctx, active)
+	r.NoError(err)
+	_, err = statuses.List(ctx, active.User)
+	r.ErrorIs(err, dom.ErrNotFound)
+}
+
+func TestBucketReplicationStatusReadFailure(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	statuses := NewBucketReplicationStatusStore(client)
+	id := entity.NewBucketReplicationPolicy("owner", "source", "bucket", "destination", "bucket")
+	r.NoError(statuses.AddOp(ctx, id, entity.ReplicationStatus{}).Get())
+
+	t.Log("a malformed status must fail the lookup instead of appearing to be deleted")
+	_, err := statuses.status.SetFieldOp(ctx, id, "created_at", "invalid").Get()
+	r.NoError(err)
+	_, err = statuses.List(ctx, id.User)
+	r.Error(err)
+	r.NotErrorIs(err, dom.ErrNotFound)
+
+	t.Log("a Redis command failure must also reach the caller")
+	key, err := statuses.status.MakeKey(id)
+	r.NoError(err)
+	r.NoError(client.Set(ctx, key, "wrong type", 0).Err())
+	_, err = statuses.List(ctx, id.User)
+	r.Error(err)
+	r.NotErrorIs(err, dom.ErrNotFound)
+}
 
 func TestBucketReplicationStatusStore(t *testing.T) {
 	r := require.New(t)
@@ -212,6 +309,31 @@ func TestBucketReplicationStatusStore(t *testing.T) {
 	r.NoError(err)
 	r.Len(keys, 0)
 
+}
+
+func TestUserReplicationStatusDeletedDuringList(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	statuses := NewUserReplicationStatusStore(testutil.SetupRedis(t))
+	active := entity.NewUserReplicationPolicy("active", "source", "destination")
+	deleted := entity.NewUserReplicationPolicy("deleted", "source", "destination")
+	r.NoError(statuses.AddOp(ctx, active, entity.ReplicationStatus{DisableProxy: true}).Get())
+	r.NoError(statuses.AddOp(ctx, deleted, entity.ReplicationStatus{}).Get())
+
+	t.Log("simulate a deletion after reading the global user index and before reading the statuses")
+	_, err := statuses.status.Drop(ctx, deleted)
+	r.NoError(err)
+
+	got, err := statuses.List(ctx)
+	r.NoError(err)
+	r.Len(got, 1)
+	r.True(got[active].DisableProxy, "the surviving Worker-only user must still prevent a proxy restart")
+
+	t.Log("preserve the empty-list result when no user status survives")
+	_, err = statuses.status.Drop(ctx, active)
+	r.NoError(err)
+	_, err = statuses.List(ctx)
+	r.ErrorIs(err, dom.ErrNotFound)
 }
 
 func TestUserReplicationStatusStore(t *testing.T) {

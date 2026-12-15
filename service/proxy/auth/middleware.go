@@ -20,15 +20,24 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/xml"
+	"errors"
 	"net/http"
 
 	mclient "github.com/minio/minio-go/v7"
 
 	xctx "github.com/clyso/chorus/pkg/ctx"
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/util"
+)
+
+// Streaming AWS Signature Version '4' constants.
+const (
+	emptySHA256            = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	unsignedPayload        = "UNSIGNED-PAYLOAD"
+	unsignedPayloadTrailer = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
 )
 
 func Middleware(conf *Config, credsSvc objstore.CredsService, endpointAddress string) *middleware {
@@ -93,24 +102,27 @@ var authDeniedErr = mclient.ErrorResponse{
 }
 
 func (m *middleware) getCred(accessKey string) (credMeta, error) {
+	var storageErr error
 	if m.storageName != "" {
-		// check storage creds
 		user, cred, err := m.credsSvc.FindS3Credentials(m.storageName, accessKey)
 		if err == nil {
-			// found:
 			return credMeta{
 				cred: cred,
 				user: user,
 			}, nil
 		}
-		// fallback to custom creds
+		storageErr = err
 	}
-	// check custom creds
-	res, ok := m.custom[accessKey]
-	if !ok {
-		return res, authDeniedErr
+
+	// Custom credentials can still authenticate a request during a provider outage.
+	if custom, ok := m.custom[accessKey]; ok {
+		return custom, nil
 	}
-	return res, nil
+
+	if errors.Is(storageErr, dom.ErrCredentialsUnavailable) {
+		return credMeta{}, dom.ErrCredentialsUnavailable
+	}
+	return credMeta{}, authDeniedErr
 }
 
 // isReqAuthenticated verifies the request signature and returns the
@@ -152,13 +164,6 @@ func getContentSha256Cksum(r *http.Request) string {
 	}
 	return defaultSha256Cksum
 }
-
-// Streaming AWS Signature Version '4' constants.
-const (
-	emptySHA256            = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-	unsignedPayload        = "UNSIGNED-PAYLOAD"
-	unsignedPayloadTrailer = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
-)
 
 func sumHMAC(key []byte, data []byte) []byte {
 	hash := hmac.New(sha256.New, key)

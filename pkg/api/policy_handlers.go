@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -39,6 +40,10 @@ import (
 	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/tasks"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
+)
+
+const (
+	replicationStreamPollInterval = time.Millisecond * 500
 )
 
 const (
@@ -445,13 +450,13 @@ func (h *policyHandlers) ListReplications(ctx context.Context, req *pb.ListRepli
 }
 
 func (h *policyHandlers) listBucketReplications(ctx context.Context, filter *pb.ListReplicationsRequest_Filter) ([]*pb.Replication, error) {
-	users := h.credsSvc.ListAllUsers()
-	if filter != nil && filter.User != nil && *filter.User != "" {
-		// filter by user if set
-		users = []string{*filter.User}
+	users, err := h.bucketPolicyUsers(filter.GetUser())
+	if err != nil {
+		return nil, fmt.Errorf("unable to list users for bucket replications: %w", err)
 	}
+
+	// Each lookup writes to its own slot until all users have been checked.
 	usersRes := make([]map[entity.BucketReplicationPolicy]entity.ReplicationStatusExtended, len(users))
-	// list bucket replications per user in parallel
 	g, gCtx := errgroup.WithContext(ctx)
 	for i, user := range users {
 		g.Go(func() error {
@@ -486,6 +491,30 @@ func (h *policyHandlers) listBucketReplications(ctx context.Context, filter *pb.
 		}
 	}
 	return res, nil
+}
+
+func (h *policyHandlers) bucketPolicyUsers(user string) ([]string, error) {
+	if user != "" {
+		// Saved policies remain inspectable after the user's credentials are revoked.
+		return []string{user}, nil
+	}
+
+	// Any storage can own a bucket policy. ListAllUsers cannot distinguish
+	// an unavailable provider from an empty storage, which would hide policies.
+	var aliases []string
+	for storage := range h.credsSvc.Storages() {
+		identities, err := objstore.ListUserIdentities(h.credsSvc, storage)
+		if err != nil {
+			return nil, fmt.Errorf("unable to list users for storage %q: %w", storage, err)
+		}
+
+		for _, identity := range identities {
+			aliases = append(aliases, identity.Alias)
+		}
+	}
+
+	slices.Sort(aliases)
+	return slices.Compact(aliases), nil
 }
 
 func (h *policyHandlers) listUserReplications(ctx context.Context, filter *pb.ListReplicationsRequest_Filter) ([]*pb.Replication, error) {
@@ -600,8 +629,7 @@ func (h *policyHandlers) StreamReplication(req *pb.ReplicationID, server grpc.Se
 	if err != nil {
 		return err
 	}
-	const pollInterval = time.Millisecond * 500
-	timer := time.NewTimer(pollInterval)
+	timer := time.NewTimer(replicationStreamPollInterval)
 	defer timer.Stop()
 
 	ctx := server.Context()
@@ -623,7 +651,7 @@ func (h *policyHandlers) StreamReplication(req *pb.ReplicationID, server grpc.Se
 					return err
 				}
 			}
-			timer.Reset(pollInterval)
+			timer.Reset(replicationStreamPollInterval)
 		}
 	}
 }
@@ -760,7 +788,24 @@ func (h *policyHandlers) inReplicationLock(ctx context.Context, id entity.Univer
 	return lock.Do(ctx, time.Second, fn)
 }
 
+// Chorus can reject a disabled operation before credential discovery. Other
+// policy.Service implementations may only check the mode in the operation.
+type routingModeChecker interface {
+	CheckRoutingEnabled() error
+}
+
+func (h *policyHandlers) checkRoutingEnabled() error {
+	if checker, ok := h.policySvc.(routingModeChecker); ok {
+		return checker.CheckRoutingEnabled()
+	}
+	return nil
+}
+
 func (h *policyHandlers) AddRouting(ctx context.Context, req *pb.AddRoutingRequest) (*emptypb.Empty, error) {
+	if err := h.checkRoutingEnabled(); err != nil {
+		return nil, err
+	}
+
 	if err := h.credsSvc.HasUser(req.ToStorage, req.User); err != nil {
 		return nil, err
 	}
@@ -837,28 +882,35 @@ func (h *policyHandlers) UnblockRouting(ctx context.Context, req *pb.RoutingID) 
 }
 
 func (h *policyHandlers) ListRoutings(ctx context.Context, req *pb.RoutingsRequest) (*pb.RoutingsResponse, error) {
+	if err := h.checkRoutingEnabled(); err != nil {
+		return nil, err
+	}
+
 	res := &pb.RoutingsResponse{
 		Main: h.credsSvc.MainStorage(),
 	}
 
-	users := h.credsSvc.ListAllUsers()
-	if req.Filter != nil && req.Filter.User != nil && *req.Filter.User != "" {
-		// filter by user if set
-		users = []string{*req.Filter.User}
-	}
 	if !req.HideBucketRoutings {
+		users, err := h.bucketPolicyUsers(req.Filter.GetUser())
+		if err != nil {
+			return nil, fmt.Errorf("unable to list users for bucket routings: %w", err)
+		}
+
 		for _, user := range users {
-			br, err := h.policySvc.GetBucketRoutings(ctx, user)
+			routings, err := h.policySvc.GetBucketRoutings(ctx, user)
 			if err != nil {
 				return nil, err
 			}
-			bb, err := h.policySvc.GetBucketRoutingBlocks(ctx, user)
+
+			blocks, err := h.policySvc.GetBucketRoutingBlocks(ctx, user)
 			if err != nil {
 				return nil, err
 			}
-			res.BucketRoutings = append(res.BucketRoutings, toBucketRoutingsPb(req.Filter, user, br, bb)...)
+
+			res.BucketRoutings = append(res.BucketRoutings, toBucketRoutingsPb(req.Filter, user, routings, blocks)...)
 		}
 	}
+
 	if !req.HideUserRoutings {
 		ur, err := h.policySvc.GetUserRoutings(ctx)
 		if err != nil {

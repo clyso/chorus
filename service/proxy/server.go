@@ -19,13 +19,16 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/extra/redisotel/v9"
 	"github.com/redis/go-redis/v9"
+	"github.com/rs/zerolog"
 
 	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
@@ -40,6 +43,7 @@ import (
 	"github.com/clyso/chorus/pkg/rpc"
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/storage"
+	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/tasks"
 	"github.com/clyso/chorus/pkg/trace"
 	"github.com/clyso/chorus/pkg/util"
@@ -53,9 +57,15 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	if err := conf.Validate(); err != nil {
 		return err
 	}
-	features.Set(conf.Features)
 
+	features.Set(conf.Features)
 	logger := log.GetLogger(conf.Log, app.App, app.AppID)
+	return Serve(ctx, app, conf, logger)
+}
+
+// Serve runs the proxy with validated settings in a process that already
+// initialized its logger and feature flags. Use Start for a standalone service.
+func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Logger) error {
 	logger.Info().
 		Str("version", app.Version).
 		Str("commit", app.Commit).
@@ -102,7 +112,17 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	if err != nil {
 		return err
 	}
-	policySvc, err := policy.NewService(ctx, confRedis, queueSvc, conf.Storage.Main, conf.Storage.DisableProxy, nil)
+
+	// Check the saved replication mode before starting credential discovery.
+	var users []string
+	if conf.Storage.UsesCredentialProviders() {
+		users, err = store.NewBucketReplicationStatusStore(confRedis).ListUsers(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	policySvc, err := policy.NewService(ctx, confRedis, queueSvc, conf.Storage.Main, conf.Storage.DisableProxy, users)
 	if err != nil {
 		return err
 	}
@@ -130,10 +150,15 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		if err != nil {
 			return err
 		}
-		credsSvc, err := objstore.NewCredsSvc(ctx, &credsConf, appRedis)
+
+		credentialCtx, stopCredentialRefresh := context.WithCancel(ctx)
+		defer stopCredentialRefresh()
+
+		credsSvc, err := objstore.NewCredsSvcWithProviders(credentialCtx, &credsConf, conf.CredentialProviders, appRedis)
 		if err != nil {
-			return err
+			return fmt.Errorf("unable to initialize storage credentials: %w", err)
 		}
+
 		clientRegistry, err := objstore.NewRegistry(ctx, credsSvc, metricsSvc)
 		if err != nil {
 			return err
@@ -164,7 +189,11 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	if err != nil {
 		return err
 	}
-	proxyServer := http.Server{Addr: fmt.Sprintf(":%d", conf.Port), Handler: proxyMux}
+
+	proxyServer := http.Server{
+		Addr:    net.JoinHostPort("", strconv.Itoa(conf.Port)),
+		Handler: proxyMux,
+	}
 
 	server := util.NewServer()
 	err = server.Add("proxy_http", func(_ context.Context) error {
@@ -175,10 +204,15 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	}
 	logger.Info().Msg("proxy created")
 
-	credentials := []map[string]s3.CredentialsV4{conf.Auth.Custom}
-	if s3torageConf, ok := conf.Storage.S3Storages()[conf.Auth.UseStorage]; ok {
-		credentials = append(credentials, s3torageConf.Credentials)
+	// A Swift-only Proxy forwards authentication to Swift and may have no S3 settings.
+	var credentials []map[string]s3.CredentialsV4
+	if conf.Auth != nil {
+		credentials = append(credentials, conf.Auth.Custom)
+		if storage, ok := conf.Storage.S3Storages()[conf.Auth.UseStorage]; ok {
+			credentials = append(credentials, storage.Credentials)
+		}
 	}
+
 	err = server.Add("proxy_request_reply", func(ctx context.Context) error {
 		return rpc.ProxyServe(ctx, appRedis, requestReplyServer(conf.Address, credentials...))
 	}, func(ctx context.Context) error { return nil })

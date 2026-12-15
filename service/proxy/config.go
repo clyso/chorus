@@ -25,7 +25,6 @@ import (
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/s3"
-	"github.com/clyso/chorus/pkg/swift"
 	"github.com/clyso/chorus/service/proxy/auth"
 	"github.com/clyso/chorus/service/proxy/cors"
 	"github.com/clyso/chorus/service/proxy/router"
@@ -48,11 +47,12 @@ type Storage = objstore.GenericStorage[*s3.Storage, *router.SwiftStorage]
 type Config struct {
 	config.Common `yaml:",inline,omitempty" mapstructure:",squash"`
 
-	Storage Storages     `yaml:"storage,omitempty"`
-	Auth    *auth.Config `yaml:"auth,omitempty"`
-	Port    int          `yaml:"port"`
-	Address string       `yaml:"address"`
-	Cors    *cors.Config `yaml:"cors"`
+	CredentialProviders objstore.CredentialProviders `yaml:"credentialProviders,omitempty"`
+	Storage             Storages                     `yaml:"storage,omitempty"`
+	Auth                *auth.Config                 `yaml:"auth,omitempty"`
+	Port                int                          `yaml:"port"`
+	Address             string                       `yaml:"address"`
+	Cors                *cors.Config                 `yaml:"cors"`
 }
 
 func (c *Config) Validate() error {
@@ -62,7 +62,7 @@ func (c *Config) Validate() error {
 	if c.Storage.DisableProxy {
 		return fmt.Errorf("%w: proxy cannot run with storage.disableProxy enabled", dom.ErrInvalidStorageConfig)
 	}
-	if err := c.Storage.Validate(); err != nil {
+	if err := c.Storage.ValidateWithProviders(c.CredentialProviders, dom.S3); err != nil {
 		return err
 	}
 	if err := ValidateAuth(c.Storage, c.Auth); err != nil {
@@ -75,7 +75,7 @@ func ValidateAuth(storage Storages, auth *auth.Config) error {
 	if len(storage.S3Storages()) == 0 {
 		return nil
 	}
-	// S3 storages set: validate auth config
+
 	if auth == nil {
 		return fmt.Errorf("proxy config: empty Auth config")
 	}
@@ -84,13 +84,22 @@ func ValidateAuth(storage Storages, auth *auth.Config) error {
 			return fmt.Errorf("proxy config: auth UseStorage points to unknown storage")
 		}
 	}
+
 	if len(auth.Custom) != 0 {
+		// Named providers discover S3 aliases after startup.
+		main := storage.GetMain()
+		externalAliases := main.Type == dom.S3 && main.CredentialProvider != ""
+
 		for user := range auth.Custom {
+			if externalAliases && user != "" {
+				continue
+			}
 			if err := storage.Exists(storage.Main, user); err != nil {
 				return fmt.Errorf("proxy config: auth custom credentials unknown user %q", user)
 			}
 		}
 	}
+
 	if auth.UseStorage == "" && len(auth.Custom) == 0 {
 		return fmt.Errorf("proxy config: auth credentials enabled but not set")
 	}
@@ -113,7 +122,7 @@ func GetConfig(src ...config.Opt) (*Config, error) {
 
 func ProxyToCredsConf(in Storages) (objstore.Config, error) {
 	res := objstore.Config{
-		Storages:           map[string]objstore.GenericStorage[*s3.Storage, *swift.Storage]{},
+		Storages:           make(map[string]objstore.Storage),
 		Main:               in.Main,
 		DynamicCredentials: in.DynamicCredentials,
 	}
@@ -127,10 +136,12 @@ func ProxyToCredsConf(in Storages) (objstore.Config, error) {
 				CommonConfig: val.CommonConfig,
 			}
 		case dom.Swift:
-		// ignore - swift proxy conf does not contains credentials
+			// Proxy forwards Swift requests without using Worker credentials.
+			continue
 		default:
 			return objstore.Config{}, fmt.Errorf("unsupported storage type %q for storage %q", val.Type, name)
 		}
 	}
+
 	return res, nil
 }

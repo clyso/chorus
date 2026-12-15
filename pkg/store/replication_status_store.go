@@ -16,6 +16,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -69,7 +70,7 @@ func NewBucketReplicationStatusStore(client redis.Cmdable) *BucketReplicationSta
 	return &BucketReplicationStatusStore{
 		index: NewRedisIDKeySet[string, entity.BucketReplicationPolicy](
 			client, "p:repl_bucket_status_index",
-			StringToSingleTokenConverter, SingleTokenToStringConverter,
+			StringToSingleTokenConverter, bucketReplicationOwnerFromTokens,
 			BucketReplicationPolicyToStringConverter, StringToBucketReplicationPolicyConverter),
 		status: NewRedisIDKeyHash[entity.BucketReplicationPolicy, entity.ReplicationStatus](
 			client, "p:repl_status_bucket",
@@ -89,32 +90,37 @@ func (r *BucketReplicationStatusStore) GetOp(ctx context.Context, id entity.Buck
 	return r.status.GetOp(ctx, id)
 }
 
+// ListUsers finds owners of saved bucket replications even if their credentials
+// have been removed or are still being loaded.
+func (r *BucketReplicationStatusStore) ListUsers(ctx context.Context) ([]string, error) {
+	users, err := r.index.GetAllIDs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("unable to list bucket replication owners: %w", err)
+	}
+	return users, nil
+}
+
 func (r *BucketReplicationStatusStore) List(ctx context.Context, user string) (map[entity.BucketReplicationPolicy]entity.ReplicationStatus, error) {
 	policies, err := r.index.Get(ctx, user)
 	if err != nil {
 		return nil, fmt.Errorf("unable to list bucket replication policies from index: %w", err)
 	}
+
 	if len(policies) == 0 {
 		return nil, dom.ErrNotFound
 	}
-	// fetch all statuses in a batch
-	statuses := make(map[entity.BucketReplicationPolicy]OperationResult[entity.ReplicationStatus], len(policies))
+
 	batch := r.status.GroupExecutor()
 	inBatch := r.WithExecutor(batch)
-	for _, p := range policies {
-		statuses[p] = inBatch.status.GetOp(ctx, p)
+	pending := make(map[entity.BucketReplicationPolicy]OperationResult[entity.ReplicationStatus], len(policies))
+	for _, id := range policies {
+		pending[id] = inBatch.status.GetOp(ctx, id)
 	}
-	_ = batch.Exec(ctx)
-	// collect results
-	result := make(map[entity.BucketReplicationPolicy]entity.ReplicationStatus, len(policies))
-	for id, statusRes := range statuses {
-		status, err := statusRes.Get()
-		if err != nil {
-			return nil, fmt.Errorf("unable to get bucket replication status for policy %+v: %w", id, err)
-		}
-		result[id] = status
+	if err := batch.Exec(ctx); err != nil {
+		return nil, fmt.Errorf("unable to read bucket replication statuses: %w", err)
 	}
-	return result, nil
+
+	return collectReplicationStatuses(pending)
 }
 
 func (r *BucketReplicationStatusStore) AddOp(ctx context.Context, id entity.BucketReplicationPolicy, status entity.ReplicationStatus) OperationStatus {
@@ -180,27 +186,22 @@ func (r *UserReplicationStatusStore) List(ctx context.Context) (map[entity.UserR
 	if err != nil {
 		return nil, fmt.Errorf("unable to list user replication policies from index: %w", err)
 	}
+
 	if len(policies) == 0 {
 		return nil, dom.ErrNotFound
 	}
-	// fetch all statuses in a batch
-	statuses := make(map[entity.UserReplicationPolicy]OperationResult[entity.ReplicationStatus], len(policies))
+
 	batch := r.status.GroupExecutor()
 	inBatch := r.WithExecutor(batch)
-	for _, p := range policies {
-		statuses[p] = inBatch.status.GetOp(ctx, p)
+	pending := make(map[entity.UserReplicationPolicy]OperationResult[entity.ReplicationStatus], len(policies))
+	for _, id := range policies {
+		pending[id] = inBatch.status.GetOp(ctx, id)
 	}
-	_ = batch.Exec(ctx)
-	// collect results
-	result := make(map[entity.UserReplicationPolicy]entity.ReplicationStatus, len(policies))
-	for id, statusRes := range statuses {
-		status, err := statusRes.Get()
-		if err != nil {
-			return nil, fmt.Errorf("unable to get user replication status for policy %+v: %w", id, err)
-		}
-		result[id] = status
+	if err := batch.Exec(ctx); err != nil {
+		return nil, fmt.Errorf("unable to read user replication statuses: %w", err)
 	}
-	return result, nil
+
+	return collectReplicationStatuses(pending)
 }
 
 // returns true if there is at least one user-replication for given user
@@ -239,7 +240,35 @@ func (r *UserReplicationStatusStore) DeleteOp(ctx context.Context, id entity.Use
 	return JoinRedisOperationStatusWithMessages("delete user replication status", res)
 }
 
+// A replication can be deleted after reading the index and before reading its
+// status. Its absence must not hide other replications from the startup check.
+func collectReplicationStatuses[P comparable](pending map[P]OperationResult[entity.ReplicationStatus]) (map[P]entity.ReplicationStatus, error) {
+	result := make(map[P]entity.ReplicationStatus, len(pending))
+	for id, op := range pending {
+		status, err := op.Get()
+		if errors.Is(err, dom.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("unable to get replication status for policy %+v: %w", id, err)
+		}
+		result[id] = status
+	}
+
+	if len(result) == 0 {
+		return nil, dom.ErrNotFound
+	}
+	return result, nil
+}
+
 // -------------------------------- ID converters --------------------------------
+
+// The owner occupies the entire suffix. A legacy alias can contain the Redis
+// delimiter, so keeping only the first token would check another user's index.
+func bucketReplicationOwnerFromTokens(tokens []string) (string, error) {
+	return strings.Join(tokens, CKeyPartsDelimiter), nil
+}
+
 func UniversalReplicationIDToTokensConverter(value entity.UniversalReplicationID) ([]string, error) {
 	if error := value.Validate(); error != nil {
 		return nil, error

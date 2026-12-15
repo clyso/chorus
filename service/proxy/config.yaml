@@ -14,11 +14,13 @@ auth:
 #    user2:
 #      accessKeyID: <user2 v4 accessKey credential>
 #      secretAccessKey: <user2 v4 secretKey credential>
+# Define credentialProviders at the root. See docs/dynamic-creds.md#credential-providers.
 storage:
   disableProxy: false
   defaultRegion: "us-east-1" # fallback region. Will be used if origin region is not supported by replication destination
+  # Deprecated. Applies only to storages that omit credentialProvider.
   dynamicCredentials:
-    enabled: false # set true to enable to manage storage credentials via API
+    enabled: false # When enabled, Redis supplies aliases missing from inline credentials.
     disableEncryption: false
     masterPassword: "" # master password to encrypt/decrypt storage credentials.
     pollInterval: 3s # poll interval to check for updated credentials by chorus replicas

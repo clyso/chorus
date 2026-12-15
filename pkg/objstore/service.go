@@ -16,11 +16,15 @@ package objstore
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"iter"
-	"sync"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gophercloud/gophercloud/v2"
@@ -184,152 +188,292 @@ func (c commonClient) ObjectVersions(ctx context.Context, bucket string, name st
 	}
 }
 
-// TODO:
-// TODO-DC: todos for dynamic credentials support:
-// - use DynamicCredeintilas Service everywhere instead of using Storage Config directly
-// - use this Clients registry everywhere instead of using providers directly
-// After done, make sure that:
-// - Storage config is used only in this package. Other packages use only DynamicCredentials Service
-// - Storage clients (S3|Swift) not instanitated outside of this package
-// Then:
-// - implement management API for dynamic credentials
-// - add e2e tests
 func NewRegistry(ctx context.Context, creds CredsService, metricsSvc metrics.Service) (*clients, error) {
-	res := &clients{
-		metricsSvc:   metricsSvc,
-		credsSvc:     creds,
-		s3Clients:    make(map[string]s3CacheVal),
-		swiftClients: make(map[string]swiftCacheVal),
+	registry := &clients{
+		metricsSvc: metricsSvc,
+		credsSvc:   creds,
 	}
-	// pre-populate clients cache with existing storages and users
-	storsages := creds.Storages()
-	for storageName, storageType := range storsages {
-		users := creds.ListUsers(storageName)
-		for _, user := range users {
-			switch storageType {
-			case dom.S3:
-				_, err := res.AsS3(ctx, storageName, user)
-				if err != nil {
-					return nil, fmt.Errorf("failed to init S3 client for storage %q user %q: %w", storageName, user, err)
-				}
-			case dom.Swift:
-				_, err := res.AsSwift(ctx, storageName, user)
-				if err != nil {
-					return nil, fmt.Errorf("failed to init Swift client for storage %q user %q: %w", storageName, user, err)
-				}
-			default:
-				return nil, fmt.Errorf("%w: unsupported storage type %q for storage %q", dom.ErrInvalidStorageConfig, storageType, storageName)
+	if service, ok := creds.(*credsSvc); ok {
+		registry.views = service.views
+	} else {
+		// An external CredsService does not publish updates to our views.
+		// Give each storage its own cache, checked on every acquisition.
+		registry.views = make(map[string]*credentialView)
+		for storage, kind := range creds.Storages() {
+			registry.views[storage] = &credentialView{
+				kind:       kind,
+				configured: make(map[string]*credentialAlias),
 			}
 		}
 	}
-	return res, nil
+
+	// Named providers discover aliases asynchronously. Keep eager client
+	// initialization for inline credentials and the implicit Redis overlay.
+	for storageName, kind := range creds.Storages() {
+		if view := registry.views[storageName]; view != nil && view.managed {
+			continue
+		}
+
+		for _, user := range creds.ListUsers(storageName) {
+			if _, err := registry.AsCommon(ctx, storageName, user); err != nil {
+				return nil, fmt.Errorf("unable to initialize %s client for storage %q user %q: %w", kind, storageName, user, err)
+			}
+		}
+	}
+
+	return registry, nil
 }
 
 var _ Clients = (*clients)(nil)
 
 type clients struct {
 	metricsSvc metrics.Service
-
-	credsSvc CredsService
-
-	s3Clients    map[string]s3CacheVal
-	swiftClients map[string]swiftCacheVal
-	sync.RWMutex
-}
-
-type s3CacheVal struct {
-	client s3client.Client
-	cred   s3.CredentialsV4
-}
-
-type swiftCacheVal struct {
-	client *gophercloud.ServiceClient
-	cred   swift.Credentials
+	credsSvc   CredsService
+	views      map[string]*credentialView
 }
 
 func (r *clients) AsS3(ctx context.Context, storage, user string) (s3client.Client, error) {
-	creds, err := r.credsSvc.GetS3Credentials(storage, user)
-	if err != nil {
-		return nil, err
-	}
-	key := credsCacheKey(storage, user)
-	// obtain read lock to check cache
-	r.RLock()
-	cacheVal, ok := r.s3Clients[key]
-	r.RUnlock()
-	if ok && cacheVal.cred == creds {
-		// return cached client
-		return cacheVal.client, nil
-	}
-	// not found in cache or creds changed - obtain write lock to create new client
-
-	s3Addr, err := r.credsSvc.GetS3Address(storage)
+	address, err := r.credsSvc.GetS3Address(storage)
 	if err != nil {
 		return nil, err
 	}
 
-	r.Lock()
-	defer r.Unlock()
-	// re-check cache after acquiring write lock
-	cred, err := r.credsSvc.GetS3Credentials(storage, user)
+	build := func(probeCtx context.Context, pair credentialPair) (credentialClient, error) {
+		client, err := s3client.NewClient(probeCtx, r.metricsSvc, address, pair.s3, storage, user)
+		return credentialClient{s3: client}, err
+	}
+	client, err := r.clientFor(ctx, storage, user, dom.S3, address.HttpTimeout, build)
+	return client.s3, err
+}
+
+type buildCredentialClient func(context.Context, credentialPair) (credentialClient, error)
+
+func (r *clients) clientFor(
+	ctx context.Context, storage, alias string, kind dom.StorageType, timeout time.Duration, build buildCredentialClient,
+) (credentialClient, error) {
+	view := r.views[storage]
+	if view == nil || view.kind != kind {
+		return credentialClient{}, dom.ErrNotFound
+	}
+
+	if view.source == nil {
+		if err := view.refreshExternalAlias(r.credsSvc, storage, alias); err != nil {
+			return credentialClient{}, err
+		}
+	}
+	return view.clientFor(ctx, alias, timeout, build)
+}
+
+func (v *credentialView) refreshExternalAlias(service CredsService, storage, alias string) error {
+	v.lock.Lock()
+	defer v.lock.Unlock()
+
+	pair, err := lookupCredentialPair(service, v.kind, storage, alias)
+	if previous := v.configured[alias]; previous != nil {
+		if err == nil && previous.pair == pair {
+			return nil
+		}
+
+		previous.cancelProbe()
+		delete(v.configured, alias)
+	}
 	if err != nil {
-		return nil, err
+		return err
 	}
-	cacheVal, ok = r.s3Clients[key]
-	if ok && cacheVal.cred == cred {
-		return cacheVal.client, nil
+
+	v.configured[alias] = &credentialAlias{pair: pair}
+	return nil
+}
+
+func (v *credentialView) clientFor(
+	ctx context.Context, alias string, timeout time.Duration, buildClient buildCredentialClient,
+) (credentialClient, error) {
+	v.lock.Lock()
+	entry := v.activeAliasLocked(alias)
+
+	// Copy handlers skip objects on ErrNotFound. Reserve it for an absent
+	// legacy alias so a rotation during the probe remains retryable.
+	if entry == nil {
+		v.lock.Unlock()
+		if v.managed {
+			return credentialClient{}, dom.ErrCredentialsUnavailable
+		}
+		return credentialClient{}, dom.ErrNotFound
 	}
-	// create new client
-	client, err := s3client.NewClient(ctx, r.metricsSvc, s3Addr, cred, storage, user)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			v.lock.Unlock()
+			return credentialClient{}, err
+		}
+
+		if entry.client.s3 != nil || entry.client.swift != nil {
+			client := entry.client
+			v.lock.Unlock()
+			return client, nil
+		}
+
+		if entry.build == nil {
+			return v.buildClientLocked(ctx, entry, alias, timeout, buildClient)
+		}
+
+		// Wait outside the lock so the builder can publish or discard its result.
+		build := entry.build
+		v.lock.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return credentialClient{}, ctx.Err()
+		case <-build.done:
+		}
+
+		v.lock.Lock()
+		if v.activeAliasLocked(alias) != entry {
+			v.lock.Unlock()
+			return credentialClient{}, dom.ErrCredentialsUnavailable
+		}
+
+		// If only the initiating caller canceled, a live waiter can try again.
+		if build.err != nil && !build.canceled {
+			v.lock.Unlock()
+			return credentialClient{}, build.err
+		}
+	}
+}
+
+// The caller hands off the view lock. Release it during network I/O so a
+// credential change can cancel this probe. Return with the lock released.
+func (v *credentialView) buildClientLocked(
+	ctx context.Context, entry *credentialAlias, alias string, timeout time.Duration, buildClient buildCredentialClient,
+) (credentialClient, error) {
+	// Bound Swift and S3 probes by the provider's stale limit when there is no HTTP timeout.
+	if v.managed && timeout <= 0 {
+		timeout = v.maxStale
+	}
+
+	var probeCtx context.Context
+	var cancel context.CancelFunc
+	if v.managed && timeout > 0 {
+		probeCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		probeCtx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+
+	build := &credentialClientBuild{
+		done:   make(chan struct{}),
+		cancel: cancel,
+	}
+	entry.build = build
+	v.lock.Unlock()
+
+	client, err := buildClient(probeCtx, entry.pair)
+
+	v.lock.Lock()
+	defer v.lock.Unlock()
+
+	switch {
+	case v.activeAliasLocked(alias) != entry:
+		// Even a permanent failure for the old pair says nothing about its successor.
+		err = dom.ErrCredentialsUnavailable
+
+	case ctx.Err() != nil:
+		err = ctx.Err()
+		build.canceled = true
+
+	case v.managed && probeCtx.Err() != nil:
+		err = dom.ErrCredentialsUnavailable
+
+	case err != nil:
+		if v.managed && retryableCredentialProbeError(err) {
+			err = dom.ErrCredentialsUnavailable
+		}
+
+	default:
+		entry.client = client
+	}
+
+	entry.build = nil
+	build.err = err
+	close(build.done)
+
 	if err != nil {
-		return nil, err
-	}
-	r.s3Clients[key] = s3CacheVal{
-		cred:   cred,
-		client: client,
+		return credentialClient{}, err
 	}
 	return client, nil
 }
 
+func retryableCredentialProbeError(err error) bool {
+	if response, ok := errors.AsType[minio.ErrorResponse](err); ok {
+		switch response.Code {
+		case "InvalidAccessKeyId", "SignatureDoesNotMatch":
+			return true
+		}
+		return response.StatusCode == http.StatusBadGateway || response.StatusCode == http.StatusServiceUnavailable
+	}
+
+	if response, ok := errors.AsType[gophercloud.ErrUnexpectedResponseCode](err); ok {
+		switch response.Actual {
+		case http.StatusUnauthorized, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+	}
+
+	if networkError, ok := errors.AsType[net.Error](err); ok && networkError.Timeout() {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+
+	// A forward proxy can wrap a dial error in another network operation.
+	opErr, isNetworkOp := errors.AsType[*net.OpError](err)
+	for opErr != nil {
+		switch opErr.Op {
+		case "dial", "read", "write":
+			return true
+		}
+		opErr, _ = errors.AsType[*net.OpError](opErr.Err)
+	}
+	if isNetworkOp {
+		return false
+	}
+
+	transportErr, ok := errors.AsType[*url.Error](err)
+	if !ok || !strings.EqualFold(transportErr.Op, http.MethodGet) || errors.Is(transportErr.Err, http.ErrSchemeMismatch) {
+		return false
+	}
+
+	_, certificateError := errors.AsType[*tls.CertificateVerificationError](transportErr.Err)
+	_, recordError := errors.AsType[tls.RecordHeaderError](transportErr.Err)
+	_, alertError := errors.AsType[tls.AlertError](transportErr.Err)
+	if certificateError || recordError || alertError {
+		return false
+	}
+
+	// Go drops CONNECT status codes and MinIO replaces transport EOF with text.
+	// Retry ambiguous transport failures to avoid dropping already queued work.
+	switch transportErr.Err.Error() {
+	case http.StatusText(http.StatusBadRequest), http.StatusText(http.StatusUnauthorized),
+		http.StatusText(http.StatusForbidden), http.StatusText(http.StatusProxyAuthRequired):
+		return false
+	default:
+		return true
+	}
+}
+
 func (r *clients) AsSwift(ctx context.Context, storage string, user string) (*gophercloud.ServiceClient, error) {
-	creds, err := r.credsSvc.GetSwiftCredentials(storage, user)
-	if err != nil {
-		return nil, err
-	}
-	key := credsCacheKey(storage, user)
-	r.RLock()
-	cacheVal, ok := r.swiftClients[key]
-	r.RUnlock()
-	if ok && cacheVal.cred == creds {
-		return cacheVal.client, nil
-	}
-
-	swiftAddr, err := r.credsSvc.GetSwiftAddress(storage)
+	address, err := r.credsSvc.GetSwiftAddress(storage)
 	if err != nil {
 		return nil, err
 	}
 
-	r.Lock()
-	defer r.Unlock()
-	// re-check cache after acquiring write lock
-	cred, err := r.credsSvc.GetSwiftCredentials(storage, user)
-	if err != nil {
-		return nil, err
+	build := func(probeCtx context.Context, pair credentialPair) (credentialClient, error) {
+		client, err := swift.NewClient(probeCtx, address, pair.swift)
+		return credentialClient{swift: client}, err
 	}
-	cacheVal, ok = r.swiftClients[key]
-	if ok && cacheVal.cred == cred {
-		return cacheVal.client, nil
-	}
-	// create new client
-	client, err := swift.NewClient(ctx, swiftAddr, cred)
-	if err != nil {
-		return nil, err
-	}
-	r.swiftClients[key] = swiftCacheVal{
-		cred:   cred,
-		client: client,
-	}
-	return client, nil
+	client, err := r.clientFor(ctx, storage, user, dom.Swift, 0, build)
+	return client.swift, err
 }
 
 func (r *clients) AsCommon(ctx context.Context, storage string, user string) (Common, error) {
