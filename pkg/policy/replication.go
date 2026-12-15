@@ -465,7 +465,8 @@ func (r *policySvc) DeleteBucketReplication(ctx context.Context, policy entity.B
 	// 2. delete replication status
 	_ = r.bucketReplicationStatusStore.WithExecutor(tx).DeleteOp(ctx, policy)
 	// 3. unbock routing for custom destination bucket
-	if !r.disableProxy && policy.ToBucket != policy.FromBucket {
+	// also without proxy: replication may have been created with proxy, no-op otherwise
+	if policy.ToBucket != policy.FromBucket {
 		_ = r.bucketRoutingStore.WithExecutor(tx).UnblockOp(ctx, entity.NewBucketRoutingPolicyID(policy.User, policy.ToBucket))
 	}
 	// 4. start new replication generation to drop already created tasks
