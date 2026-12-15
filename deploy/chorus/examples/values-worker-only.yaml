@@ -1,0 +1,45 @@
+# Example: Replication without Proxy
+# This example runs only the worker. Main storage is not needed and
+# replication can start from any storage. Routing and switch are not available.
+#
+# A replication copies the data that exists when it starts. To also replicate
+# ongoing changes, use bucket notifications or webhooks (see values-webhook.yaml).
+
+storage:
+  storages:
+    dc1:
+      type: S3
+      address: s3.dc1.example.com
+      provider: Ceph  # Ceph, Minio, or Other
+      isSecure: true
+      defaultRegion: us-east-1
+
+    dc2:
+      type: S3
+      address: s3.dc2.example.com
+      provider: Ceph
+      isSecure: true
+      defaultRegion: eu-west-1
+
+# Storage credentials (stored in Kubernetes Secret)
+credentials:
+  storages:
+    dc1:
+      admin:
+        accessKeyID: "AKIAIOSFODNN7EXAMPLE"
+        secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
+    dc2:
+      admin:
+        accessKeyID: "BKIAIOSFODNN7EXAMPLE"
+        secretAccessKey: "xJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
+# Disable proxy: the worker runs with storage.disableProxy
+proxy:
+  enabled: false
+
+# Worker configuration
+worker:
+  replicas: 3
+  config:
+    concurrency: 20
