@@ -94,6 +94,8 @@ Relevant source code is located in [/pkg/policy/service.go](../pkg/policy/servic
 
 ### 5.1 Routing
 
+Routing tells the proxy which storage serves a request, so it is used only when Chorus is deployed with the proxy.
+
 - `KV` `p:route:<user> -> <storage>` - user-level routing policy 
 - `KV` `p:route:<user>:<bucket> -> <storage>` - bucket-level routing policy. Overrides user policy if presented
 - `SET` `p:route_block:<storage> -> <bucket>` - set of blocked buckets. Bucket is blocked if it is used as replication destination with custom bucket name.
@@ -113,7 +115,7 @@ Routing logic:
 
 Replication policy creation logic:
 
-1. Lookup routing policy and check that replication source equals to routing target.
+1. With the proxy: lookup routing policy and check that replication source equals to routing target, so that writes go to the source.
 2. Add bucket replication policy to `SSET` if not exists. If exists exit.
 3. Create `HASH` with replication status.
 4. Enqueue task to start replication.
