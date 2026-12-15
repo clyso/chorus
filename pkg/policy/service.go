@@ -97,7 +97,7 @@ func (r *policySvc) checkNoDisableProxyReplications(ctx context.Context, users [
 	if len(ids) > maxIDs {
 		ids = append(ids[:maxIDs], fmt.Sprintf("and %d more", len(ids)-maxIDs))
 	}
-	return fmt.Errorf("%w: replications created with storage.disableProxy exist (%s): delete them or set storage.disableProxy: true", dom.ErrInvalidArg, strings.Join(ids, ", "))
+	return fmt.Errorf("%w: replications created with storage.disableProxy exist (%s): delete them or set storage.disableProxy: true", dom.ErrInvalidStorageConfig, strings.Join(ids, ", "))
 }
 
 type policySvc struct {

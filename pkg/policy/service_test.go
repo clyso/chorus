@@ -75,7 +75,7 @@ func Test_NewServiceWithDisableProxyReplications(t *testing.T) {
 		r.NoError(err)
 
 		_, err = NewService(ctx, c, &tasks.QueueServiceMock{}, "one", false, nil)
-		r.ErrorIs(err, dom.ErrInvalidArg)
+		r.ErrorIs(err, dom.ErrInvalidStorageConfig)
 		r.ErrorContains(err, "user:one:two")
 		r.ErrorContains(err, "storage.disableProxy: true")
 
@@ -91,7 +91,7 @@ func Test_NewServiceWithDisableProxyReplications(t *testing.T) {
 		r.NoError(err)
 
 		_, err = NewService(ctx, c, &tasks.QueueServiceMock{}, "one", false, []string{"user", "other"})
-		r.ErrorIs(err, dom.ErrInvalidArg)
+		r.ErrorIs(err, dom.ErrInvalidStorageConfig)
 		r.ErrorContains(err, "other:one:two:bucket:bucket")
 
 		_, err = NewService(ctx, c, &tasks.QueueServiceMock{}, "one", false, []string{"user"})
@@ -108,7 +108,7 @@ func Test_NewServiceWithDisableProxyReplications(t *testing.T) {
 		r.NoError(svc.userReplicationStatusStore.AddOp(ctx, entity.NewUserReplicationPolicy("other", "three", "four"), entity.ReplicationStatus{}).Get())
 
 		_, err = NewService(ctx, c, &tasks.QueueServiceMock{}, "one", false, nil)
-		r.ErrorIs(err, dom.ErrInvalidArg)
+		r.ErrorIs(err, dom.ErrInvalidStorageConfig)
 		r.ErrorContains(err, "other:one:two:bucket:bucket", "user is found from its user replication status")
 	})
 
@@ -122,7 +122,7 @@ func Test_NewServiceWithDisableProxyReplications(t *testing.T) {
 		}
 
 		_, err := NewService(ctx, c, &tasks.QueueServiceMock{}, "one", false, []string{"user"})
-		r.ErrorIs(err, dom.ErrInvalidArg)
+		r.ErrorIs(err, dom.ErrInvalidStorageConfig)
 		r.ErrorContains(err, "user:one:two:b0:b0, user:one:two:b1:b1, user:one:two:b2:b2, user:one:two:b3:b3, user:one:two:b4:b4, and 2 more")
 	})
 

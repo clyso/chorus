@@ -253,7 +253,7 @@ func TestNoProxy_WorkerWithProxyRefusesToStartAfterNoProxyReplication(t *testing
 	startCtx, cancel := context.WithTimeout(ctx, e.WaitShort)
 	defer cancel()
 	err = worker.Start(startCtx, dom.AppInfo{Version: "test", App: "worker", AppID: xid.New().String()}, restartConf)
-	r.ErrorIs(err, dom.ErrInvalidArg)
+	r.ErrorIs(err, dom.ErrInvalidStorageConfig)
 	r.ErrorContains(err, "storage.disableProxy")
 	r.ErrorContains(err, "test:a:b:bucket:bucket")
 }
