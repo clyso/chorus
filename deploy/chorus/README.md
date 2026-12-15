@@ -23,6 +23,7 @@ See the [examples/](./examples/) directory for ready-to-use configurations:
 | [values-s3.yaml](./examples/values-s3.yaml) | S3 to S3 replication |
 | [values-swift.yaml](./examples/values-swift.yaml) | OpenStack Swift storage |
 | [values-webhook.yaml](./examples/values-webhook.yaml) | Webhook-based replication (without proxy) |
+| [values-worker-only.yaml](./examples/values-worker-only.yaml) | Replication without proxy and main storage |
 | [values-dynamic-credentials.yaml](./examples/values-dynamic-credentials.yaml) | Manage credentials via API |
 | [values-external-redis.yaml](./examples/values-external-redis.yaml) | External Redis configuration |
 | [values-ingress-nginx.yaml](./examples/values-ingress-nginx.yaml) | Ingress overlay for ingress-nginx |
@@ -186,7 +187,7 @@ cached image.
 
 | Component | Description | Default |
 |-----------|-------------|---------|
-| **proxy** | S3 proxy for request routing and change capture | enabled |
+| **proxy** | S3 proxy for request routing and change capture. Optional | enabled |
 | **worker** | Processes replication tasks | enabled |
 | **ui** | Web dashboard | disabled |
 
