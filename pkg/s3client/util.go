@@ -253,6 +253,10 @@ var ignoreInSignature = map[string]struct{}{
 	"x-forwarded-server": {},
 	"connection":         {},
 	"x-real-ip":          {},
+	// An Envoy hop may replace or remove these headers before S3 verifies the signature.
+	"x-envoy-expected-rq-timeout-ms": {},
+	"x-envoy-external-address":       {},
+	"x-envoy-internal":               {},
 	// set by the client (GitLab Workhorse sends its correlation ID) and replaced on the way by
 	// some storages (Cloud.ru): signed, it breaks the signature of requests without a SigV4
 	// Authorization header (presigned URLs, SigV2), whose headers are all signed
