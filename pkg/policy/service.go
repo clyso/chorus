@@ -38,8 +38,6 @@ type Service interface {
 	ReplicationSwitchSvc
 }
 
-var errProxyDisabled = fmt.Errorf("%w: not supported with storage.disableProxy", dom.ErrNotImplemented)
-
 func NewService(ctx context.Context, client redis.UniversalClient, queueSVC tasks.QueueService, mainStorage string, disableProxy bool, users []string) (*policySvc, error) {
 	svc := &policySvc{
 		mainStorage:                  mainStorage,

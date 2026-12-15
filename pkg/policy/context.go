@@ -39,7 +39,7 @@ var _ ContextSvc = (*policySvc)(nil)
 
 func (r *policySvc) BuildProxyContext(ctx context.Context, user, bucket string) (context.Context, error) {
 	if r.disableProxy {
-		return ctx, errProxyDisabled
+		return ctx, fmt.Errorf("%w: proxy context is not supported with storage.disableProxy", dom.ErrNotImplemented)
 	}
 	bucketRouteID := entity.NewBucketRoutingPolicyID(user, bucket)
 	if err := validate.BucketRoutingPolicyID(bucketRouteID); err != nil {
@@ -244,7 +244,7 @@ func getReplications(bucketPolicies store.OperationResult[[]entity.BucketReplica
 
 func (r *policySvc) BuildProxyNoBucketContext(ctx context.Context, user string) (context.Context, error) {
 	if r.disableProxy {
-		return ctx, errProxyDisabled
+		return ctx, fmt.Errorf("%w: proxy context is not supported with storage.disableProxy", dom.ErrNotImplemented)
 	}
 	tx := r.userRoutingStore.TxExecutor()
 	userRoutingResult := r.userRoutingStore.WithExecutor(tx).GetOp(ctx, user)
