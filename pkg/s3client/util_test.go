@@ -98,6 +98,22 @@ func TestProcessHeaders(t *testing.T) {
 			},
 			wantToSign: []string{"Content-Type", "If-Match"},
 		},
+		{
+			name: "Envoy hop headers are forwarded unsigned for presigned requests",
+			origin: http.Header{
+				"Content-Type":                   {"image/png"},
+				"X-Amz-Content-Sha256":           {"UNSIGNED-PAYLOAD"},
+				"X-Envoy-Expected-Rq-Timeout-Ms": {"15000"},
+				"X-Envoy-External-Address":       {"192.0.2.10"},
+				"X-Envoy-Internal":               {"true"},
+			},
+			wantToSign: []string{"Content-Type", "X-Amz-Content-Sha256"},
+			wantNotToSign: []string{
+				"X-Envoy-Expected-Rq-Timeout-Ms",
+				"X-Envoy-External-Address",
+				"X-Envoy-Internal",
+			},
+		},
 	}
 
 	for _, tc := range tests {
