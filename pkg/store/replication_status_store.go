@@ -29,10 +29,10 @@ import (
 Replication status stores historical information about replication jobs.
 - Status is NOT USED by chorus business logic, it is only used for monitoring and reporting purposes.
 - Status cannot be changed directly - it is updated by replication workers during replication process.
-- Status cannot be deleted, it can only be overwritten if user recreates replication policy with the same parameters.
-  When replication policy is deleted, status is kept, but marked as archived.
+- Status is deleted together with its replication policy. A switch archives the status of the replication it replaces
+  instead of deleting it.
 
-Because status cannot be deleted, we have to maintain index, to be able to list all statuses after replication is deleted.
+The index is used to list all statuses, archived ones included.
 
 Following Redis structures are used to store replication status:
 
