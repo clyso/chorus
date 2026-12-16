@@ -42,6 +42,10 @@ func (s *svc) HandleBucketTags(ctx context.Context, t *asynq.Task) error {
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("BucketSyncTagsPayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
 	}
+	if !features.Tagging(ctx) {
+		zerolog.Ctx(ctx).Debug().Msg("Tagging feature is disabled: skip bucket tags sync")
+		return nil
+	}
 	ctx = log.WithBucket(ctx, p.Bucket)
 	logger := zerolog.Ctx(ctx)
 	// acquire rate limits for source and destination storage before proceeding
@@ -77,6 +81,10 @@ func (s *svc) HandleObjectTags(ctx context.Context, t *asynq.Task) error {
 	var p tasks.ObjSyncTagsPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("ObjSyncTagsPayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
+	}
+	if !features.Tagging(ctx) {
+		zerolog.Ctx(ctx).Debug().Msg("Tagging feature is disabled: skip object tags sync")
+		return nil
 	}
 	ctx = log.WithBucket(ctx, p.Object.Bucket)
 	ctx = log.WithObjName(ctx, p.Object.Name)
@@ -173,10 +181,6 @@ func (s *svc) syncBucketTagging(ctx context.Context, fromClient, toClient s3clie
 }
 
 func (s *svc) syncObjectTagging(ctx context.Context, fromClient, toClient s3client.Client, replID entity.UniversalReplicationID, object dom.Object) error {
-	if !features.Tagging(ctx) {
-		zerolog.Ctx(ctx).Info().Msg("Tagging feature is disabled: skip object tags sync")
-		return nil
-	}
 	fromBucket, toBucket := replID.FromToBuckets(object.Bucket)
 	versions, err := s.versionSvc.GetTags(ctx, replID, object)
 	if err != nil {

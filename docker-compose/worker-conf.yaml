@@ -14,6 +14,8 @@ trace:
   endpoint: # url to Jaeger or other open trace provider
 redis:
   address: "redis:6379"
+# Default replication options of the worker. Each replication can set its own
+# values with chorctl repl add and chorctl repl update.
 features:
   tagging: false # sync object/bucket tags
   acl: false # sync object/bucket ACLs

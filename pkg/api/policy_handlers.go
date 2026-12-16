@@ -118,19 +118,15 @@ func (h *policyHandlers) AddReplication(ctx context.Context, req *pb.AddReplicat
 }
 
 func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID entity.UserReplicationPolicy, req *pb.AddReplicationRequest) (err error) {
-	var eventSource pb.EventSource
-	if req.Opts != nil {
-		eventSource = req.Opts.EventSource
-	}
+	eventSource := req.EventSource
 	if eventSource == pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION {
 		return fmt.Errorf("%w: s3_notification event source is not supported for user-level replication", dom.ErrInvalidArg)
 	}
 	if err := h.validateWebhookEventSource(eventSource); err != nil {
 		return err
 	}
-	opts := entity.ReplicationOptions{
-		EventSource: pbToEventSource(eventSource),
-	}
+	opts := pbToReplicationOpts(req.Opts)
+	opts.EventSource = pbToEventSource(eventSource)
 	if err := h.policySvc.ValidateUserReplicationCreation(ctx, replicationID); err != nil {
 		return err
 	}
@@ -171,13 +167,9 @@ func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID e
 
 func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID entity.BucketReplicationPolicy, req *pb.AddReplicationRequest) error {
 	storageType := h.credsSvc.Storages()[replicationID.FromStorage]
-	var eventSource pb.EventSource
-	if req.Opts != nil {
-		eventSource = req.Opts.EventSource
-	}
-	opts := entity.ReplicationOptions{
-		EventSource: pbToEventSource(eventSource),
-	}
+	eventSource := req.EventSource
+	opts := pbToReplicationOpts(req.Opts)
+	opts.EventSource = pbToEventSource(eventSource)
 
 	switch eventSource {
 	case pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION:
@@ -314,6 +306,24 @@ func (h *policyHandlers) DeleteReplication(ctx context.Context, req *pb.Replicat
 	err = h.inUserLock(ctx, req.User, func() error {
 		return h.inReplicationLock(ctx, uid, func() error {
 			return h.deleteReplication(ctx, uid)
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &emptypb.Empty{}, nil
+}
+
+func (h *policyHandlers) UpdateReplicationOptions(ctx context.Context, req *pb.UpdateReplicationOptionsRequest) (*emptypb.Empty, error) {
+	uid, err := pbToReplicationID(req.Id)
+	if err != nil {
+		return nil, err
+	}
+	opts := pbToReplicationOpts(req.Opts)
+	// lock order: user, then replication
+	err = h.inUserLock(ctx, req.Id.User, func() error {
+		return h.inReplicationLock(ctx, uid, func() error {
+			return h.policySvc.UpdateReplicationOptions(ctx, uid, opts)
 		})
 	})
 	if err != nil {

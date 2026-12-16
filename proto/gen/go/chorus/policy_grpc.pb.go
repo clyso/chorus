@@ -20,24 +20,25 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Policy_AvailableBuckets_FullMethodName       = "/chorus.Policy/AvailableBuckets"
-	Policy_AddReplication_FullMethodName         = "/chorus.Policy/AddReplication"
-	Policy_GetReplication_FullMethodName         = "/chorus.Policy/GetReplication"
-	Policy_ListReplications_FullMethodName       = "/chorus.Policy/ListReplications"
-	Policy_StreamReplication_FullMethodName      = "/chorus.Policy/StreamReplication"
-	Policy_PauseReplication_FullMethodName       = "/chorus.Policy/PauseReplication"
-	Policy_ResumeReplication_FullMethodName      = "/chorus.Policy/ResumeReplication"
-	Policy_DeleteReplication_FullMethodName      = "/chorus.Policy/DeleteReplication"
-	Policy_SwitchWithZeroDowntime_FullMethodName = "/chorus.Policy/SwitchWithZeroDowntime"
-	Policy_SwitchWithDowntime_FullMethodName     = "/chorus.Policy/SwitchWithDowntime"
-	Policy_DeleteSwitch_FullMethodName           = "/chorus.Policy/DeleteSwitch"
-	Policy_GetSwitchStatus_FullMethodName        = "/chorus.Policy/GetSwitchStatus"
-	Policy_ListRoutings_FullMethodName           = "/chorus.Policy/ListRoutings"
-	Policy_AddRouting_FullMethodName             = "/chorus.Policy/AddRouting"
-	Policy_DeleteRouting_FullMethodName          = "/chorus.Policy/DeleteRouting"
-	Policy_BlockRouting_FullMethodName           = "/chorus.Policy/BlockRouting"
-	Policy_UnblockRouting_FullMethodName         = "/chorus.Policy/UnblockRouting"
-	Policy_TestProxy_FullMethodName              = "/chorus.Policy/TestProxy"
+	Policy_AvailableBuckets_FullMethodName         = "/chorus.Policy/AvailableBuckets"
+	Policy_AddReplication_FullMethodName           = "/chorus.Policy/AddReplication"
+	Policy_GetReplication_FullMethodName           = "/chorus.Policy/GetReplication"
+	Policy_ListReplications_FullMethodName         = "/chorus.Policy/ListReplications"
+	Policy_StreamReplication_FullMethodName        = "/chorus.Policy/StreamReplication"
+	Policy_PauseReplication_FullMethodName         = "/chorus.Policy/PauseReplication"
+	Policy_ResumeReplication_FullMethodName        = "/chorus.Policy/ResumeReplication"
+	Policy_DeleteReplication_FullMethodName        = "/chorus.Policy/DeleteReplication"
+	Policy_UpdateReplicationOptions_FullMethodName = "/chorus.Policy/UpdateReplicationOptions"
+	Policy_SwitchWithZeroDowntime_FullMethodName   = "/chorus.Policy/SwitchWithZeroDowntime"
+	Policy_SwitchWithDowntime_FullMethodName       = "/chorus.Policy/SwitchWithDowntime"
+	Policy_DeleteSwitch_FullMethodName             = "/chorus.Policy/DeleteSwitch"
+	Policy_GetSwitchStatus_FullMethodName          = "/chorus.Policy/GetSwitchStatus"
+	Policy_ListRoutings_FullMethodName             = "/chorus.Policy/ListRoutings"
+	Policy_AddRouting_FullMethodName               = "/chorus.Policy/AddRouting"
+	Policy_DeleteRouting_FullMethodName            = "/chorus.Policy/DeleteRouting"
+	Policy_BlockRouting_FullMethodName             = "/chorus.Policy/BlockRouting"
+	Policy_UnblockRouting_FullMethodName           = "/chorus.Policy/UnblockRouting"
+	Policy_TestProxy_FullMethodName                = "/chorus.Policy/TestProxy"
 )
 
 // PolicyClient is the client API for Policy service.
@@ -62,6 +63,11 @@ type PolicyClient interface {
 	ResumeReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Deletes given replication
 	DeleteReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Replaces all options of an existing replication.
+	// Errors:
+	//   - NOT_FOUND: the replication does not exist.
+	//   - INVALID_ARGUMENT: the replication is archived.
+	UpdateReplicationOptions(ctx context.Context, in *UpdateReplicationOptionsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Switches source<->destination replication targets without downtime.
 	// Zero-downtime switch will take effect immediately on chorus proxy:
 	// - all writes will be now routed to replication destination
@@ -224,6 +230,16 @@ func (c *policyClient) DeleteReplication(ctx context.Context, in *ReplicationID,
 	return out, nil
 }
 
+func (c *policyClient) UpdateReplicationOptions(ctx context.Context, in *UpdateReplicationOptionsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Policy_UpdateReplicationOptions_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *policyClient) SwitchWithZeroDowntime(ctx context.Context, in *SwitchZeroDowntimeRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
@@ -346,6 +362,11 @@ type PolicyServer interface {
 	ResumeReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
 	// Deletes given replication
 	DeleteReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
+	// Replaces all options of an existing replication.
+	// Errors:
+	//   - NOT_FOUND: the replication does not exist.
+	//   - INVALID_ARGUMENT: the replication is archived.
+	UpdateReplicationOptions(context.Context, *UpdateReplicationOptionsRequest) (*emptypb.Empty, error)
 	// Switches source<->destination replication targets without downtime.
 	// Zero-downtime switch will take effect immediately on chorus proxy:
 	// - all writes will be now routed to replication destination
@@ -441,6 +462,9 @@ func (UnimplementedPolicyServer) ResumeReplication(context.Context, *Replication
 }
 func (UnimplementedPolicyServer) DeleteReplication(context.Context, *ReplicationID) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteReplication not implemented")
+}
+func (UnimplementedPolicyServer) UpdateReplicationOptions(context.Context, *UpdateReplicationOptionsRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateReplicationOptions not implemented")
 }
 func (UnimplementedPolicyServer) SwitchWithZeroDowntime(context.Context, *SwitchZeroDowntimeRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method SwitchWithZeroDowntime not implemented")
@@ -625,6 +649,24 @@ func _Policy_DeleteReplication_Handler(srv interface{}, ctx context.Context, dec
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(PolicyServer).DeleteReplication(ctx, req.(*ReplicationID))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Policy_UpdateReplicationOptions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateReplicationOptionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PolicyServer).UpdateReplicationOptions(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Policy_UpdateReplicationOptions_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PolicyServer).UpdateReplicationOptions(ctx, req.(*UpdateReplicationOptionsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -843,6 +885,10 @@ var Policy_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteReplication",
 			Handler:    _Policy_DeleteReplication_Handler,
+		},
+		{
+			MethodName: "UpdateReplicationOptions",
+			Handler:    _Policy_UpdateReplicationOptions_Handler,
 		},
 		{
 			MethodName: "SwitchWithZeroDowntime",

@@ -33,26 +33,68 @@ func Set(c *Config) {
 	val = c
 }
 
-func Versioning(_ context.Context) bool {
-	return val.Versioning
+type ctxKey int
+
+const (
+	versioningKey ctxKey = iota
+	taggingKey
+	aclKey
+	lifecycleKey
+	policyKey
+	preserveACLGrantsKey
+)
+
+func get(ctx context.Context, key ctxKey, global bool) bool {
+	if v, ok := ctx.Value(key).(bool); ok {
+		return v
+	}
+	return global
 }
 
-func Tagging(_ context.Context) bool {
-	return val.Tagging
+func Versioning(ctx context.Context) bool {
+	return get(ctx, versioningKey, val.Versioning)
 }
 
-func ACL(_ context.Context) bool {
-	return val.ACL
+func SetVersioning(ctx context.Context, v bool) context.Context {
+	return context.WithValue(ctx, versioningKey, v)
 }
 
-func Lifecycle(_ context.Context) bool {
-	return val.Lifecycle
+func Tagging(ctx context.Context) bool {
+	return get(ctx, taggingKey, val.Tagging)
 }
 
-func Policy(_ context.Context) bool {
-	return val.Policy
+func SetTagging(ctx context.Context, v bool) context.Context {
+	return context.WithValue(ctx, taggingKey, v)
 }
 
-func PreserveACLGrants(_ context.Context) bool {
-	return val.PreserveACLGrants
+func ACL(ctx context.Context) bool {
+	return get(ctx, aclKey, val.ACL)
+}
+
+func SetACL(ctx context.Context, v bool) context.Context {
+	return context.WithValue(ctx, aclKey, v)
+}
+
+func Lifecycle(ctx context.Context) bool {
+	return get(ctx, lifecycleKey, val.Lifecycle)
+}
+
+func SetLifecycle(ctx context.Context, v bool) context.Context {
+	return context.WithValue(ctx, lifecycleKey, v)
+}
+
+func Policy(ctx context.Context) bool {
+	return get(ctx, policyKey, val.Policy)
+}
+
+func SetPolicy(ctx context.Context, v bool) context.Context {
+	return context.WithValue(ctx, policyKey, v)
+}
+
+func PreserveACLGrants(ctx context.Context) bool {
+	return get(ctx, preserveACLGrantsKey, val.PreserveACLGrants)
+}
+
+func SetPreserveACLGrants(ctx context.Context, v bool) context.Context {
+	return context.WithValue(ctx, preserveACLGrantsKey, v)
 }

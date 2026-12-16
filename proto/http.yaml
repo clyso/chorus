@@ -56,6 +56,9 @@ http:
     - selector: chorus.Policy.DeleteReplication
       put: /replication/delete
       body: "*"
+    - selector: chorus.Policy.UpdateReplicationOptions
+      put: /replication/options
+      body: "*"
     - selector: chorus.Policy.SwitchWithZeroDowntime
       post: /replication/switch/zero-downtime
       body: "*"

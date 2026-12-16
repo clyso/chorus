@@ -329,6 +329,14 @@ func (r *policySvc) UpdateDowntimeSwitchStatus(ctx context.Context, replID entit
 		}
 	}
 
+	var replStatus entity.ReplicationStatus
+	if newStatus == entity.StatusDone && existing.ContinueReplication {
+		replStatus, err = r.getReplicationStatus(ctx, replID)
+		if err != nil {
+			return fmt.Errorf("unable to get replication status: %w", err)
+		}
+	}
+
 	// update downtime switch status along with routing and replication policies in one transaction:
 	tx := r.bucketReplicationSwitchStore.TxExecutor()
 	switch newStatus {
@@ -348,6 +356,7 @@ func (r *policySvc) UpdateDowntimeSwitchStatus(ctx context.Context, replID entit
 		if existing.ContinueReplication {
 			backwards := replID.Swap()
 			r.createReplicationPolicyInTx(ctx, tx, backwards, entity.ReplicationStatus{})
+			r.updateReplicationOptionsInTx(ctx, tx, backwards, replStatus)
 		}
 	}
 	r.updateSwitchStatusInTx(ctx, tx, replID, existing.LastStatus, newStatus, description)

@@ -34,6 +34,11 @@ type ReplicationSvc interface {
 	ResumeReplication(ctx context.Context, id entity.UniversalReplicationID) error
 	GetReplicationPolicyInfoExtended(ctx context.Context, id entity.UniversalReplicationID) (entity.ReplicationStatusExtended, error)
 	GetReplicationGeneration(ctx context.Context, id entity.UniversalReplicationID) (int64, error)
+	// Status is empty if it does not exist.
+	GetReplicationGenerationAndStatus(ctx context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error)
+	// UpdateReplicationOptions replaces the options of an existing replication. AgentURL and EventSource of opts are ignored.
+	// The caller must hold the user and replication locks.
+	UpdateReplicationOptions(ctx context.Context, id entity.UniversalReplicationID, opts entity.ReplicationOptions) error
 
 	// user replication policies
 	ValidateUserReplicationCreation(ctx context.Context, policy entity.UserReplicationPolicy) error
@@ -114,6 +119,54 @@ func (r *policySvc) GetReplicationPolicyInfoExtended(ctx context.Context, id ent
 
 func (r *policySvc) GetReplicationGeneration(ctx context.Context, id entity.UniversalReplicationID) (int64, error) {
 	return r.replicationGenerationStore.Get(ctx, id)
+}
+
+func (r *policySvc) GetReplicationGenerationAndStatus(ctx context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error) {
+	if err := id.Validate(); err != nil {
+		return 0, entity.ReplicationStatus{}, fmt.Errorf("unable to validate replication id: %w", err)
+	}
+	tx := r.replicationGenerationStore.TxExecutor()
+	generationRes := r.replicationGenerationStore.WithExecutor(tx).GetOp(ctx, id)
+	statusRes := r.getReplicationStatusInTx(ctx, tx, id)
+	_ = tx.Exec(ctx) // ignore error - we will catch it on individual results
+	generation, err := generationRes.Get()
+	if err != nil {
+		return 0, entity.ReplicationStatus{}, err
+	}
+	status, err := statusRes.Get()
+	if errors.Is(err, dom.ErrNotFound) {
+		return generation, entity.ReplicationStatus{}, nil
+	}
+	if err != nil {
+		return 0, entity.ReplicationStatus{}, fmt.Errorf("unable to get replication status: %w", err)
+	}
+	return generation, status, nil
+}
+
+func (r *policySvc) UpdateReplicationOptions(ctx context.Context, id entity.UniversalReplicationID, opts entity.ReplicationOptions) error {
+	if err := id.Validate(); err != nil {
+		return fmt.Errorf("unable to validate replication id: %w", err)
+	}
+	status, err := r.getReplicationStatus(ctx, id)
+	if err != nil {
+		return fmt.Errorf("unable to get replication status: %w", err)
+	}
+	if status.IsArchived {
+		return fmt.Errorf("%w: archived replication cannot be updated", dom.ErrInvalidArg)
+	}
+	tx := r.bucketReplicationStatusStore.TxExecutor()
+	r.updateReplicationOptionsInTx(ctx, tx, id, entity.StatusFromOptions(opts))
+	if err := tx.Exec(ctx); err != nil {
+		return fmt.Errorf("unable to update replication options: %w", err)
+	}
+	return nil
+}
+
+func (r *policySvc) getReplicationStatus(ctx context.Context, id entity.UniversalReplicationID) (entity.ReplicationStatus, error) {
+	tx := r.bucketReplicationStatusStore.TxExecutor()
+	res := r.getReplicationStatusInTx(ctx, tx, id)
+	_ = tx.Exec(ctx)
+	return res.Get()
 }
 
 func (r *policySvc) getReplicationStatusInTx(ctx context.Context, tx store.Executor[redis.Pipeliner], policy entity.UniversalReplicationID) store.OperationResult[entity.ReplicationStatus] {
@@ -616,6 +669,17 @@ func (r *policySvc) createReplicationPolicyInTx(ctx context.Context, tx store.Ex
 	} else if userPolicy, ok := policy.AsUserID(); ok {
 		_ = r.userReplicationPolicyStore.WithExecutor(tx).AddOp(ctx, userPolicy)
 		_ = r.userReplicationStatusStore.WithExecutor(tx).AddOp(ctx, userPolicy, status)
+	} else {
+		// should never happen
+		panic(fmt.Sprintf("unknown policy type %s", policy.AsString()))
+	}
+}
+
+func (r *policySvc) updateReplicationOptionsInTx(ctx context.Context, tx store.Executor[redis.Pipeliner], policy entity.UniversalReplicationID, status entity.ReplicationStatus) {
+	if bucketPolicy, ok := policy.AsBucketID(); ok {
+		_ = r.bucketReplicationStatusStore.WithExecutor(tx).UpdateOptionsOp(ctx, bucketPolicy, status)
+	} else if userPolicy, ok := policy.AsUserID(); ok {
+		_ = r.userReplicationStatusStore.WithExecutor(tx).UpdateOptionsOp(ctx, userPolicy, status)
 	} else {
 		// should never happen
 		panic(fmt.Sprintf("unknown policy type %s", policy.AsString()))

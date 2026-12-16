@@ -34,6 +34,7 @@ var (
 	raEventSource string
 	raFromBucket  string
 	raToBucket    string
+	raOpts        = map[string]*bool{}
 )
 
 // addCmd represents the add command
@@ -55,7 +56,12 @@ S3 notification event source (worker creates SNS topic + bucket notification):
   chorctl repl add --from main --to follower --user admin --from-bucket bucket1 --event-source s3-notification
 
 External webhook event source (e.g. Swift access log exporter):
-  chorctl repl add --from main --to follower --user admin --event-source webhook`,
+  chorctl repl add --from main --to follower --user admin --event-source webhook
+
+Replication options (versioning, tagging, acl, lifecycle, policy, preserve-acl-grants):
+an option that is not set uses the worker's default from its features config.
+Copy tags but not ACLs:
+  chorctl repl add --from main --to follower --user admin --tagging --acl=false`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		if raToBucket != "" && raFromBucket == "" {
 			return fmt.Errorf("--from-bucket must be set when --to-bucket is set")
@@ -73,15 +79,17 @@ External webhook event source (e.g. Swift access log exporter):
 		defer conn.Close()
 
 		id := buildReplicationID(raUser, raFrom, raTo, raFromBucket, raToBucket)
-		req := &pb.AddReplicationRequest{Id: id}
-		if raEventSource != "" && raEventSource != "proxy" {
-			req.Opts = &pb.ReplicationOpts{}
-			switch raEventSource {
-			case "s3-notification":
-				req.Opts.EventSource = pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION
-			case "webhook":
-				req.Opts.EventSource = pb.EventSource_EVENT_SOURCE_WEBHOOK
-			}
+		eventSource := pb.EventSource_EVENT_SOURCE_PROXY
+		switch raEventSource {
+		case "s3-notification":
+			eventSource = pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION
+		case "webhook":
+			eventSource = pb.EventSource_EVENT_SOURCE_WEBHOOK
+		}
+		req := &pb.AddReplicationRequest{
+			Id:          id,
+			Opts:        buildAddReplOpts(changedReplOptions(cmd, raOpts)),
+			EventSource: eventSource,
 		}
 
 		_, err := client.AddReplication(ctx, req)
@@ -99,6 +107,7 @@ func init() {
 	addCmd.Flags().StringVar(&raEventSource, "event-source", "", "event source: proxy, s3-notification, webhook")
 	addCmd.Flags().StringVarP(&raFromBucket, "from-bucket", "b", "", "source bucket name; omit for user-level policies")
 	addCmd.Flags().StringVar(&raToBucket, "to-bucket", "", "destination bucket name; defaults to from-bucket for bucket-level policies")
+	addReplOptionFlags(addCmd, raOpts)
 
 	if err := addCmd.MarkFlagRequired("from"); err != nil {
 		logrus.WithError(err).Fatal()

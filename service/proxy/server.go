@@ -29,7 +29,6 @@ import (
 
 	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
-	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/meta"
 	"github.com/clyso/chorus/pkg/metrics"
@@ -53,7 +52,6 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	if err := conf.Validate(); err != nil {
 		return err
 	}
-	features.Set(conf.Features)
 
 	logger := log.GetLogger(conf.Log, app.App, app.AppID)
 	logger.Info().

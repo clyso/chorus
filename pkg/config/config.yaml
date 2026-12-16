@@ -28,8 +28,10 @@ redis:
   queueDB: 1
   lockDB: 2
   configDB: 3
+# Default replication options of the worker. Each replication can set its own
+# values with chorctl repl add and chorctl repl update.
 features:
-  versioning: false #
+  versioning: false # copy all object versions and the bucket versioning config
   autoMigrate: false # initiate migration from main to other storages on startup
   tagging: true # sync object/bucket tags
   acl: true # sync object/bucket ACLs

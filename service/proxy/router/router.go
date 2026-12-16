@@ -17,14 +17,12 @@
 package router
 
 import (
-	"fmt"
 	"net/http"
 
 	"github.com/rs/zerolog"
 
 	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
-	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/meta"
 	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/ratelimit"
@@ -66,22 +64,6 @@ func (r *s3Router) Route(req *http.Request) (resp *http.Response, taskList []tas
 		objVer = xctx.GetObjectVer(ctx)
 		task   tasks.ReplicationTask
 	)
-
-	switch method {
-	case s3.GetObjectAcl, s3.PutObjectAcl, s3.GetBucketAcl, s3.PutBucketAcl:
-		if !features.ACL(ctx) {
-			return nil, nil, "", false, fmt.Errorf("ACL api is disabled: %w", dom.ErrNotImplemented)
-		}
-	case s3.GetObjectTagging, s3.PutObjectTagging, s3.DeleteObjectTagging,
-		s3.GetBucketTagging, s3.PutBucketTagging, s3.DeleteBucketTagging:
-		if !features.Tagging(ctx) {
-			return nil, nil, "", false, fmt.Errorf("tagging api is disabled: %w", dom.ErrNotImplemented)
-		}
-	case s3.PutBucketVersioning, s3.GetBucketVersioning, s3.ListObjectVersions:
-		if !features.Versioning(ctx) {
-			return nil, nil, "", false, fmt.Errorf("versioning api is disabled: %w", dom.ErrNotImplemented)
-		}
-	}
 
 	switch method {
 	case s3.CreateBucket:

@@ -474,6 +474,40 @@
         ]
       }
     },
+    "/replication/options": {
+      "put": {
+        "summary": "Replaces all options of an existing replication.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is archived.",
+        "operationId": "Policy_UpdateReplicationOptions",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googleRpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/chorusUpdateReplicationOptionsRequest"
+            }
+          }
+        ],
+        "tags": [
+          "Policy"
+        ]
+      }
+    },
     "/replication/pause": {
       "put": {
         "summary": "Pauses given replication",
@@ -1061,6 +1095,10 @@
         "opts": {
           "$ref": "#/definitions/chorusReplicationOpts",
           "description": "OPTIONAL: Additional replication options."
+        },
+        "eventSource": {
+          "$ref": "#/definitions/chorusEventSource",
+          "description": "Determines how ongoing data change events are captured."
         }
       },
       "description": "Configures new user-level or bucket-level replication."
@@ -1554,9 +1592,29 @@
     "chorusReplicationOpts": {
       "type": "object",
       "properties": {
-        "eventSource": {
-          "$ref": "#/definitions/chorusEventSource",
-          "description": "Determines how ongoing data change events are captured."
+        "versioning": {
+          "type": "boolean",
+          "description": "OPTIONAL: if true, bucket versioning is copied to the destination\nbucket, and if the source bucket has versioning enabled, all object\nversions are copied. If false, only the latest version of each object\nis copied.\nApplied when the bucket replication starts (the destination bucket is\ncreated), so a later change affects only buckets replicated afterwards."
+        },
+        "tagging": {
+          "type": "boolean",
+          "description": "OPTIONAL: if true, object and bucket tags are copied."
+        },
+        "acl": {
+          "type": "boolean",
+          "description": "OPTIONAL: if true, object and bucket ACLs are copied."
+        },
+        "lifecycle": {
+          "type": "boolean",
+          "description": "OPTIONAL: if true, the bucket lifecycle configuration is copied.\nApplied when the bucket replication starts (the destination bucket is\ncreated), so a later change affects only buckets replicated afterwards."
+        },
+        "policy": {
+          "type": "boolean",
+          "description": "OPTIONAL: if true, the bucket policy is copied.\nApplied when the bucket replication starts (the destination bucket is\ncreated), so a later change affects only buckets replicated afterwards."
+        },
+        "preserveAclGrants": {
+          "type": "boolean",
+          "description": "OPTIONAL: if true, ACL grants are copied unchanged. If false, grants to\nthe source owner become grants to the destination owner.\nUsed only when ACLs are copied (see acl)."
         }
       },
       "description": "Additional replication options for bucket and user-level replications."
@@ -2000,6 +2058,19 @@
             "$ref": "#/definitions/chorusReplicationID"
           },
           "description": "list of applicable replications for given user and bucket."
+        }
+      }
+    },
+    "chorusUpdateReplicationOptionsRequest": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/chorusReplicationID",
+          "description": "REQUIRED: replication to change."
+        },
+        "opts": {
+          "$ref": "#/definitions/chorusReplicationOpts",
+          "description": "OPTIONAL: new options of the replication."
         }
       }
     },
