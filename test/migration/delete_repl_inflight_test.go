@@ -9,7 +9,6 @@ import (
 
 	"github.com/hibiken/asynq"
 	mclient "github.com/minio/minio-go/v7"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
@@ -18,8 +17,14 @@ import (
 	"github.com/clyso/chorus/pkg/meta"
 	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/tasks"
+	"github.com/clyso/chorus/pkg/util"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/test/app"
+)
+
+const (
+	leftoverObjectCount    = 200
+	objectsAfterCheckpoint = 50
 )
 
 func fillBucket(t *testing.T, c *mclient.Client, bucket string, n, size int) {
@@ -85,9 +90,9 @@ func logQueues(t *testing.T, insp *asynq.Inspector, stage string, queues []strin
 
 func newInspector(t *testing.T) *asynq.Inspector {
 	t.Helper()
-	// SetupEmbedded writes the redis address into the shared workerConf
-	insp := asynq.NewInspector(asynq.RedisClientOpt{Addr: workerConf.Redis.Address, DB: workerConf.Redis.QueueDB})
-	t.Cleanup(func() { _ = insp.Close() })
+	// Use the same Redis connection settings as the embedded Worker.
+	insp := asynq.NewInspector(util.NewRedisAsynq(workerConf.Redis, workerConf.Redis.QueueDB))
+	t.Cleanup(func() { require.NoError(t, insp.Close()) })
 	return insp
 }
 
@@ -173,37 +178,57 @@ func assertNoCopiesAfterDelete(t *testing.T, e app.EmbeddedEnv, bucket string, a
 
 // Leftover metadata (late write of a canceled copy task, interrupted delete) must not make a re-added replication skip objects.
 func TestAddReplication_IgnoresLeftoverMetadata(t *testing.T) {
+	r := require.New(t)
 	e := app.SetupEmbedded(t, workerConf, proxyConf)
 	ctx := t.Context()
-	r := require.New(t)
 
-	const n = 200
 	bucket := "readd-leftover"
-	fillBucket(t, e.MainClient, bucket, n, 64)
+	fillBucket(t, e.MainClient, bucket, leftoverObjectCount, 64)
 
-	uid := entity.UniversalFromBucketReplication(entity.BucketReplicationPolicy{
-		User: user, FromStorage: "main", FromBucket: bucket, ToStorage: "f1", ToBucket: bucket,
-	})
-	metaDB := redis.NewClient(&redis.Options{Addr: workerConf.Redis.Address, DB: workerConf.Redis.MetaDB})
-	t.Cleanup(func() { _ = metaDB.Close() })
+	id := &pb.ReplicationID{
+		User:        user,
+		FromStorage: "main",
+		ToStorage:   "f1",
+		FromBucket:  &bucket,
+		ToBucket:    &bucket,
+	}
+	policy := entity.NewBucketReplicationPolicy(id.User, id.FromStorage, bucket, id.ToStorage, bucket)
+	uid := entity.UniversalFromBucketReplication(policy)
+
+	metaDB := util.NewRedis(workerConf.Redis, workerConf.Redis.MetaDB)
+	t.Cleanup(func() { r.NoError(metaDB.Close()) })
 
 	// equal source and destination versions make copy skip the object
 	versionSvc := meta.NewVersionService(metaDB)
-	for i := range n / 2 {
-		obj := dom.Object{Bucket: bucket, Name: fmt.Sprintf("obj-%06d", i)}
-		ver, err := versionSvc.IncrementObj(ctx, uid, obj, meta.Destination{Storage: "main", Bucket: bucket})
-		r.NoError(err)
-		r.NoError(versionSvc.UpdateIfGreater(ctx, uid, obj, meta.Destination{Storage: "f1", Bucket: bucket}, ver))
+	source := meta.Destination{
+		Storage: id.FromStorage,
+		Bucket:  bucket,
 	}
-	listState := store.NewMigrationObjectListStateStore(metaDB)
-	r.NoError(listState.Set(ctx, entity.NewMigrationObjectIDFromUniversalReplicationID(uid, bucket, ""), fmt.Sprintf("obj-%06d", n-50)))
+	destination := meta.Destination{
+		Storage: id.ToStorage,
+		Bucket:  bucket,
+	}
 
-	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: &bucket, ToBucket: &bucket}
+	for i := range leftoverObjectCount / 2 {
+		obj := dom.Object{
+			Bucket: bucket,
+			Name:   fmt.Sprintf("obj-%06d", i),
+		}
+		ver, err := versionSvc.IncrementObj(ctx, uid, obj, source)
+		r.NoError(err)
+		r.NoError(versionSvc.UpdateIfGreater(ctx, uid, obj, destination, ver))
+	}
+
+	listState := store.NewMigrationObjectListStateStore(metaDB)
+	listID := entity.NewMigrationObjectIDFromUniversalReplicationID(uid, bucket, "")
+	checkpoint := fmt.Sprintf("obj-%06d", leftoverObjectCount-objectsAfterCheckpoint)
+	r.NoError(listState.Set(ctx, listID, checkpoint))
+
 	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
 	r.NoError(err)
 	r.Eventually(func() bool {
 		rep, err := e.PolicyClient.GetReplication(ctx, id)
 		return err == nil && rep.IsInitDone
 	}, e.WaitLong, e.RetryShort)
-	r.Equal(n, countObjs(e.F1Client, bucket), "re-added replication must copy all objects")
+	r.Equal(leftoverObjectCount, countObjs(e.F1Client, bucket), "re-added replication must copy all objects")
 }

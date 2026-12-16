@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	mclient "github.com/minio/minio-go/v7"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
 	"github.com/clyso/chorus/pkg/dom"
@@ -13,41 +12,59 @@ import (
 	"github.com/clyso/chorus/pkg/meta"
 	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/tasks"
+	"github.com/clyso/chorus/pkg/util"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/test/app"
 )
 
 // A proxy request that read the policy before delete can create a task after it; that task must not run.
 func TestDeleteReplication_DropsTaskOfDeletedReplication(t *testing.T) {
+	r := require.New(t)
 	e := app.SetupEmbedded(t, workerConf, proxyConf)
 	insp := newInspector(t)
 	ctx := t.Context()
-	r := require.New(t)
 
 	bucket := "del-stale-gen"
 	fillBucket(t, e.MainClient, bucket, 10, 64)
-	uid := entity.UniversalFromBucketReplication(entity.BucketReplicationPolicy{
-		User: user, FromStorage: "main", FromBucket: bucket, ToStorage: "f1", ToBucket: bucket,
-	})
-	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: &bucket, ToBucket: &bucket}
+	id := &pb.ReplicationID{
+		User:        user,
+		FromStorage: "main",
+		ToStorage:   "f1",
+		FromBucket:  &bucket,
+		ToBucket:    &bucket,
+	}
+	policy := entity.NewBucketReplicationPolicy(id.User, id.FromStorage, bucket, id.ToStorage, bucket)
+	uid := entity.UniversalFromBucketReplication(policy)
 
-	configDB := redis.NewClient(&redis.Options{Addr: workerConf.Redis.Address, DB: workerConf.Redis.ConfigDB})
-	t.Cleanup(func() { _ = configDB.Close() })
-	metaDB := redis.NewClient(&redis.Options{Addr: workerConf.Redis.Address, DB: workerConf.Redis.MetaDB})
-	t.Cleanup(func() { _ = metaDB.Close() })
+	configDB := util.NewRedis(workerConf.Redis, workerConf.Redis.ConfigDB)
+	t.Cleanup(func() { r.NoError(configDB.Close()) })
+	metaDB := util.NewRedis(workerConf.Redis, workerConf.Redis.MetaDB)
+	t.Cleanup(func() { r.NoError(metaDB.Close()) })
 	generations := store.NewReplicationGenerationStore(configDB)
 	versionSvc := meta.NewVersionService(metaDB)
 	queueSvc := tasks.NewQueueService(e.TaskClient, insp)
+	source := meta.Destination{
+		Storage: id.FromStorage,
+		Bucket:  bucket,
+	}
 
 	putWithProxyTask := func(name string, generation int64) {
 		t.Helper()
 		data := []byte(name)
 		_, err := e.MainClient.PutObject(ctx, bucket, name, bytes.NewReader(data), int64(len(data)), mclient.PutObjectOptions{})
 		r.NoError(err)
-		obj := dom.Object{Bucket: bucket, Name: name}
-		_, err = versionSvc.IncrementObj(ctx, uid, obj, meta.Destination{Storage: "main", Bucket: bucket})
+
+		obj := dom.Object{
+			Bucket: bucket,
+			Name:   name,
+		}
+		_, err = versionSvc.IncrementObj(ctx, uid, obj, source)
 		r.NoError(err)
-		task := tasks.ObjectSyncPayload{Object: obj, ObjSize: int64(len(data))}
+
+		task := tasks.ObjectSyncPayload{
+			Object:  obj,
+			ObjSize: int64(len(data)),
+		}
 		task.SetReplicationID(uid, generation)
 		r.NoError(queueSvc.EnqueueTask(ctx, task))
 	}

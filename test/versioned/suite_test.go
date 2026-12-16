@@ -17,9 +17,8 @@ package versioned
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-
-	"net/http"
+	"flag"
+	"net/url"
 	"testing"
 	"time"
 
@@ -30,929 +29,348 @@ import (
 	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/projects"
 	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/roles"
 	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/users"
+	"github.com/minio/madmin-go/v4"
 	"github.com/minio/minio-go/v7"
-	mcredentials "github.com/minio/minio-go/v7/pkg/credentials"
-	"github.com/rs/xid"
-	"google.golang.org/grpc"
-
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/keepalive"
+	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/types/known/emptypb"
 
-	"github.com/clyso/chorus/pkg/api"
-	"github.com/clyso/chorus/pkg/config"
-	"github.com/clyso/chorus/pkg/dom"
-	"github.com/clyso/chorus/pkg/features"
-	"github.com/clyso/chorus/pkg/log"
-	"github.com/clyso/chorus/pkg/metrics"
-	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/s3"
-	"github.com/clyso/chorus/pkg/trace"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/service/worker"
-	"github.com/clyso/chorus/service/worker/copy"
 	"github.com/clyso/chorus/test/app"
 	"github.com/clyso/chorus/test/env"
 	"github.com/clyso/chorus/test/gen"
-
-	"github.com/minio/madmin-go/v4"
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
 )
 
-var (
-	testCtx           context.Context
-	testCtxCancelFunc context.CancelFunc
+const (
+	sourceStorage      = "source"
+	destinationStorage = "destination"
+	redisInstance      = "redis"
+	keystoneInstance   = "keystone"
+	replicationUser    = "test"
 
-	testTree *gen.Tree[*gen.GeneratedObject]
+	minioBucket            = "buck"
+	cephSourceBucket       = "buck1"
+	cephDestinationBucket  = "buck2"
+	storageUser            = "user"
+	storagePassword        = "userpass"
+	minioPolicy            = "readwrite"
+	keystoneProject        = "test"
+	keystoneCredentialType = "ec2"
+	cephAccessKey          = "AKIAIOSFODNN7EXAMPLE"
+	cephSecretKey          = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
+	migrationTimeout      = time.Minute
+	migrationPollInterval = time.Second
+
+	preserveVersionIDs           = true
+	checkSourceIDsInMetadataOnly = false
 )
 
-func TestEnv(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "Versioned Migration Suite")
+var legacySeed = flag.Int64("ginkgo.seed", time.Now().UnixNano(), "replay versioned migrations from earlier runs")
+
+type migrationSuite struct {
+	suite.Suite
+	seed        int64
+	environment *env.TestEnvironment
 }
 
-var _ = BeforeSuite(func() {
-	testCtx, testCtxCancelFunc = context.WithCancel(context.Background())
+type ec2Credentials struct {
+	Access string `json:"access"`
+	Secret string `json:"secret"`
+}
 
-	orderSeed := GinkgoRandomSeed()
-	seed, err := gen.TestSeedWithDefault(orderSeed)
-	Expect(err).NotTo(HaveOccurred())
-	if seed != orderSeed {
-		AddReportEntry("Fixture seed", fmt.Sprintf("-seed=%d", seed))
+func TestEnv(t *testing.T) {
+	suite.Run(t, new(migrationSuite))
+}
+
+func (s *migrationSuite) SetupSuite() {
+	r := s.Require()
+	seed, err := gen.TestSeedWithDefault(*legacySeed)
+	r.NoError(err)
+
+	s.seed = seed
+	s.T().Logf("Replay versioned object generation with -seed=%d", seed)
+}
+
+func (s *migrationSuite) startEnvironment(components map[string]env.ComponentCreationConfig) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	t.Log("Starting the storage backends and password-protected Redis")
+
+	// Keep containers alive until the Worker's test cleanup has drained its tasks.
+	ctx := context.WithoutCancel(t.Context())
+	components[redisInstance] = env.AsRedis(env.WithDisabledSTDOutLog())
+	environment, err := env.NewTestEnvironment(ctx, components)
+	r.NoError(err)
+	t.Cleanup(func() {
+		r.NoError(environment.Terminate(ctx))
+	})
+	s.environment = environment
+}
+
+func (s *migrationSuite) TestMinIOPreservesObjectVersions() {
+	s.startEnvironment(map[string]env.ComponentCreationConfig{
+		sourceStorage:      env.AsMinio(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
+		destinationStorage: env.AsMinio(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
+	})
+
+	s.T().Log("Creating independent read-write users on both MinIO servers")
+	source := s.minioStorage(sourceStorage)
+	destination := s.minioStorage(destinationStorage)
+	s.migrate(source, destination, minioBucket, minioBucket, preserveVersionIDs)
+}
+
+func (s *migrationSuite) minioStorage(instance string) s3.Storage {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	cfg, err := s.environment.GetMinioAccessConfig(instance)
+	r.NoError(err)
+
+	endpoint := cfg.Host.LocalAddress(cfg.S3Port)
+	admin, err := madmin.NewWithOptions(endpoint, &madmin.Options{
+		Creds: credentials.NewStaticV4(cfg.User, cfg.Password, ""),
+	})
+	r.NoError(err)
+	r.NoError(admin.AddUser(t.Context(), storageUser, storagePassword))
+
+	_, err = admin.AttachPolicy(t.Context(), madmin.PolicyAssociationReq{
+		Policies: []string{minioPolicy},
+		User:     storageUser,
+	})
+	r.NoError(err)
+
+	return storage(endpoint, s3.ProviderMinIO, s3.CredentialsV4{
+		AccessKeyID:     storageUser,
+		SecretAccessKey: storagePassword,
+	})
+}
+
+func (s *migrationSuite) TestCephSystemUserPreservesObjectVersions() {
+	r := s.Require()
+	s.startEnvironment(map[string]env.ComponentCreationConfig{
+		sourceStorage:      env.AsCeph(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
+		destinationStorage: env.AsCeph(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
+	})
+
+	s.T().Log("Creating a Ceph source user and using the system user on the destination")
+	from, err := s.environment.GetCephAccessConfig(sourceStorage)
+	r.NoError(err)
+
+	to, err := s.environment.GetCephAccessConfig(destinationStorage)
+	r.NoError(err)
+
+	endpoint := url.URL{
+		Scheme: "http",
+		Host:   from.Host.LocalAddress(from.Port),
+	}
+	admin, err := cadmin.New(endpoint.String(), from.SystemUser, from.SystemPassword, nil)
+	r.NoError(err)
+
+	_, err = admin.CreateUser(s.T().Context(), cadmin.User{
+		ID:          storageUser,
+		DisplayName: storageUser,
+		Keys: []cadmin.UserKeySpec{{
+			AccessKey: cephAccessKey,
+			SecretKey: cephSecretKey,
+		}},
+	})
+	r.NoError(err)
+
+	source := storage(endpoint.Host, s3.ProviderCeph, s3.CredentialsV4{
+		AccessKeyID:     cephAccessKey,
+		SecretAccessKey: cephSecretKey,
+	})
+	destination := storage(to.Host.LocalAddress(to.Port), s3.ProviderCeph, s3.CredentialsV4{
+		AccessKeyID:     to.SystemUser,
+		SecretAccessKey: to.SystemPassword,
+	})
+	s.migrate(source, destination, cephSourceBucket, cephDestinationBucket, preserveVersionIDs)
+}
+
+func (s *migrationSuite) TestCephKeystonePreservesObjectVersions() {
+	t := s.T()
+	t.Skip("The test runner cannot run Ceph with Keystone yet")
+	r := s.Require()
+
+	s.startEnvironment(map[string]env.ComponentCreationConfig{
+		keystoneInstance: env.AsKeystone(),
+		sourceStorage:    env.AsCeph(env.WithKeystone(keystoneInstance)),
+	})
+	ceph, err := s.environment.GetCephAccessConfig(sourceStorage)
+	r.NoError(err)
+
+	t.Log("Granting the Keystone project access to both buckets on the same Ceph endpoint")
+	pair := s.keystoneCredentials(ceph)
+	backend := storage(ceph.Host.LocalAddress(ceph.Port), s3.ProviderCeph, pair)
+	s.migrate(backend, backend, cephSourceBucket, cephDestinationBucket, checkSourceIDsInMetadataOnly)
+}
+
+func (s *migrationSuite) keystoneCredentials(ceph *env.CephAccessConfig) s3.CredentialsV4 {
+	t := s.T()
+	t.Helper()
+	ctx := t.Context()
+	r := s.Require()
+	cfg, err := s.environment.GetKeystoneAccessConfig(keystoneInstance)
+	r.NoError(err)
+
+	identityURL := url.URL{
+		Scheme: "http",
+		Host:   cfg.Host.LocalAddress(cfg.ExternalPort),
+		Path:   "/v3",
+	}
+	provider, err := openstack.AuthenticatedClient(ctx, gophercloud.AuthOptions{
+		IdentityEndpoint: identityURL.String(),
+		Username:         cfg.User,
+		Password:         cfg.Password,
+		DomainName:       cfg.DefaultDomain.Name,
+		TenantName:       cfg.TenantName,
+	})
+	r.NoError(err)
+
+	identity, err := openstack.NewIdentityV3(provider, gophercloud.EndpointOpts{})
+	r.NoError(err)
+
+	project, err := projects.Create(ctx, identity, projects.CreateOpts{
+		DomainID: cfg.DefaultDomain.ID,
+		Name:     keystoneProject,
+	}).Extract()
+	r.NoError(err)
+
+	user, err := users.Create(ctx, identity, users.CreateOpts{
+		Name:     storageUser,
+		Password: storagePassword,
+		DomainID: cfg.DefaultDomain.ID,
+	}).Extract()
+	r.NoError(err)
+
+	err = roles.Assign(ctx, identity, ceph.Keystone.OperatorRole.ID, roles.AssignOpts{
+		UserID:    user.ID,
+		ProjectID: project.ID,
+	}).ExtractErr()
+	r.NoError(err)
+
+	pair := ec2Credentials{
+		Access: cephAccessKey,
+		Secret: cephSecretKey,
+	}
+	data, err := json.Marshal(pair)
+	r.NoError(err)
+
+	_, err = kcredentials.Create(ctx, identity, kcredentials.CreateOpts{
+		ProjectID: project.ID,
+		UserID:    user.ID,
+		Type:      keystoneCredentialType,
+		Blob:      string(data),
+	}).Extract()
+	r.NoError(err)
+
+	return s3.CredentialsV4{
+		AccessKeyID:     pair.Access,
+		SecretAccessKey: pair.Secret,
+	}
+}
+
+func storage(address string, provider s3.Provider, pair s3.CredentialsV4) s3.Storage {
+	return s3.Storage{
+		StorageAddress: s3.StorageAddress{
+			Address:  address,
+			Provider: provider,
+		},
+		Credentials: map[string]s3.CredentialsV4{replicationUser: pair},
+	}
+}
+
+func (s *migrationSuite) startWorker(source, destination s3.Storage) pb.PolicyClient {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	redis, err := s.environment.GetRedisAccessConfig(redisInstance)
+	r.NoError(err)
+
+	cfg, err := worker.GetConfig()
+	r.NoError(err)
+
+	cfg.Api.HttpPort = 0
+	cfg.Redis.Password = redis.Password
+	cfg.Features.ACL = false
+	cfg.Features.Tagging = false
+	cfg.Features.Versioning = true
+	cfg.Log.Level = "warn"
+
+	cfg.Storage = app.WorkerS3Config(sourceStorage, map[string]s3.Storage{
+		sourceStorage:      source,
+		destinationStorage: destination,
+	})
+
+	// Dialing and the API check share the original one-minute startup budget.
+	ready, cancel := context.WithTimeout(t.Context(), migrationTimeout)
+	defer cancel()
+	deadline, _ := ready.Deadline()
+	chorus := app.SetupChorusWithRedis(t, redis.Host.LocalAddress(redis.Port), cfg, nil)
+	r.EventuallyWithT(func(c *assert.CollectT) {
+		check := require.New(c)
+		_, err := chorus.ChorusClient.GetAppVersion(ready, &emptypb.Empty{})
+		check.NoError(err)
+	}, time.Until(deadline), migrationPollInterval, "Worker API must become ready")
+
+	return chorus.PolicyClient
+}
+
+func (s *migrationSuite) migrate(source, destination s3.Storage, fromBucket, toBucket string, preserveIDs bool) {
+	t := s.T()
+	t.Helper()
+	ctx := t.Context()
+	r := s.Require()
+
+	t.Log("Seeding the source bucket with versioned objects and explicit delete histories")
+	generator, err := gen.NewTreeGenerator(
+		gen.WithObjectGenerator[*gen.GeneratedObject](gen.NewCommonObjectGenerator(gen.WithVersioned())),
+		gen.WithRandomSeed[*gen.GeneratedObject](s.seed),
+	)
+	r.NoError(err)
+	tree, err := generator.Generate()
+	r.NoError(err)
+
+	from, _ := app.CreateClient(t, source.StorageAddress, source.Credentials[replicationUser])
+	to, _ := app.CreateClient(t, destination.StorageAddress, destination.Credentials[replicationUser])
+
+	r.NoError(from.MakeBucket(ctx, fromBucket, minio.MakeBucketOptions{}))
+	r.NoError(from.EnableVersioning(ctx, fromBucket))
+	r.NoError(gen.NewS3Filler(tree, from).FillBucket(ctx, fromBucket))
+	if preserveIDs {
+		fillHistories(t, from, fromBucket)
 	}
 
-	objGen := gen.NewCommonObjectGenerator(
-		gen.WithVersioned(),
-	)
-	genOpts := []gen.TreeGeneratorOption[*gen.GeneratedObject]{
-		gen.WithObjectGenerator[*gen.GeneratedObject](objGen),
-		gen.WithRandomSeed[*gen.GeneratedObject](seed),
+	t.Log("Starting the Worker and waiting for initial bucket replication")
+	client := s.startWorker(source, destination)
+	id := &pb.ReplicationID{
+		User:        replicationUser,
+		FromStorage: sourceStorage,
+		FromBucket:  &fromBucket,
+		ToStorage:   destinationStorage,
+		ToBucket:    &toBucket,
 	}
-	treeGen, err := gen.NewTreeGenerator(genOpts...)
-	Expect(err).NotTo(HaveOccurred())
-
-	tree, err := treeGen.Generate()
-	Expect(err).NotTo(HaveOccurred())
-
-	testTree = tree
-})
-
-var _ = AfterSuite(func() {
-	testCtxCancelFunc()
-})
-
-var _ = Describe("Minio versioned migration", func() {
-
-	const (
-		CMinioSrcInstance  = "minio1"
-		CMinioDestInstance = "minio2"
-		CRedisInstance     = "redis"
-
-		CMinioProvider = "Minio"
-
-		CSyncUserKey = "test"
-
-		CMinioSrcUser  = "user"
-		CMinioSrcPass  = "userpass"
-		CMinioDestUser = "user"
-		CMinioDestPass = "userpass"
-	)
-
-	var (
-		CMinioDestBucket = "buck"
-		CMinioSrcBucket  = "buck"
-
-		testEnv *env.TestEnvironment
-
-		testMinioSrcUserClient  *minio.Client
-		testMinioDestUserClient *minio.Client
-
-		testApiClient pb.PolicyClient
-	)
-
-	BeforeEach(func() {
-		ctx := context.WithoutCancel(testCtx)
-		localTestEnv, err := env.NewTestEnvironment(ctx, map[string]env.ComponentCreationConfig{
-			CMinioSrcInstance:  env.AsMinio(),
-			CMinioDestInstance: env.AsMinio(),
-			CRedisInstance:     env.AsRedis(),
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		minioSrcAccessConfig, err := localTestEnv.GetMinioAccessConfig(CMinioSrcInstance)
-		Expect(err).NotTo(HaveOccurred())
-
-		minioSrcS3Endpoint := fmt.Sprintf("%s:%d", minioSrcAccessConfig.Host.Local, minioSrcAccessConfig.S3Port.Forwarded)
-		minioSrcAdminClient, err := madmin.NewWithOptions(minioSrcS3Endpoint, &madmin.Options{
-			Creds:  mcredentials.NewStaticV4(minioSrcAccessConfig.User, minioSrcAccessConfig.Password, ""),
-			Secure: false,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		err = minioSrcAdminClient.AddUser(ctx, CMinioSrcUser, CMinioSrcPass)
-		Expect(err).NotTo(HaveOccurred())
-
-		_, err = minioSrcAdminClient.AttachPolicy(ctx, madmin.PolicyAssociationReq{
-			Policies: []string{"readwrite"},
-			User:     CMinioSrcUser,
-		})
-
-		minioSrcUserClient, err := minio.New(minioSrcS3Endpoint, &minio.Options{
-			Creds:  mcredentials.NewStaticV4(CMinioSrcUser, CMinioSrcPass, ""),
-			Secure: false,
-		})
-
-		minioDestAccessConfig, err := localTestEnv.GetMinioAccessConfig(CMinioDestInstance)
-		Expect(err).NotTo(HaveOccurred())
-
-		minioDestS3Endpoint := fmt.Sprintf("%s:%d", minioDestAccessConfig.Host.Local, minioDestAccessConfig.S3Port.Forwarded)
-		minioDestAdminClient, err := madmin.NewWithOptions(minioDestS3Endpoint, &madmin.Options{
-			Creds:  mcredentials.NewStaticV4(minioDestAccessConfig.User, minioDestAccessConfig.Password, ""),
-			Secure: false,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		err = minioDestAdminClient.AddUser(ctx, CMinioDestUser, CMinioDestPass)
-		Expect(err).NotTo(HaveOccurred())
-
-		_, err = minioDestAdminClient.AttachPolicy(ctx, madmin.PolicyAssociationReq{
-			Policies: []string{"readwrite"},
-			User:     CMinioDestUser,
-		})
-
-		minioDestUserClient, err := minio.New(minioDestS3Endpoint, &minio.Options{
-			Creds:  mcredentials.NewStaticV4(CMinioDestUser, CMinioDestPass, ""),
-			Secure: false,
-		})
-
-		err = minioSrcUserClient.MakeBucket(ctx, CMinioSrcBucket, minio.MakeBucketOptions{})
-		Expect(err).NotTo(HaveOccurred())
-		err = minioSrcUserClient.EnableVersioning(ctx, CMinioSrcBucket)
-		Expect(err).NotTo(HaveOccurred())
-
-		filler := gen.NewS3Filler(testTree, minioSrcUserClient)
-		err = filler.FillBucket(ctx, CMinioSrcBucket)
-		Expect(err).NotTo(HaveOccurred())
-		fillHistories(ctx, minioSrcUserClient, CMinioSrcBucket)
-
-		redisAccessConfig, err := localTestEnv.GetRedisAccessConfig(CRedisInstance)
-		Expect(err).NotTo(HaveOccurred())
-
-		grpcPort, err := env.RandomFreePort()
-		Expect(err).NotTo(HaveOccurred())
-		httpPort, err := env.RandomFreePort()
-		Expect(err).NotTo(HaveOccurred())
-
-		s3Storages := map[string]s3.Storage{
-			CMinioSrcInstance: {
-				StorageAddress: s3.StorageAddress{
-					Address:  fmt.Sprintf("http://%s", minioSrcS3Endpoint),
-					Provider: CMinioProvider,
-				},
-				Credentials: map[string]s3.CredentialsV4{
-					CSyncUserKey: {
-						AccessKeyID:     CMinioSrcUser,
-						SecretAccessKey: CMinioSrcPass,
-					},
-				},
-			},
-			CMinioDestInstance: {
-				StorageAddress: s3.StorageAddress{
-					Address:  fmt.Sprintf("http://%s", minioDestS3Endpoint),
-					Provider: CMinioProvider,
-				},
-				Credentials: map[string]s3.CredentialsV4{
-					CSyncUserKey: {
-						AccessKeyID:     CMinioDestUser,
-						SecretAccessKey: CMinioDestPass,
-					},
-				},
-			},
-		}
-		mainStorage := CMinioSrcInstance
-		workerStorages := app.WorkerS3Config(mainStorage, s3Storages)
-		err = workerStorages.Validate()
-		Expect(err).NotTo(HaveOccurred())
-
-		workerConf := &worker.Config{
-			Common: config.Common{
-				Features: &features.Config{
-					ACL:        false,
-					Tagging:    false,
-					Versioning: true,
-				},
-				Log: &log.Config{
-					Level: "warn",
-				},
-				Redis: &config.Redis{
-					Addresses: []string{fmt.Sprintf("%s:%d", redisAccessConfig.Host.Local, redisAccessConfig.Port.Forwarded)},
-					Password:  redisAccessConfig.Password,
-				},
-				Metrics: &metrics.Config{
-					Enabled: false,
-				},
-				Trace: &trace.Config{
-					Enabled: false,
-				},
-			},
-			Concurrency: 10,
-			Lock: &worker.Lock{
-				Overlap: time.Second,
-			},
-			Worker:  &app.WorkerRetryConf,
-			Storage: workerStorages,
-			Api: &api.Config{
-				Enabled:  true,
-				GrpcPort: grpcPort,
-				HttpPort: httpPort,
-			},
-		}
-
-		grpcAddr := fmt.Sprintf("%s:%d", "localhost", grpcPort)
-
-		app := dom.AppInfo{
-			Version: "test",
-			App:     "worker",
-			AppID:   xid.New().String(),
-		}
-
-		go func() {
-			defer GinkgoRecover()
-			err = worker.Start(ctx, app, workerConf)
-			Expect(err).NotTo(HaveOccurred())
-		}()
-
-		grpcConn, err := grpc.NewClient(grpcAddr,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithKeepaliveParams(keepalive.ClientParameters{
-				Time:                10 * time.Second,
-				Timeout:             time.Second,
-				PermitWithoutStream: true,
-			}),
-		)
-		Expect(err).NotTo(HaveOccurred())
-		apiClient := pb.NewPolicyClient(grpcConn)
-		chorusClient := pb.NewChorusClient(grpcConn)
-
-		Eventually(func() bool {
-			_, err := chorusClient.GetAppVersion(ctx, &emptypb.Empty{})
-			if err != nil {
-				return false
-			}
-			return true
-		}, 1*time.Minute, time.Second).Should(BeTrue())
-
-		testEnv = localTestEnv
-		testMinioSrcUserClient = minioSrcUserClient
-		testMinioDestUserClient = minioDestUserClient
-		testApiClient = apiClient
-	})
-
-	AfterEach(func() {
-		testEnv.Terminate(context.WithoutCancel(testCtx))
-	})
-
-	It("Should migrate and preserve version ids", func() {
-		ctx := context.Background()
-
-		_, err := testApiClient.AddReplication(ctx, &pb.AddReplicationRequest{
-			Id: &pb.ReplicationID{
-				User:        CSyncUserKey,
-				FromStorage: CMinioSrcInstance,
-				FromBucket:  &CMinioSrcBucket,
-				ToStorage:   CMinioDestInstance,
-				ToBucket:    &CMinioDestBucket,
-			},
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		resp, err := testApiClient.ListReplications(ctx, &pb.ListReplicationsRequest{})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(resp.Replications).To(HaveLen(1))
-
-		Eventually(func() bool {
-			resp, err = testApiClient.ListReplications(ctx, &pb.ListReplicationsRequest{})
-			if err != nil {
-				return false
-			}
-			if len(resp.Replications) != 1 {
-				return false
-			}
-			return resp.Replications[0].IsInitDone
-		}, 60*time.Second, time.Second).Should(BeTrue())
-		expectSameHistories(ctx, testMinioSrcUserClient, CMinioSrcBucket, testMinioDestUserClient, CMinioDestBucket)
-
-		for treeObject := range testTree.DepthFirstValueIterator().Must() {
-			if treeObject.GetVersionCount() == 0 || treeObject.GetVersionCount() == 1 && treeObject.GetContentReader().Len() == 0 {
-				continue
-			}
-			srcObjectList := testMinioSrcUserClient.ListObjects(ctx, CMinioSrcBucket, minio.ListObjectsOptions{
-				WithVersions: true,
-				Prefix:       treeObject.GetFullPath(),
-			})
-			destObjectList := testMinioDestUserClient.ListObjects(ctx, CMinioDestBucket, minio.ListObjectsOptions{
-				WithVersions: true,
-				Prefix:       treeObject.GetFullPath(),
-			})
-
-			for srcObject := range srcObjectList {
-				destObject := <-destObjectList
-
-				destObjectInfo, err := testMinioDestUserClient.StatObject(ctx, CMinioDestBucket, treeObject.GetFullPath(), minio.StatObjectOptions{
-					VersionID: destObject.VersionID,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Expect(srcObject.ETag).To(Equal(destObject.ETag))
-				Expect(srcObject.Size).To(Equal(destObject.Size))
-				Expect(srcObject.VersionID).To(Equal(destObject.VersionID))
-				Expect(destObjectInfo.Metadata[http.CanonicalHeaderKey(copy.CChorusSourceVersionIDMetaHeader)]).To(HaveLen(1))
-				Expect(srcObject.VersionID).To(Equal(destObjectInfo.Metadata[http.CanonicalHeaderKey(copy.CChorusSourceVersionIDMetaHeader)][0]))
-			}
-		}
-	})
-})
-
-var _ = Describe("Ceph keystone versioned migration", func() {
-	const (
-		CKeystoneUrlTemplate = "http://%s:%d/v3"
-
-		CKeystoneProject = "test"
-
-		CCephSrcInstance     = "ceph1"
-		CCephDestInstance    = "ceph2"
-		CRedisInstance       = "redis"
-		CKeystoneSrcInstance = "keystone1"
-
-		CEC2CredsType = "ec2"
-
-		CCephProvider = "ceph"
-
-		CSyncUserKey = "test"
-
-		CCephSrcUser       = "user"
-		CCephSrcPass       = "userpass"
-		CCephSrcAccessKey  = "AKIAIOSFODNN7EXAMPLE"
-		CCephSrcSecretKey  = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-		CCephDestUser      = "user"
-		CCephDestPass      = "userpass"
-		CCephDestAccessKey = "AKIAIOSFODNN7EXAMPLE"
-		CCephDestSecretKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-	)
-
-	var (
-		CCephDestBucket = "buck2"
-		CCephSrcBucket  = "buck1"
-
-		testEnv *env.TestEnvironment
-
-		testMinioSrcUserClient  *minio.Client
-		testMinioDestUserClient *minio.Client
-
-		testApiClient pb.PolicyClient
-	)
-
-	type EC2Creds struct {
-		Access string `json:"access"`
-		Secret string `json:"secret"`
-	}
-
-	BeforeEach(func() {
-		Skip("skip ceph test, since runner can't run ceph with keystone yet")
-
-		ctx := context.WithoutCancel(testCtx)
-		localTestEnv, err := env.NewTestEnvironment(ctx, map[string]env.ComponentCreationConfig{
-			CKeystoneSrcInstance: env.AsKeystone(),
-			CCephSrcInstance:     env.AsCeph(env.WithKeystone(CKeystoneSrcInstance)),
-			CRedisInstance:       env.AsRedis(),
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		// Create keystone user and allow it to interact with swift and keystone
-		keystoneSrcAccessConfig, err := localTestEnv.GetKeystoneAccessConfig(CKeystoneSrcInstance)
-		Expect(err).NotTo(HaveOccurred())
-
-		cephSrcAccessConfig, err := localTestEnv.GetCephAccessConfig(CCephSrcInstance)
-		Expect(err).NotTo(HaveOccurred())
-
-		providerSrcClient, err := openstack.AuthenticatedClient(ctx, gophercloud.AuthOptions{
-			IdentityEndpoint: fmt.Sprintf(CKeystoneUrlTemplate, keystoneSrcAccessConfig.Host.Local, keystoneSrcAccessConfig.ExternalPort.Forwarded),
-			Username:         keystoneSrcAccessConfig.User,
-			Password:         keystoneSrcAccessConfig.Password,
-			DomainName:       keystoneSrcAccessConfig.DefaultDomain.Name,
-			TenantName:       keystoneSrcAccessConfig.TenantName,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		identitySrcClient, err := openstack.NewIdentityV3(providerSrcClient, gophercloud.EndpointOpts{})
-		Expect(err).NotTo(HaveOccurred())
-
-		newSrcProject, err := projects.Create(ctx, identitySrcClient, projects.CreateOpts{
-			DomainID: keystoneSrcAccessConfig.DefaultDomain.ID,
-			Name:     CKeystoneProject,
-		}).Extract()
-		Expect(err).NotTo(HaveOccurred())
-
-		newSrcUser, err := users.Create(ctx, identitySrcClient, users.CreateOpts{
-			Name:     CCephSrcUser,
-			Password: CCephSrcPass,
-			DomainID: keystoneSrcAccessConfig.DefaultDomain.ID,
-		}).Extract()
-		Expect(err).NotTo(HaveOccurred())
-
-		err = roles.Assign(ctx, identitySrcClient, cephSrcAccessConfig.Keystone.OperatorRole.ID, roles.AssignOpts{
-			UserID:    newSrcUser.ID,
-			ProjectID: newSrcProject.ID,
-		}).ExtractErr()
-		Expect(err).NotTo(HaveOccurred())
-
-		err = roles.Assign(ctx, identitySrcClient, cephSrcAccessConfig.Keystone.OperatorRole.ID, roles.AssignOpts{
-			UserID:    newSrcUser.ID,
-			ProjectID: newSrcProject.ID,
-		}).ExtractErr()
-		Expect(err).NotTo(HaveOccurred())
-
-		ec2SrcCreds := EC2Creds{
-			Access: CCephSrcAccessKey,
-			Secret: CCephSrcSecretKey,
-		}
-
-		serializedEC2SrcCreds, err := json.Marshal(ec2SrcCreds)
-		Expect(err).NotTo(HaveOccurred())
-
-		_, err = kcredentials.Create(ctx, identitySrcClient, kcredentials.CreateOpts{
-			ProjectID: newSrcProject.ID,
-			UserID:    newSrcUser.ID,
-			Type:      CEC2CredsType,
-			Blob:      string(serializedEC2SrcCreds),
-		}).Extract()
-		Expect(err).NotTo(HaveOccurred())
-
-		minioSrcS3Endpoint := fmt.Sprintf("%s:%d", cephSrcAccessConfig.Host.Local, cephSrcAccessConfig.Port.Forwarded)
-		minioSrcUserClient, err := minio.New(minioSrcS3Endpoint, &minio.Options{
-			Creds:  mcredentials.NewStaticV4(CCephSrcAccessKey, CCephSrcSecretKey, ""),
-			Secure: false,
-		})
-
-		minioDestS3Endpoint := fmt.Sprintf("%s:%d", cephSrcAccessConfig.Host.Local, cephSrcAccessConfig.Port.Forwarded)
-		minioDestUserClient, err := minio.New(minioDestS3Endpoint, &minio.Options{
-			Creds:  mcredentials.NewStaticV4(CCephDestAccessKey, CCephDestSecretKey, ""),
-			Secure: false,
-		})
-
-		err = minioSrcUserClient.MakeBucket(ctx, CCephSrcBucket, minio.MakeBucketOptions{})
-		Expect(err).NotTo(HaveOccurred())
-		err = minioSrcUserClient.EnableVersioning(ctx, CCephSrcBucket)
-		Expect(err).NotTo(HaveOccurred())
-
-		filler := gen.NewS3Filler(testTree, minioSrcUserClient)
-		err = filler.FillBucket(ctx, CCephSrcBucket)
-		Expect(err).NotTo(HaveOccurred())
-
-		redisAccessConfig, err := localTestEnv.GetRedisAccessConfig(CRedisInstance)
-		Expect(err).NotTo(HaveOccurred())
-
-		grpcPort, err := env.RandomFreePort()
-		Expect(err).NotTo(HaveOccurred())
-		httpPort, err := env.RandomFreePort()
-		Expect(err).NotTo(HaveOccurred())
-
-		s3Storages := map[string]s3.Storage{
-			CCephSrcInstance: {
-				StorageAddress: s3.StorageAddress{
-					Address:  fmt.Sprintf("http://%s", minioSrcS3Endpoint),
-					Provider: CCephProvider,
-				},
-				Credentials: map[string]s3.CredentialsV4{
-					CSyncUserKey: {
-						AccessKeyID:     CCephSrcAccessKey,
-						SecretAccessKey: CCephSrcSecretKey,
-					},
-				},
-			},
-			CCephDestInstance: {
-				StorageAddress: s3.StorageAddress{
-					Address:  fmt.Sprintf("http://%s", minioDestS3Endpoint),
-					Provider: CCephProvider,
-				},
-				Credentials: map[string]s3.CredentialsV4{
-					CSyncUserKey: {
-						AccessKeyID:     CCephDestAccessKey,
-						SecretAccessKey: CCephDestSecretKey,
-					},
-				},
-			},
-		}
-		mainStorage := CCephSrcInstance
-		workerStorages := app.WorkerS3Config(mainStorage, s3Storages)
-		err = workerStorages.Validate()
-		Expect(err).NotTo(HaveOccurred())
-
-		workerConf := &worker.Config{
-			Common: config.Common{
-				Features: &features.Config{
-					ACL:        false,
-					Tagging:    false,
-					Versioning: true,
-				},
-				Log: &log.Config{
-					Level: "warn",
-				},
-				Redis: &config.Redis{
-					Addresses: []string{fmt.Sprintf("%s:%d", redisAccessConfig.Host.Local, redisAccessConfig.Port.Forwarded)},
-					Password:  redisAccessConfig.Password,
-				},
-				Metrics: &metrics.Config{
-					Enabled: false,
-				},
-				Trace: &trace.Config{
-					Enabled: false,
-				},
-			},
-			Concurrency: 10,
-			Lock: &worker.Lock{
-				Overlap: time.Second,
-			},
-			Worker:  &app.WorkerRetryConf,
-			Storage: workerStorages,
-			Api: &api.Config{
-				Enabled:  true,
-				GrpcPort: grpcPort,
-				HttpPort: httpPort,
-			},
-		}
-
-		grpcAddr := fmt.Sprintf("%s:%d", "localhost", grpcPort)
-
-		app := dom.AppInfo{
-			Version: "test",
-			App:     "worker",
-			AppID:   xid.New().String(),
-		}
-
-		go func() {
-			defer GinkgoRecover()
-			err = worker.Start(ctx, app, workerConf)
-			Expect(err).NotTo(HaveOccurred())
-		}()
-
-		grpcConn, err := grpc.NewClient(grpcAddr,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithKeepaliveParams(keepalive.ClientParameters{
-				Time:                10 * time.Second,
-				Timeout:             time.Second,
-				PermitWithoutStream: true,
-			}),
-		)
-		Expect(err).NotTo(HaveOccurred())
-		apiClient := pb.NewPolicyClient(grpcConn)
-		chorusClient := pb.NewChorusClient(grpcConn)
-
-		Eventually(func() bool {
-			_, err := chorusClient.GetAppVersion(ctx, &emptypb.Empty{})
-			if err != nil {
-				return false
-			}
-			return true
-		}, 1*time.Minute, time.Second).Should(BeTrue())
-
-		testEnv = localTestEnv
-		testMinioSrcUserClient = minioSrcUserClient
-		testMinioDestUserClient = minioDestUserClient
-		testApiClient = apiClient
-	})
-
-	AfterEach(func() {
-		testEnv.Terminate(context.WithoutCancel(testCtx))
-	})
-
-	It("Should migrate and preserve version ids", func() {
-		ctx := context.Background()
-
-		_, err := testApiClient.AddReplication(ctx, &pb.AddReplicationRequest{
-			Id: &pb.ReplicationID{
-				User:        CSyncUserKey,
-				FromStorage: CCephSrcInstance,
-				FromBucket:  &CCephSrcBucket,
-				ToStorage:   CCephDestInstance,
-				ToBucket:    &CCephDestBucket,
-			},
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		resp, err := testApiClient.ListReplications(ctx, &pb.ListReplicationsRequest{})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(resp.Replications).To(HaveLen(1))
-
-		Eventually(func() bool {
-			resp, err = testApiClient.ListReplications(ctx, &pb.ListReplicationsRequest{})
-			if err != nil {
-				return false
-			}
-			if len(resp.Replications) != 1 {
-				return false
-			}
-			return resp.Replications[0].IsInitDone
-		}, 60*time.Second, time.Second).Should(BeTrue())
-
-		for treeObject := range testTree.DepthFirstValueIterator().Must() {
-			if treeObject.GetVersionCount() == 0 || treeObject.GetVersionCount() == 1 && treeObject.GetContentReader().Len() == 0 {
-				continue
-			}
-			srcObjectList := testMinioSrcUserClient.ListObjects(ctx, CCephSrcBucket, minio.ListObjectsOptions{
-				WithVersions: true,
-				Prefix:       treeObject.GetFullPath(),
-			})
-			destObjectList := testMinioDestUserClient.ListObjects(ctx, CCephDestBucket, minio.ListObjectsOptions{
-				WithVersions: true,
-				Prefix:       treeObject.GetFullPath(),
-			})
-
-			for srcObject := range srcObjectList {
-				destObject := <-destObjectList
-
-				destObjectInfo, err := testMinioDestUserClient.StatObject(ctx, CCephDestBucket, treeObject.GetFullPath(), minio.StatObjectOptions{
-					VersionID: destObject.VersionID,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Expect(srcObject.ETag).To(Equal(destObject.ETag))
-				Expect(srcObject.Size).To(Equal(destObject.Size))
-				Expect(destObjectInfo.Metadata[http.CanonicalHeaderKey(copy.CChorusSourceVersionIDMetaHeader)]).To(HaveLen(1))
-				Expect(srcObject.VersionID).To(Equal(destObjectInfo.Metadata[http.CanonicalHeaderKey(copy.CChorusSourceVersionIDMetaHeader)][0]))
-			}
-		}
-	})
-})
-
-var _ = Describe("Ceph system user versioned migration", func() {
-	const (
-		CCephSrcInstance  = "ceph1"
-		CCephDestInstance = "ceph2"
-		CRedisInstance    = "redis"
-
-		CCephProvider = "Ceph"
-
-		CSyncUserKey = "test"
-
-		CCephSrcUserUID         = "user"
-		CCephSrcUserDisplayName = "user"
-		CCephSrcUserAccessKey   = "AKIAIOSFODNN7EXAMPLE"
-		CCephSrcUserSecretKey   = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-	)
-
-	var (
-		testEnv *env.TestEnvironment
-
-		testMinioSrcUserClient  *minio.Client
-		testMinioDestUserClient *minio.Client
-
-		testApiClient pb.PolicyClient
-
-		CCephSrcBucket  = "buck1"
-		CCephDestBucket = "buck2"
-	)
-
-	BeforeEach(func() {
-		ctx := context.WithoutCancel(testCtx)
-		localTestEnv, err := env.NewTestEnvironment(ctx, map[string]env.ComponentCreationConfig{
-			CCephSrcInstance:  env.AsCeph(),
-			CCephDestInstance: env.AsCeph(),
-			CRedisInstance:    env.AsRedis(),
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		cephSrcAccessConfig, err := localTestEnv.GetCephAccessConfig(CCephSrcInstance)
-		Expect(err).NotTo(HaveOccurred())
-		cephDestAccessConfig, err := localTestEnv.GetCephAccessConfig(CCephDestInstance)
-		Expect(err).NotTo(HaveOccurred())
-
-		cephSrcAdminEndpoint := fmt.Sprintf("http://%s:%d", cephSrcAccessConfig.Host.Local, cephSrcAccessConfig.Port.Forwarded)
-		cephSrcAdminClient, err := cadmin.New(cephSrcAdminEndpoint, cephSrcAccessConfig.SystemUser, cephSrcAccessConfig.SystemPassword, nil)
-		Expect(err).NotTo(HaveOccurred())
-
-		srcCephUser := cadmin.User{
-			ID:          CCephSrcUserUID,
-			DisplayName: CCephSrcUserDisplayName,
-			Keys: []cadmin.UserKeySpec{
-				{
-					AccessKey: CCephSrcUserAccessKey,
-					SecretKey: CCephSrcUserSecretKey,
-				},
-			},
-		}
-		_, err = cephSrcAdminClient.CreateUser(ctx, srcCephUser)
-		Expect(err).NotTo(HaveOccurred())
-
-		minioSrcS3Endpoint := fmt.Sprintf("%s:%d", cephSrcAccessConfig.Host.Local, cephSrcAccessConfig.Port.Forwarded)
-		minioSrcUserClient, err := minio.New(minioSrcS3Endpoint, &minio.Options{
-			Creds:  mcredentials.NewStaticV4(CCephSrcUserAccessKey, CCephSrcUserSecretKey, ""),
-			Secure: false,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		minioDestS3Endpoint := fmt.Sprintf("%s:%d", cephDestAccessConfig.Host.Local, cephDestAccessConfig.Port.Forwarded)
-		minioDestUserClient, err := minio.New(minioDestS3Endpoint, &minio.Options{
-			Creds:  mcredentials.NewStaticV4(cephDestAccessConfig.SystemUser, cephDestAccessConfig.SystemPassword, ""),
-			Secure: false,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		err = minioSrcUserClient.MakeBucket(ctx, CCephSrcBucket, minio.MakeBucketOptions{})
-		Expect(err).NotTo(HaveOccurred())
-		err = minioSrcUserClient.EnableVersioning(ctx, CCephSrcBucket)
-		Expect(err).NotTo(HaveOccurred())
-
-		filler := gen.NewS3Filler(testTree, minioSrcUserClient)
-		err = filler.FillBucket(ctx, CCephSrcBucket)
-		Expect(err).NotTo(HaveOccurred())
-		fillHistories(ctx, minioSrcUserClient, CCephSrcBucket)
-
-		redisAccessConfig, err := localTestEnv.GetRedisAccessConfig(CRedisInstance)
-		Expect(err).NotTo(HaveOccurred())
-
-		grpcPort, err := env.RandomFreePort()
-		Expect(err).NotTo(HaveOccurred())
-		httpPort, err := env.RandomFreePort()
-		Expect(err).NotTo(HaveOccurred())
-
-		workerConf := &worker.Config{
-			Common: config.Common{
-				Features: &features.Config{
-					ACL:        false,
-					Tagging:    false,
-					Versioning: true,
-				},
-				Log: &log.Config{
-					Level: "warn",
-				},
-				Redis: &config.Redis{
-					Addresses: []string{fmt.Sprintf("%s:%d", redisAccessConfig.Host.Local, redisAccessConfig.Port.Forwarded)},
-					Password:  redisAccessConfig.Password,
-				},
-				Metrics: &metrics.Config{
-					Enabled: false,
-				},
-				Trace: &trace.Config{
-					Enabled: false,
-				},
-			},
-			Concurrency: 10,
-			Lock: &worker.Lock{
-				Overlap: time.Second,
-			},
-			Worker: &app.WorkerRetryConf,
-			Storage: objstore.Config{
-				Main: CCephSrcInstance,
-				Storages: map[string]objstore.Storage{
-					CCephSrcInstance: {
-						CommonConfig: objstore.CommonConfig{
-							Type: dom.S3,
-						},
-						S3: &s3.Storage{
-							StorageAddress: s3.StorageAddress{
-								Address:  fmt.Sprintf("http://%s", minioSrcS3Endpoint),
-								Provider: CCephProvider,
-							},
-							Credentials: map[string]s3.CredentialsV4{
-								CSyncUserKey: {
-									AccessKeyID:     CCephSrcUserAccessKey,
-									SecretAccessKey: CCephSrcUserSecretKey,
-								},
-							},
-						},
-					},
-					CCephDestInstance: {
-						CommonConfig: objstore.CommonConfig{
-							Type: dom.S3,
-						},
-						S3: &s3.Storage{
-							StorageAddress: s3.StorageAddress{
-								Address:  fmt.Sprintf("http://%s", minioDestS3Endpoint),
-								Provider: CCephProvider,
-							},
-							Credentials: map[string]s3.CredentialsV4{
-								CSyncUserKey: {
-									AccessKeyID:     cephSrcAccessConfig.SystemUser,
-									SecretAccessKey: cephSrcAccessConfig.SystemPassword,
-								},
-							},
-						},
-					},
-				},
-			},
-			Api: &api.Config{
-				Enabled:  true,
-				GrpcPort: grpcPort,
-				HttpPort: httpPort,
-			},
-		}
-
-		err = workerConf.Storage.Validate()
-		Expect(err).NotTo(HaveOccurred())
-
-		grpcAddr := fmt.Sprintf("%s:%d", "localhost", grpcPort)
-
-		app := dom.AppInfo{
-			Version: "test",
-			App:     "worker",
-			AppID:   xid.New().String(),
-		}
-
-		go func() {
-			defer GinkgoRecover()
-			err = worker.Start(ctx, app, workerConf)
-			Expect(err).NotTo(HaveOccurred())
-		}()
-
-		grpcConn, err := grpc.NewClient(grpcAddr,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithKeepaliveParams(keepalive.ClientParameters{
-				Time:                10 * time.Second,
-				Timeout:             time.Second,
-				PermitWithoutStream: true,
-			}),
-		)
-		Expect(err).NotTo(HaveOccurred())
-		apiClient := pb.NewPolicyClient(grpcConn)
-		chorusClient := pb.NewChorusClient(grpcConn)
-
-		Eventually(func() bool {
-			_, err := chorusClient.GetAppVersion(ctx, &emptypb.Empty{})
-			if err != nil {
-				return false
-			}
-			return true
-		}, 1*time.Minute, time.Second).Should(BeTrue())
-
-		testEnv = localTestEnv
-		testMinioSrcUserClient = minioSrcUserClient
-		testMinioDestUserClient = minioDestUserClient
-		testApiClient = apiClient
-	})
-
-	AfterEach(func() {
-		testEnv.Terminate(context.WithoutCancel(testCtx))
-	})
-
-	It("Should migrate and preserve version ids", func() {
-		ctx := context.Background()
-
-		_, err := testApiClient.AddReplication(ctx, &pb.AddReplicationRequest{
-			Id: &pb.ReplicationID{
-				User:        CSyncUserKey,
-				FromStorage: CCephSrcInstance,
-				FromBucket:  &CCephSrcBucket,
-				ToStorage:   CCephDestInstance,
-				ToBucket:    &CCephDestBucket,
-			},
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		resp, err := testApiClient.ListReplications(ctx, &pb.ListReplicationsRequest{})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(resp.Replications).To(HaveLen(1))
-
-		Eventually(func() bool {
-			resp, err = testApiClient.ListReplications(ctx, &pb.ListReplicationsRequest{})
-			if err != nil {
-				return false
-			}
-			if len(resp.Replications) != 1 {
-				return false
-			}
-			return resp.Replications[0].IsInitDone
-		}, 60*time.Second, time.Second).Should(BeTrue())
-		expectSameHistories(ctx, testMinioSrcUserClient, CCephSrcBucket, testMinioDestUserClient, CCephDestBucket)
-
-		for treeObject := range testTree.DepthFirstValueIterator().Must() {
-			if treeObject.GetVersionCount() == 0 || treeObject.GetVersionCount() == 1 && treeObject.GetContentReader().Len() == 0 {
-				continue
-			}
-			srcObjectList := testMinioSrcUserClient.ListObjects(ctx, CCephSrcBucket, minio.ListObjectsOptions{
-				WithVersions: true,
-				Prefix:       treeObject.GetFullPath(),
-			})
-			destObjectList := testMinioDestUserClient.ListObjects(ctx, CCephDestBucket, minio.ListObjectsOptions{
-				WithVersions: true,
-				Prefix:       treeObject.GetFullPath(),
-			})
-
-			for srcObject := range srcObjectList {
-				destObject := <-destObjectList
-
-				destObjectInfo, err := testMinioDestUserClient.StatObject(ctx, CCephDestBucket, treeObject.GetFullPath(), minio.StatObjectOptions{
-					VersionID: destObject.VersionID,
-				})
-				Expect(err).NotTo(HaveOccurred())
-
-				Expect(srcObject.ETag).To(Equal(destObject.ETag))
-				Expect(srcObject.Size).To(Equal(destObject.Size))
-				Expect(srcObject.VersionID).To(Equal(destObject.VersionID))
-				Expect(destObjectInfo.Metadata[http.CanonicalHeaderKey(copy.CChorusSourceVersionIDMetaHeader)]).To(HaveLen(1))
-				Expect(srcObject.VersionID).To(Equal(destObjectInfo.Metadata[http.CanonicalHeaderKey(copy.CChorusSourceVersionIDMetaHeader)][0]))
-			}
-		}
-	})
-})
+	_, err = client.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+	r.NoError(err)
+
+	initial, err := client.ListReplications(ctx, &pb.ListReplicationsRequest{})
+	r.NoError(err)
+	r.Len(initial.Replications, 1)
+
+	r.EventuallyWithT(func(c *assert.CollectT) {
+		check := require.New(c)
+		current, err := client.ListReplications(ctx, &pb.ListReplicationsRequest{})
+		check.NoError(err)
+		check.Len(current.Replications, 1)
+		check.True(current.Replications[0].IsInitDone)
+	}, migrationTimeout, migrationPollInterval, "initial migration did not complete")
+
+	t.Log("Comparing every version, its original ID, and the order of delete markers")
+	expectSameHistories(t, tree, from, fromBucket, to, toBucket, preserveIDs)
+}

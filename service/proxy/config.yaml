@@ -21,7 +21,10 @@ storage:
     enabled: false # set true to enable to manage storage credentials via API
     disableEncryption: false
     masterPassword: "" # master password to encrypt/decrypt storage credentials.
-    pollInterval: 3s # poll interval to check for updated credentials by chorus replicas
+    pollInterval: 3s # Check the version and salt after this interval without notifications.
+    # Optional on standalone Redis. Enable keyspace events (Kghxe) and allow SUBSCRIBE
+    # on the credential hash channel. Polling still catches missed updates.
+    notifications: false
   storages:
 #    one: # yaml key with some handy storage name
 #      address: <s3.chorus.com>

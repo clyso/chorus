@@ -227,6 +227,7 @@ func toPbDowntimeOpts(in entity.ReplicationSwitchDowntimeOpts) *pb.SwitchDowntim
 
 func toPbStorages(credsSvc objstore.CredsService) []*pb.Storage {
 	storages := credsSvc.Storages()
+	snapshot := credsSvc.Snapshot()
 	res := make([]*pb.Storage, 0, len(storages))
 	for name, storType := range storages {
 		storage := &pb.Storage{
@@ -234,35 +235,21 @@ func toPbStorages(credsSvc objstore.CredsService) []*pb.Storage {
 			IsMain:   name == credsSvc.MainStorage(),
 			Provider: pb.Storage_Type(pb.Storage_Type_value[string(storType)]),
 		}
-		users := credsSvc.ListUsers(name)
+		for _, info := range snapshot.ListCredentials(name) {
+			storage.Credentials = append(storage.Credentials, &pb.Credential{
+				Alias:     info.Alias,
+				AccessKey: info.AccessKey,
+			})
+		}
+
 		switch storType {
 		case dom.S3:
-			for _, user := range users {
-				creds, err := credsSvc.GetS3Credentials(name, user)
-				if err != nil {
-					continue
-				}
-				storage.Credentials = append(storage.Credentials, &pb.Credential{
-					Alias:     user,
-					AccessKey: creds.AccessKeyID,
-				})
-			}
 			addr, err := credsSvc.GetS3Address(name)
 			if err != nil {
 				continue
 			}
 			storage.Address = addr.Address
 		case dom.Swift:
-			for _, user := range users {
-				creds, err := credsSvc.GetSwiftCredentials(name, user)
-				if err != nil {
-					continue
-				}
-				storage.Credentials = append(storage.Credentials, &pb.Credential{
-					Alias:     user,
-					AccessKey: creds.Username,
-				})
-			}
 			storConf, err := credsSvc.GetSwiftAddress(name)
 			if err != nil {
 				continue

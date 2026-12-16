@@ -34,21 +34,25 @@ const (
 	presignTestAccessKey = "test-access-key"
 	presignTestSecretKey = "test-secret-key"
 	presignTestUser      = "test-user"
+	presignPayloadHash   = "b1a4cf30d3f2b0b1b0dbbfd8bdd44b0d9dd8a6dbb45d69f7ec9ee3d5f6ea1b16"
 )
 
-func presignTestMiddleware() *middleware {
-	return &middleware{
-		custom: map[string]credMeta{
-			presignTestAccessKey: {
-				cred: s3.CredentialsV4{
-					AccessKeyID:     presignTestAccessKey,
-					SecretAccessKey: presignTestSecretKey,
-				},
-				user: presignTestUser,
+type signedPayloadCase struct {
+	name    string
+	request func(*testing.T) *http.Request
+	want    string
+}
+
+func presignTestMiddleware(t *testing.T) *middleware {
+	t.Helper()
+	return signatureTestMiddleware(t, &Config{
+		Custom: map[string]s3.CredentialsV4{
+			presignTestUser: {
+				AccessKeyID:     presignTestAccessKey,
+				SecretAccessKey: presignTestSecretKey,
 			},
 		},
-		endpoint: "http://s3.example.com:9669",
-	}
+	}, signatureEndpoint)
 }
 
 func presignTestRequest(t *testing.T, location string, expires int64) *http.Request {
@@ -60,7 +64,7 @@ func presignTestRequest(t *testing.T, location string, expires int64) *http.Requ
 
 // presignWithQueryPayloadHash signs req as a presigned request whose payload
 // hash is carried by the X-Amz-Content-Sha256 query parameter. minio-go's
-// signer only ever takes the hash from the header, so the fixture is built
+// signer only ever takes the hash from the header, so this request is built
 // with the helpers the verification itself uses.
 func presignWithQueryPayloadHash(t *testing.T, req *http.Request, hashedPayload string) *http.Request {
 	t.Helper()
@@ -116,7 +120,7 @@ func TestDoesPresignedSignatureV4Match(t *testing.T) {
 	t.Run("valid presigned request", func(t *testing.T) {
 		t.Parallel()
 		req := presignTestRequest(t, "us-east-1", 3600)
-		m := presignTestMiddleware()
+		m := presignTestMiddleware(t)
 
 		got, _, err := m.doesPresignedSignatureV4Match(req)
 		require.NoError(t, err)
@@ -128,7 +132,7 @@ func TestDoesPresignedSignatureV4Match(t *testing.T) {
 		// Ceph RGW clients commonly presign with the zonegroup name
 		// (e.g. "default") instead of an AWS region.
 		req := presignTestRequest(t, "default", 3600)
-		m := presignTestMiddleware()
+		m := presignTestMiddleware(t)
 
 		got, _, err := m.doesPresignedSignatureV4Match(req)
 		require.NoError(t, err)
@@ -140,7 +144,7 @@ func TestDoesPresignedSignatureV4Match(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/bucket-test/object.png?response-content-disposition=attachment", nil)
 		req.Host = "s3.example.com:9669"
 		req = signer.PreSignV4(*req, presignTestAccessKey, presignTestSecretKey, "", "us-east-1", 3600)
-		m := presignTestMiddleware()
+		m := presignTestMiddleware(t)
 
 		got, _, err := m.doesPresignedSignatureV4Match(req)
 		require.NoError(t, err)
@@ -152,7 +156,7 @@ func TestDoesPresignedSignatureV4Match(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/bucket-test/object.png", nil)
 		req.Host = "s3.example.com:9669"
 		req = signer.PreSignV4(*req, presignTestAccessKey, "wrong-secret-key", "", "us-east-1", 3600)
-		m := presignTestMiddleware()
+		m := presignTestMiddleware(t)
 
 		_, _, err := m.doesPresignedSignatureV4Match(req)
 		var s3Err mclient.ErrorResponse
@@ -165,7 +169,7 @@ func TestDoesPresignedSignatureV4Match(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/bucket-test/object.png", nil)
 		req.Host = "s3.example.com:9669"
 		req = signer.PreSignV4(*req, "unknown-access-key", presignTestSecretKey, "", "us-east-1", 3600)
-		m := presignTestMiddleware()
+		m := presignTestMiddleware(t)
 
 		_, _, err := m.doesPresignedSignatureV4Match(req)
 		var s3Err mclient.ErrorResponse
@@ -181,7 +185,7 @@ func TestDoesPresignedSignatureV4Match(t *testing.T) {
 		query := req.URL.Query()
 		query.Set(s3.AmzDate, time.Now().UTC().Add(-2*time.Hour).Format("20060102T150405Z"))
 		req.URL.RawQuery = query.Encode()
-		m := presignTestMiddleware()
+		m := presignTestMiddleware(t)
 
 		_, _, err := m.doesPresignedSignatureV4Match(req)
 		var s3Err mclient.ErrorResponse
@@ -196,7 +200,7 @@ func TestDoesPresignedSignatureV4Match(t *testing.T) {
 		query := req.URL.Query()
 		query.Set(s3.AmzDate, time.Now().UTC().Add(2*time.Hour).Format("20060102T150405Z"))
 		req.URL.RawQuery = query.Encode()
-		m := presignTestMiddleware()
+		m := presignTestMiddleware(t)
 
 		_, _, err := m.doesPresignedSignatureV4Match(req)
 		var s3Err mclient.ErrorResponse
@@ -208,7 +212,7 @@ func TestDoesPresignedSignatureV4Match(t *testing.T) {
 	t.Run("expires out of bounds", func(t *testing.T) {
 		t.Parallel()
 		req := presignTestRequest(t, "us-east-1", 700000) // > 7 days
-		m := presignTestMiddleware()
+		m := presignTestMiddleware(t)
 
 		_, _, err := m.doesPresignedSignatureV4Match(req)
 		var s3Err mclient.ErrorResponse
@@ -223,7 +227,7 @@ func TestIsReqAuthenticatedPresigned(t *testing.T) {
 	t.Run("dispatches presigned request", func(t *testing.T) {
 		t.Parallel()
 		req := presignTestRequest(t, "us-east-1", 3600)
-		m := presignTestMiddleware()
+		m := presignTestMiddleware(t)
 
 		got, hashedPayload, err := m.isReqAuthenticated(req)
 		require.NoError(t, err)
@@ -235,7 +239,7 @@ func TestIsReqAuthenticatedPresigned(t *testing.T) {
 		t.Parallel()
 		req := httptest.NewRequest(http.MethodGet, "/bucket-test/object.png", nil)
 		req.Host = "s3.example.com:9669"
-		m := presignTestMiddleware()
+		m := presignTestMiddleware(t)
 
 		_, _, err := m.isReqAuthenticated(req)
 		var s3Err mclient.ErrorResponse
@@ -250,7 +254,7 @@ func TestWrapStripsPresignParams(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/bucket-test/object.png?response-content-disposition=attachment", nil)
 	req.Host = "s3.example.com:9669"
 	req = signer.PreSignV4(*req, presignTestAccessKey, presignTestSecretKey, "", "us-east-1", 3600)
-	m := presignTestMiddleware()
+	m := presignTestMiddleware(t)
 
 	var forwarded *http.Request
 	next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -262,8 +266,12 @@ func TestWrapStripsPresignParams(t *testing.T) {
 	require.NotNil(t, forwarded, "request should have been forwarded to the next handler")
 	query := forwarded.URL.Query()
 	for _, param := range []string{
-		s3.AmzAlgorithm, s3.AmzCredential, s3.AmzDate, s3.AmzExpires,
-		s3.AmzSignedHeaders, s3.AmzSignature,
+		s3.AmzAlgorithm,
+		s3.AmzCredential,
+		s3.AmzDate,
+		s3.AmzExpires,
+		s3.AmzSignedHeaders,
+		s3.AmzSignature,
 	} {
 		require.NotContains(t, query, param)
 	}
@@ -274,13 +282,7 @@ func TestWrapStripsPresignParams(t *testing.T) {
 func TestWrapSetsVerifiedPayloadHash(t *testing.T) {
 	t.Parallel()
 
-	const payloadHash = "b1a4cf30d3f2b0b1b0dbbfd8bdd44b0d9dd8a6dbb45d69f7ec9ee3d5f6ea1b16"
-
-	tests := []struct {
-		name    string
-		request func(*testing.T) *http.Request
-		want    string
-	}{
+	tests := []signedPayloadCase{
 		{
 			name: "presigned without payload checksum",
 			request: func(t *testing.T) *http.Request {
@@ -291,21 +293,24 @@ func TestWrapSetsVerifiedPayloadHash(t *testing.T) {
 		{
 			name: "presigned with payload checksum in query",
 			request: func(t *testing.T) *http.Request {
-				req := httptest.NewRequest(http.MethodPut, "/bucket-test/object.png?"+s3.AmzContentSha256+"="+payloadHash, nil)
+				req := httptest.NewRequest(http.MethodPut, "/bucket-test/object.png", nil)
+				query := req.URL.Query()
+				query.Set(s3.AmzContentSha256, presignPayloadHash)
+				req.URL.RawQuery = query.Encode()
 				req.Host = "s3.example.com:9669"
-				return presignWithQueryPayloadHash(t, req, payloadHash)
+				return presignWithQueryPayloadHash(t, req, presignPayloadHash)
 			},
-			want: payloadHash,
+			want: presignPayloadHash,
 		},
 		{
 			name: "presigned with payload checksum in header",
 			request: func(t *testing.T) *http.Request {
 				req := httptest.NewRequest(http.MethodPut, "/bucket-test/object.png", nil)
 				req.Host = "s3.example.com:9669"
-				req.Header.Set(s3.AmzContentSha256, payloadHash)
+				req.Header.Set(s3.AmzContentSha256, presignPayloadHash)
 				return signer.PreSignV4(*req, presignTestAccessKey, presignTestSecretKey, "", "us-east-1", 3600)
 			},
-			want: payloadHash,
+			want: presignPayloadHash,
 		},
 		{
 			// the storage must verify the payload against the hash the proxy
@@ -323,10 +328,10 @@ func TestWrapSetsVerifiedPayloadHash(t *testing.T) {
 			request: func(t *testing.T) *http.Request {
 				req := httptest.NewRequest(http.MethodPut, "/bucket-test/object.png", nil)
 				req.Host = "s3.example.com:9669"
-				req.Header.Set(s3.AmzContentSha256, payloadHash)
+				req.Header.Set(s3.AmzContentSha256, presignPayloadHash)
 				return signer.SignV4(*req, presignTestAccessKey, presignTestSecretKey, "", "us-east-1")
 			},
-			want: payloadHash,
+			want: presignPayloadHash,
 		},
 	}
 
@@ -340,7 +345,7 @@ func TestWrapSetsVerifiedPayloadHash(t *testing.T) {
 				forwarded = req
 			})
 			rec := httptest.NewRecorder()
-			presignTestMiddleware().Wrap(next).ServeHTTP(rec, tc.request(t))
+			presignTestMiddleware(t).Wrap(next).ServeHTTP(rec, tc.request(t))
 
 			r.NotNil(forwarded, "request should have been forwarded to the next handler")
 			r.Equal(tc.want, forwarded.Header.Get(s3.AmzContentSha256))

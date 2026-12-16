@@ -3,8 +3,9 @@ package env
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"os"
+	"io"
+	"path"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,370 +20,386 @@ import (
 	"github.com/minio/madmin-go/v4"
 	"github.com/minio/minio-go/v7"
 	mcredentials "github.com/minio/minio-go/v7/pkg/credentials"
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/suite"
 )
 
 const (
-	CMultipartContentType = "application/octet-stream"
+	vaultExampleKey      = "example"
+	vaultExamplePolicy   = "example-reader-writer"
+	vaultCreateOnly      = 0
+	redisTestTTL         = time.Minute
+	vaultTestComponent   = "vault"
+	openBaoTestComponent = "openbao"
 
-	CKeystoneURLTemplate = "http://%s:%d/v3"
+	binaryContentType = "application/octet-stream"
 
-	CMinioReadWritePolicy = "readwrite"
-	CMinioTestUsername    = "miniotest"
-	CMinioTestPassword    = "miniotest"
-	CMinioTestBucketName  = "test"
-	CMinioTestFileName    = "test.txt"
+	minioReadWritePolicy = "readwrite"
+	minioTestUsername    = "miniotest"
+	minioTestPassword    = "miniotest"
+	s3TestBucketName     = "test"
+	s3TestObjectName     = "test.txt"
 
-	CKeystoneTestProjectName    = "demo"
-	CKeystoneTestUsername       = "demo"
-	CKeystoneTestPassword       = "demo"
-	CKeystoneTestEC2AccessToken = "a7f1e798b7c2417cba4a02de97dc3cdc"
-	CKeystoneTestEC2SecretToken = "18f4f6761ada4e3795fa5273c30349b9"
-	CKeystoneEC2CredentialsType = "ec2"
+	keystoneTestProjectName    = "demo"
+	keystoneTestUsername       = "demo"
+	keystoneTestPassword       = "demo"
+	keystoneTestEC2AccessToken = "a7f1e798b7c2417cba4a02de97dc3cdc"
+	keystoneTestEC2SecretToken = "18f4f6761ada4e3795fa5273c30349b9"
+	keystoneEC2CredentialsType = "ec2"
 
-	CSwiftTestContainerName = "test"
-	CSwiftTestFileName      = "test.txt"
+	swiftTestContainerName = "test"
+	swiftTestObjectName    = "test.txt"
 
-	CKeystoneTestComponentKey  = "keystone"
-	CRedisTestComponentKey     = "redis"
-	CMinioTestComponentKey     = "minio"
-	CSwiftTestComponentKey     = "swift"
-	CCephTestComponentKey      = "ceph"
-	CGarageTestComponentKey    = "garage"
-	CSeaweedFSTestComponentKey = "seaweedfs"
+	keystoneTestComponentKey  = "keystone"
+	redisTestComponentKey     = "redis"
+	minioTestComponentKey     = "minio"
+	swiftTestComponentKey     = "swift"
+	cephTestComponentKey      = "ceph"
+	garageTestComponentKey    = "garage"
+	seaweedFSTestComponentKey = "seaweedfs"
 
-	CRedisTestKey   = "redistestkey"
-	CRedisTestValue = "redistestval"
+	redisTestKey   = "redistestkey"
+	redisTestValue = "redistestval"
 )
 
-var (
-	suiteCtx context.Context
-	suiteEnv *TestEnvironment
-)
+type keystoneEC2Credentials struct {
+	Access string `json:"access"`
+	Secret string `json:"secret"`
+}
 
-type KeystoneEC2Credentials struct {
-	Access string `json:"access,omitempty"`
-	Secret string `json:"secret,omitempty"`
+type exampleSecret struct {
+	Value string `json:"value"`
+}
+
+type vaultWriteOptions struct {
+	CheckAndSet int `json:"cas"`
+}
+
+type vaultExampleWrite struct {
+	Data    exampleSecret     `json:"data"`
+	Options vaultWriteOptions `json:"options"`
+}
+
+type environmentSuite struct {
+	suite.Suite
+	env *TestEnvironment
 }
 
 func TestEnv(t *testing.T) {
-	RegisterFailHandler(Fail)
-	// This test is provided as guide on testcontainers environment usage,
-	// therefore its execution is skipped.
-	t.Skip()
-	RunSpecs(t, "Test Env Suite")
+	t.Skip("Example of provisioning and using test containers")
+	suite.Run(t, new(environmentSuite))
 }
 
-var _ = BeforeSuite(func() {
-	suiteCtx = context.Background()
+func (s *environmentSuite) SetupSuite() {
+	t := s.T()
+	r := s.Require()
+
+	t.Log("Starting the storage services and credential providers")
+	environmentCtx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	t.Cleanup(cancel)
 
 	componentConfig := map[string]ComponentCreationConfig{
-		CMinioTestComponentKey:     AsMinio(WithDisabledSTDErrLog(), WithDisabledSTDOutLog()), // Example:Disable all logs for minio component
-		CKeystoneTestComponentKey:  AsKeystone(),
-		CRedisTestComponentKey:     AsRedis(WithDisabledSTDOutLog()), // Example:Disable stdout logs for redis component
-		CSwiftTestComponentKey:     AsSwift(CKeystoneTestComponentKey),
-		CCephTestComponentKey:      AsCeph(WithKeystone(CKeystoneTestComponentKey)),
-		CGarageTestComponentKey:    AsGarage(),
-		CSeaweedFSTestComponentKey: AsSeaweedFS(),
+		vaultTestComponent:        AsVault(WithDisabledSTDOutLog(), WithDisabledSTDErrLog()),
+		openBaoTestComponent:      AsOpenBao(WithDisabledSTDOutLog(), WithDisabledSTDErrLog()),
+		minioTestComponentKey:     AsMinio(WithDisabledSTDErrLog(), WithDisabledSTDOutLog()),
+		keystoneTestComponentKey:  AsKeystone(),
+		redisTestComponentKey:     AsRedis(WithDisabledSTDOutLog()),
+		swiftTestComponentKey:     AsSwift(keystoneTestComponentKey),
+		cephTestComponentKey:      AsCeph(WithKeystone(keystoneTestComponentKey)),
+		garageTestComponentKey:    AsGarage(),
+		seaweedFSTestComponentKey: AsSeaweedFS(),
 	}
-	testEnv, err := NewTestEnvironment(suiteCtx, componentConfig)
-	Expect(err).NotTo(HaveOccurred())
-	suiteEnv = testEnv
 
-	// Create minio user and allow read writes to it
-	minioAccessConfig, err := suiteEnv.GetMinioAccessConfig(CMinioTestComponentKey)
-	Expect(err).NotTo(HaveOccurred())
+	testEnv, err := NewTestEnvironment(environmentCtx, componentConfig)
+	r.NoError(err)
 
-	minioS3Endpoint := fmt.Sprintf("%s:%d", minioAccessConfig.Host.Local, minioAccessConfig.S3Port.Forwarded)
+	s.env = testEnv
+	t.Cleanup(func() {
+		t.Log("Stopping the test environment")
+		r.NoError(testEnv.Terminate(environmentCtx))
+	})
+
+	s.createMinioUser()
+	s.createKeystoneUser()
+}
+
+// Use admin access only for provisioning. The upload runs under the new account.
+func (s *environmentSuite) createMinioUser() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	t.Log("Creating a MinIO user with read and write access")
+	minioAccessConfig, err := s.env.GetMinioAccessConfig(minioTestComponentKey)
+	r.NoError(err)
+
+	minioS3Endpoint := minioAccessConfig.Host.LocalAddress(minioAccessConfig.S3Port)
 	adminClient, err := madmin.NewWithOptions(minioS3Endpoint, &madmin.Options{
 		Creds:  mcredentials.NewStaticV4(minioAccessConfig.User, minioAccessConfig.Password, ""),
 		Secure: false,
 	})
-	Expect(err).NotTo(HaveOccurred())
+	r.NoError(err)
 
-	err = adminClient.AddUser(suiteCtx, CMinioTestUsername, CMinioTestPassword)
-	Expect(err).NotTo(HaveOccurred())
+	err = adminClient.AddUser(ctx, minioTestUsername, minioTestPassword)
+	r.NoError(err)
 
-	_, err = adminClient.AttachPolicy(suiteCtx, madmin.PolicyAssociationReq{
-		Policies: []string{CMinioReadWritePolicy},
-		User:     CMinioTestUsername,
+	_, err = adminClient.AttachPolicy(ctx, madmin.PolicyAssociationReq{
+		Policies: []string{minioReadWritePolicy},
+		User:     minioTestUsername,
 	})
-	Expect(err).NotTo(HaveOccurred())
+	r.NoError(err)
+}
 
-	// Create keystone user and allow it to interact with swift and keystone
-	keystoneAccessConfig, err := suiteEnv.GetKeystoneAccessConfig(CKeystoneTestComponentKey)
-	Expect(err).NotTo(HaveOccurred())
+// One Keystone identity must work for both Swift requests and Ceph's S3 API.
+func (s *environmentSuite) createKeystoneUser() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
 
-	swiftAccessConfig, err := suiteEnv.GetSwiftAccessConfig(CSwiftTestComponentKey)
-	Expect(err).NotTo(HaveOccurred())
+	t.Log("Granting the Keystone user access to Swift and Ceph")
+	keystoneAccessConfig, err := s.env.GetKeystoneAccessConfig(keystoneTestComponentKey)
+	r.NoError(err)
 
-	cephAccessConfig, err := suiteEnv.GetCephAccessConfig(CCephTestComponentKey)
-	Expect(err).NotTo(HaveOccurred())
+	swiftAccessConfig, err := s.env.GetSwiftAccessConfig(swiftTestComponentKey)
+	r.NoError(err)
 
-	providerClient, err := openstack.AuthenticatedClient(suiteCtx, gophercloud.AuthOptions{
-		IdentityEndpoint: fmt.Sprintf(CKeystoneURLTemplate, keystoneAccessConfig.Host.Local, keystoneAccessConfig.ExternalPort.Forwarded),
+	cephAccessConfig, err := s.env.GetCephAccessConfig(cephTestComponentKey)
+	r.NoError(err)
+
+	providerClient, err := openstack.AuthenticatedClient(ctx, gophercloud.AuthOptions{
+		IdentityEndpoint: keystoneIdentityEndpoint(keystoneAccessConfig.Host.Local, keystoneAccessConfig.ExternalPort.Forwarded),
 		Username:         keystoneAccessConfig.User,
 		Password:         keystoneAccessConfig.Password,
 		DomainName:       keystoneAccessConfig.DefaultDomain.Name,
 		TenantName:       keystoneAccessConfig.TenantName,
 	})
-	Expect(err).NotTo(HaveOccurred())
+	r.NoError(err)
 
 	identityClient, err := openstack.NewIdentityV3(providerClient, gophercloud.EndpointOpts{})
-	Expect(err).NotTo(HaveOccurred())
+	r.NoError(err)
 
-	newProject, err := projects.Create(suiteCtx, identityClient, projects.CreateOpts{
+	newProject, err := projects.Create(ctx, identityClient, projects.CreateOpts{
 		DomainID: keystoneAccessConfig.DefaultDomain.ID,
-		Name:     CKeystoneTestProjectName,
+		Name:     keystoneTestProjectName,
 	}).Extract()
-	Expect(err).NotTo(HaveOccurred())
+	r.NoError(err)
 
-	newUser, err := users.Create(suiteCtx, identityClient, users.CreateOpts{
-		Name:     CKeystoneTestUsername,
-		Password: CKeystoneTestPassword,
+	newUser, err := users.Create(ctx, identityClient, users.CreateOpts{
+		Name:     keystoneTestUsername,
+		Password: keystoneTestPassword,
 		DomainID: keystoneAccessConfig.DefaultDomain.ID,
 	}).Extract()
-	Expect(err).NotTo(HaveOccurred())
+	r.NoError(err)
 
-	err = roles.Assign(suiteCtx, identityClient, swiftAccessConfig.Keystone.OperatorRole.ID, roles.AssignOpts{
+	err = roles.Assign(ctx, identityClient, swiftAccessConfig.Keystone.OperatorRole.ID, roles.AssignOpts{
 		UserID:    newUser.ID,
 		ProjectID: newProject.ID,
 	}).ExtractErr()
-	Expect(err).NotTo(HaveOccurred())
+	r.NoError(err)
 
-	err = roles.Assign(suiteCtx, identityClient, cephAccessConfig.Keystone.OperatorRole.ID, roles.AssignOpts{
+	err = roles.Assign(ctx, identityClient, cephAccessConfig.Keystone.OperatorRole.ID, roles.AssignOpts{
 		UserID:    newUser.ID,
 		ProjectID: newProject.ID,
 	}).ExtractErr()
-	Expect(err).NotTo(HaveOccurred())
+	r.NoError(err)
 
-	ec2Creds := KeystoneEC2Credentials{
-		Access: CKeystoneTestEC2AccessToken,
-		Secret: CKeystoneTestEC2SecretToken,
+	ec2Creds := keystoneEC2Credentials{
+		Access: keystoneTestEC2AccessToken,
+		Secret: keystoneTestEC2SecretToken,
 	}
 
 	serializedEC2Creds, err := json.Marshal(ec2Creds)
-	Expect(err).NotTo(HaveOccurred())
+	r.NoError(err)
 
-	_, err = kcredentials.Create(suiteCtx, identityClient, kcredentials.CreateOpts{
+	_, err = kcredentials.Create(ctx, identityClient, kcredentials.CreateOpts{
 		ProjectID: newProject.ID,
 		UserID:    newUser.ID,
-		Type:      CKeystoneEC2CredentialsType,
+		Type:      keystoneEC2CredentialsType,
 		Blob:      string(serializedEC2Creds),
 	}).Extract()
-	Expect(err).NotTo(HaveOccurred())
-})
+	r.NoError(err)
+}
 
-var _ = AfterSuite(func() {
-	if suiteEnv == nil {
-		return
+func (s *environmentSuite) TestMinioUpload() {
+	r := s.Require()
+	cfg, err := s.env.GetMinioAccessConfig(minioTestComponentKey)
+	r.NoError(err)
+
+	endpoint := cfg.Host.LocalAddress(cfg.S3Port)
+	s.uploadS3(endpoint, minioTestUsername, minioTestPassword, "")
+}
+
+// Ceph exposes both APIs for the same project. Exercise the EC2 key and the Keystone login separately.
+func (s *environmentSuite) TestCephWithKeystone() {
+	r := s.Require()
+	cfg, err := s.env.GetCephAccessConfig(cephTestComponentKey)
+	r.NoError(err)
+
+	endpoint := cfg.Host.LocalAddress(cfg.Port)
+	s.uploadS3(endpoint, keystoneTestEC2AccessToken, keystoneTestEC2SecretToken, "")
+	s.uploadSwift(CKeystoneCephEndpointName)
+}
+
+func (s *environmentSuite) TestSwiftWithKeystone() {
+	s.uploadSwift(CKeystoneSwiftEndpointName)
+}
+
+func (s *environmentSuite) TestGarageUpload() {
+	r := s.Require()
+	cfg, err := s.env.GetGarageAccessConfig(garageTestComponentKey)
+	r.NoError(err)
+
+	endpoint := cfg.Host.LocalAddress(cfg.S3Port)
+	s.uploadS3(endpoint, cfg.AccessToken, cfg.SecretToken, cfg.Region)
+}
+
+func (s *environmentSuite) TestSeaweedFSUpload() {
+	r := s.Require()
+	cfg, err := s.env.GetSeaweedFSAccessConfig(seaweedFSTestComponentKey)
+	r.NoError(err)
+
+	endpoint := cfg.Host.LocalAddress(cfg.S3Port)
+	s.uploadS3(endpoint, cfg.AccessToken, cfg.SecretToken, "")
+}
+
+func (s *environmentSuite) uploadS3(endpoint, user, password, region string) {
+	s.T().Helper()
+	r := s.Require()
+	ctx := s.T().Context()
+
+	client, err := minio.New(endpoint, &minio.Options{
+		Creds:  mcredentials.NewStaticV4(user, password, ""),
+		Region: region,
+		Secure: false,
+	})
+	r.NoError(err)
+
+	s.T().Logf("Creating an S3 bucket and uploading an object through %s", endpoint)
+	r.NoError(client.MakeBucket(ctx, s3TestBucketName, minio.MakeBucketOptions{}))
+
+	data := strings.NewReader(proxyServerConf)
+	_, err = client.PutObject(ctx, s3TestBucketName, s3TestObjectName, data, data.Size(), minio.PutObjectOptions{})
+	r.NoError(err)
+
+	s.T().Log("Reading the object through the same S3 account")
+	object, err := client.GetObject(ctx, s3TestBucketName, s3TestObjectName, minio.GetObjectOptions{})
+	r.NoError(err)
+	s.T().Cleanup(func() { r.NoError(object.Close()) })
+
+	content, err := io.ReadAll(object)
+	r.NoError(err)
+	r.Equal(proxyServerConf, string(content))
+}
+
+func (s *environmentSuite) uploadSwift(endpointName string) {
+	s.T().Helper()
+	r := s.Require()
+	ctx := s.T().Context()
+
+	cfg, err := s.env.GetKeystoneAccessConfig(keystoneTestComponentKey)
+	r.NoError(err)
+
+	provider, err := openstack.AuthenticatedClient(ctx, gophercloud.AuthOptions{
+		IdentityEndpoint: keystoneIdentityEndpoint(cfg.Host.Local, cfg.ExternalPort.Forwarded),
+		Username:         keystoneTestUsername,
+		Password:         keystoneTestPassword,
+		TenantName:       keystoneTestProjectName,
+		DomainName:       cfg.DefaultDomain.Name,
+	})
+	r.NoError(err)
+
+	client, err := openstack.NewObjectStorageV1(provider, gophercloud.EndpointOpts{
+		Type:         CKeystoneObjectStoreServiceType,
+		Name:         endpointName,
+		Availability: gophercloud.AvailabilityPublic,
+	})
+	r.NoError(err)
+
+	s.T().Logf("Creating a Swift container and uploading an object through %s", endpointName)
+	_, err = containers.Create(ctx, client, swiftTestContainerName, containers.CreateOpts{}).Extract()
+	r.NoError(err)
+
+	data := strings.NewReader(proxyServerConf)
+	_, err = objects.Create(ctx, client, swiftTestContainerName, swiftTestObjectName, objects.CreateOpts{
+		Content:       data,
+		ContentLength: data.Size(),
+		ContentType:   binaryContentType,
+	}).Extract()
+	r.NoError(err)
+
+	s.T().Log("Reading the object with the Keystone user's credentials")
+	download := objects.Download(ctx, client, swiftTestContainerName, swiftTestObjectName, objects.DownloadOpts{})
+	content, err := download.ExtractContent()
+	r.NoError(err)
+	r.Equal(proxyServerConf, string(content))
+}
+
+func (s *environmentSuite) TestRedis() {
+	r := s.Require()
+	ctx := s.T().Context()
+
+	cfg, err := s.env.GetRedisAccessConfig(redisTestComponentKey)
+	r.NoError(err)
+
+	client := redis.NewClient(&redis.Options{
+		Addr:     cfg.Host.LocalAddress(cfg.Port),
+		Password: cfg.Password,
+	})
+	s.T().Cleanup(func() { r.NoError(client.Close()) })
+
+	s.T().Log("Writing and reading a Redis key using the provisioned password")
+	r.NoError(client.Set(ctx, redisTestKey, redisTestValue, redisTestTTL).Err())
+	value, err := client.Get(ctx, redisTestKey).Result()
+	r.NoError(err)
+	r.Equal(redisTestValue, value)
+}
+
+// Only the administrator grants access. Both data operations use the scoped token.
+func (s *environmentSuite) TestVaultKV() {
+	for _, name := range []string{
+		vaultTestComponent,
+		openBaoTestComponent,
+	} {
+		s.Run(name, func() {
+			t := s.T()
+			r := s.Require()
+			ctx := t.Context()
+
+			t.Log("Granting a new token permission to create and read one key")
+			cfg, err := s.env.GetVaultAccessConfig(name)
+			r.NoError(err)
+			r.NotEmpty(cfg.CAPEM)
+
+			admin, err := cfg.Client(cfg.RootToken)
+			r.NoError(err)
+
+			key := path.Join(CVaultMount, "data", vaultExampleKey)
+			policy := VaultPolicy{Name: vaultExamplePolicy}
+			policy.Grant(key, "create", "read")
+			token, err := policy.CreateToken(ctx, admin)
+			r.NoError(err)
+
+			client, err := cfg.Client(token)
+			r.NoError(err)
+
+			t.Log("Creating the first version without overwriting existing data")
+			// KVv2.Put only accepts dynamic fields. The SDK's byte API accepts the typed record.
+			request := vaultExampleWrite{
+				Data:    exampleSecret{Value: name},
+				Options: vaultWriteOptions{CheckAndSet: vaultCreateOnly},
+			}
+			data, err := json.Marshal(request)
+			r.NoError(err)
+
+			_, err = client.Logical().WriteBytesWithContext(ctx, key, data)
+			r.NoError(err)
+
+			t.Log("Checking that the scoped token reads the same version and fields")
+			current, err := client.KVv2(CVaultMount).Get(ctx, vaultExampleKey)
+			r.NoError(err)
+			r.NotNil(current.VersionMetadata)
+			r.Equal(1, current.VersionMetadata.Version)
+			r.Equal(request.Data.Value, current.Data["value"])
+		})
 	}
-	err := suiteEnv.Terminate(suiteCtx)
-	Expect(err).NotTo(HaveOccurred())
-})
-
-var _ = Describe("Interacting with test components", func() {
-	It("Should allow to upload to minio", func() {
-		By("Creating minio client")
-		minioAccessConfig, err := suiteEnv.GetMinioAccessConfig(CMinioTestComponentKey)
-		Expect(err).NotTo(HaveOccurred())
-
-		minioS3Endpoint := fmt.Sprintf("%s:%d", minioAccessConfig.Host.Local, minioAccessConfig.S3Port.Forwarded)
-		s3Client, err := minio.New(minioS3Endpoint, &minio.Options{
-			Creds:  mcredentials.NewStaticV4(CMinioTestUsername, CMinioTestPassword, ""),
-			Secure: false,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Creating bucket")
-		err = s3Client.MakeBucket(suiteCtx, CMinioTestBucketName, minio.MakeBucketOptions{})
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Uploading file")
-		file, err := os.Open("proxy-server.conf")
-		Expect(err).NotTo(HaveOccurred())
-		defer file.Close()
-
-		fileStat, err := file.Stat()
-		Expect(err).NotTo(HaveOccurred())
-
-		_, err = s3Client.PutObject(suiteCtx, CMinioTestBucketName, CMinioTestFileName, file, fileStat.Size(), minio.PutObjectOptions{})
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	It("Should allow to upload to ceph with keystone credentials", func() {
-		By("Creating S3 client")
-		cephAccessConfig, err := suiteEnv.GetCephAccessConfig(CCephTestComponentKey)
-		Expect(err).NotTo(HaveOccurred())
-
-		endpoint := fmt.Sprintf("%s:%d", cephAccessConfig.Host.Local, cephAccessConfig.Port.Forwarded)
-		s3Client, err := minio.New(endpoint, &minio.Options{
-			Creds:  mcredentials.NewStaticV4(CKeystoneTestEC2AccessToken, CKeystoneTestEC2SecretToken, ""),
-			Secure: false,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Creating bucket")
-		err = s3Client.MakeBucket(suiteCtx, CMinioTestBucketName, minio.MakeBucketOptions{})
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Uploading file")
-		file, err := os.Open("proxy-server.conf")
-		Expect(err).NotTo(HaveOccurred())
-		defer file.Close()
-
-		fileStat, err := file.Stat()
-		Expect(err).NotTo(HaveOccurred())
-
-		_, err = s3Client.PutObject(suiteCtx, CMinioTestBucketName, CMinioTestFileName, file, fileStat.Size(), minio.PutObjectOptions{})
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Creating openstack clients")
-		keystoneAccessConfig, err := suiteEnv.GetKeystoneAccessConfig(CKeystoneTestComponentKey)
-		Expect(err).NotTo(HaveOccurred())
-
-		providerClient, err := openstack.AuthenticatedClient(suiteCtx, gophercloud.AuthOptions{
-			IdentityEndpoint: fmt.Sprintf(CKeystoneURLTemplate, keystoneAccessConfig.Host.Local, keystoneAccessConfig.ExternalPort.Forwarded),
-			Username:         CKeystoneTestUsername,
-			Password:         CKeystoneTestPassword,
-			TenantName:       CKeystoneTestProjectName,
-			DomainName:       keystoneAccessConfig.DefaultDomain.Name,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		swiftClient, err := openstack.NewObjectStorageV1(providerClient, gophercloud.EndpointOpts{
-			Type:         CKeystoneObjectStoreServiceType,
-			Name:         CKeystoneCephEndpointName,
-			Availability: gophercloud.AvailabilityPublic,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Creating object container")
-		_, err = containers.Create(suiteCtx, swiftClient, CSwiftTestContainerName, containers.CreateOpts{}).Extract()
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Uploading file")
-		_, err = objects.Create(suiteCtx, swiftClient, CSwiftTestContainerName, CSwiftTestFileName, objects.CreateOpts{
-			Content:       file,
-			ContentLength: fileStat.Size(),
-			ContentType:   CMultipartContentType,
-		}).Extract()
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	It("Should allow to upload to swift with keystone credentials", func() {
-		By("Creating openstack clients")
-		keystoneAccessConfig, err := suiteEnv.GetKeystoneAccessConfig(CKeystoneTestComponentKey)
-		Expect(err).NotTo(HaveOccurred())
-
-		providerClient, err := openstack.AuthenticatedClient(suiteCtx, gophercloud.AuthOptions{
-			IdentityEndpoint: fmt.Sprintf(CKeystoneURLTemplate, keystoneAccessConfig.Host.Local, keystoneAccessConfig.ExternalPort.Forwarded),
-			Username:         CKeystoneTestUsername,
-			Password:         CKeystoneTestPassword,
-			TenantName:       CKeystoneTestProjectName,
-			DomainName:       keystoneAccessConfig.DefaultDomain.Name,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		swiftClient, err := openstack.NewObjectStorageV1(providerClient, gophercloud.EndpointOpts{
-			Type:         CKeystoneObjectStoreServiceType,
-			Name:         CKeystoneSwiftEndpointName,
-			Availability: gophercloud.AvailabilityPublic,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Creating object container")
-		_, err = containers.Create(suiteCtx, swiftClient, CSwiftTestContainerName, containers.CreateOpts{}).Extract()
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Uploading file")
-		file, err := os.Open("proxy-server.conf")
-		Expect(err).NotTo(HaveOccurred())
-		defer file.Close()
-
-		fileStat, err := file.Stat()
-		Expect(err).NotTo(HaveOccurred())
-
-		_, err = objects.Create(suiteCtx, swiftClient, CSwiftTestContainerName, CSwiftTestFileName, objects.CreateOpts{
-			Content:       file,
-			ContentLength: fileStat.Size(),
-			ContentType:   CMultipartContentType,
-		}).Extract()
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	It("Should allow to upload to garage", func() {
-		By("Creating S3 client")
-		garageAccessConfig, err := suiteEnv.GetGarageAccessConfig(CGarageTestComponentKey)
-		Expect(err).NotTo(HaveOccurred())
-
-		endpoint := fmt.Sprintf("%s:%d", garageAccessConfig.Host.Local, garageAccessConfig.S3Port.Forwarded)
-		s3Client, err := minio.New(endpoint, &minio.Options{
-			Creds:  mcredentials.NewStaticV4(garageAccessConfig.AccessToken, garageAccessConfig.SecretToken, ""),
-			Region: garageAccessConfig.Region,
-			Secure: false,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Creating bucket")
-		err = s3Client.MakeBucket(suiteCtx, CMinioTestBucketName, minio.MakeBucketOptions{})
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Uploading file")
-		file, err := os.Open("proxy-server.conf")
-		Expect(err).NotTo(HaveOccurred())
-		defer file.Close()
-
-		fileStat, err := file.Stat()
-		Expect(err).NotTo(HaveOccurred())
-
-		_, err = s3Client.PutObject(suiteCtx, CMinioTestBucketName, CMinioTestFileName, file, fileStat.Size(), minio.PutObjectOptions{})
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	It("Should allow to upload to seaweedfs", func() {
-		By("Creating S3 client")
-		seaweedFSAccessConfig, err := suiteEnv.GetSeaweedFSAccessConfig(CSeaweedFSTestComponentKey)
-		Expect(err).NotTo(HaveOccurred())
-
-		endpoint := fmt.Sprintf("%s:%d", seaweedFSAccessConfig.Host.Local, seaweedFSAccessConfig.S3Port.Forwarded)
-		s3Client, err := minio.New(endpoint, &minio.Options{
-			Creds:  mcredentials.NewStaticV4(seaweedFSAccessConfig.AccessToken, seaweedFSAccessConfig.SecretToken, ""),
-			Secure: false,
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Creating bucket")
-		err = s3Client.MakeBucket(suiteCtx, CMinioTestBucketName, minio.MakeBucketOptions{})
-		Expect(err).NotTo(HaveOccurred())
-
-		By("Uploading file")
-		file, err := os.Open("proxy-server.conf")
-		Expect(err).NotTo(HaveOccurred())
-		defer file.Close()
-
-		fileStat, err := file.Stat()
-		Expect(err).NotTo(HaveOccurred())
-
-		_, err = s3Client.PutObject(suiteCtx, CMinioTestBucketName, CMinioTestFileName, file, fileStat.Size(), minio.PutObjectOptions{})
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	It("Should allow to put data to redis", func() {
-		By("Creating client")
-		redisAccessConfig, err := suiteEnv.GetRedisAccessConfig(CRedisTestComponentKey)
-		Expect(err).NotTo(HaveOccurred())
-
-		rdb := redis.NewClient(&redis.Options{
-			Addr:     fmt.Sprintf("%s:%d", redisAccessConfig.Host.Local, redisAccessConfig.Port.Forwarded),
-			Password: redisAccessConfig.Password,
-			DB:       0,
-		})
-
-		By("Putting key")
-		err = rdb.Set(suiteCtx, CRedisTestKey, CRedisTestValue, 1*time.Minute).Err()
-		Expect(err).NotTo(HaveOccurred())
-	})
-})
+}

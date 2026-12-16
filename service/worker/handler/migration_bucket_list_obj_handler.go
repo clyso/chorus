@@ -57,7 +57,7 @@ func (s *svc) HandleMigrationBucketListObj(ctx context.Context, t *asynq.Task) e
 
 	fromClient, err := s.clients.AsS3(ctx, p.ID.FromStorage(), p.ID.User())
 	if err != nil {
-		return fmt.Errorf("migration bucket list obj: unable to get %q s3 client: %w: %w", p.ID.FromStorage(), err, asynq.SkipRetry)
+		return fmt.Errorf("unable to get S3 client for storage %q while listing bucket objects: %w", p.ID.FromStorage(), applyS3ClientRetryPolicy(err))
 	}
 
 	migrationID := entity.NewMigrationObjectIDFromUniversalReplicationID(p.ID, p.Bucket, p.Prefix)
@@ -66,7 +66,11 @@ func (s *svc) HandleMigrationBucketListObj(ctx context.Context, t *asynq.Task) e
 		return fmt.Errorf("unable to get last listed object: %w", err)
 	}
 
-	objects := fromClient.S3().ListObjects(ctx, p.Bucket, mclient.ListObjectsOptions{StartAfter: lastObjName, Prefix: p.Prefix, Recursive: true})
+	objects := fromClient.S3().ListObjects(ctx, p.Bucket, mclient.ListObjectsOptions{
+		StartAfter: lastObjName,
+		Prefix:     p.Prefix,
+		Recursive:  true,
+	})
 	for object := range objects {
 		if object.Err != nil {
 			return fmt.Errorf("migration bucket list obj: list objects error %w", object.Err)

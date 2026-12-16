@@ -1,14 +1,18 @@
 package objstore
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"runtime"
 	"slices"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/argon2"
 
@@ -19,10 +23,25 @@ import (
 	"github.com/clyso/chorus/pkg/testutil"
 )
 
+const (
+	s3Stor                   = "s3storage"
+	swiftStor                = "swiftstorage"
+	legacyRedisPassword      = "superseretlongpassword"
+	legacySaltBytes          = "0123456789abcdef"
+	legacyRedisAlias         = "legacy_user"
+	credentialPollInterval   = 100 * time.Millisecond
+	credentialRefreshTimeout = 2 * credentialPollInterval
+	firstEncryptedTimeout    = 2 * time.Second
+	unknownStorage           = "unknownstorage"
+	s3A                      = "s3storagea"
+	s3B                      = "s3storageb"
+	swiftA                   = "swiftstoragea"
+	swiftB                   = "swiftstorageb"
+)
+
 func Test_credsSvc_Disabled(t *testing.T) {
 	r := require.New(t)
 	ctx := t.Context()
-	s3Stor, swiftStor := "s3storage", "swiftstorage"
 	conf := &Config{
 		Main: s3Stor,
 		Storages: map[string]Storage{
@@ -52,36 +71,36 @@ func Test_credsSvc_Disabled(t *testing.T) {
 		r.NoError(err)
 
 		// unknown storage
-		err = s.HasUser("unknownstorage", validUser)
-		r.Error(err)
+		err = s.HasUser(unknownStorage, validUser)
+		r.ErrorIs(err, dom.ErrInvalidArg)
 
 		// unknown user
 		err = s.HasUser(s3Stor, "unknownuser")
-		r.Error(err)
+		r.ErrorIs(err, dom.ErrInvalidArg)
 		err = s.HasUser(swiftStor, "unknownuser")
-		r.Error(err)
+		r.ErrorIs(err, dom.ErrInvalidArg)
 	})
 
 	t.Run("GetCreds", func(t *testing.T) {
 		r := require.New(t)
-		s3Creds, err := s.GetS3Credentials(s3Stor, validUser)
+		s3Creds, err := s.GetS3Credentials(ctx, s3Stor, validUser)
 		r.NoError(err)
 		r.NoError(s3Creds.Validate())
 
-		swiftCreds, err := s.GetSwiftCredentials(swiftStor, validUser)
+		swiftCreds, err := s.GetSwiftCredentials(ctx, swiftStor, validUser)
 		r.NoError(err)
 		r.NoError(swiftCreds.Validate())
 
 		// unknown storage
-		_, err = s.GetS3Credentials("unknownstorage", validUser)
+		_, err = s.GetS3Credentials(ctx, unknownStorage, validUser)
 		r.Error(err)
-		_, err = s.GetSwiftCredentials("unknownstorage", validUser)
+		_, err = s.GetSwiftCredentials(ctx, unknownStorage, validUser)
 		r.Error(err)
 
 		// unknown user
-		_, err = s.GetS3Credentials(s3Stor, "unknownuser")
+		_, err = s.GetS3Credentials(ctx, s3Stor, "unknownuser")
 		r.Error(err)
-		_, err = s.GetSwiftCredentials(swiftStor, "unknownuser")
+		_, err = s.GetSwiftCredentials(ctx, swiftStor, "unknownuser")
 		r.Error(err)
 	})
 
@@ -103,19 +122,19 @@ func Test_credsSvc_Disabled(t *testing.T) {
 		r := require.New(t)
 		creds := validS3.Credentials[validUser]
 
-		user, gotCreds, err := s.FindS3Credentials(s3Stor, creds.AccessKeyID)
+		user, gotCreds, err := s.FindS3Credentials(ctx, s3Stor, creds.AccessKeyID)
 		r.NoError(err)
 		r.EqualValues(creds, gotCreds)
 		r.Equal(validUser, user)
 
 		// unknown access key
-		_, _, err = s.FindS3Credentials(s3Stor, "unknown_access_key")
+		_, _, err = s.FindS3Credentials(ctx, s3Stor, "unknown_access_key")
 		r.Error(err)
 		// swift storage
-		_, _, err = s.FindS3Credentials(swiftStor, creds.AccessKeyID)
+		_, _, err = s.FindS3Credentials(ctx, swiftStor, creds.AccessKeyID)
 		r.Error(err)
 		// secret key match is not supported
-		_, _, err = s.FindS3Credentials(s3Stor, creds.SecretAccessKey)
+		_, _, err = s.FindS3Credentials(ctx, s3Stor, creds.SecretAccessKey)
 		r.Error(err)
 	})
 
@@ -127,7 +146,7 @@ func Test_credsSvc_Disabled(t *testing.T) {
 		r.EqualValues(expectedAddr, addr)
 
 		// unknown storage
-		_, err = s.GetS3Address("unknownstorage")
+		_, err = s.GetS3Address(unknownStorage)
 		r.Error(err)
 
 		//swift storage
@@ -142,7 +161,7 @@ func Test_credsSvc_Disabled(t *testing.T) {
 		expectedAddr := validSwift.StorageAddress
 		r.EqualValues(expectedAddr, addr)
 		// unknown storage
-		_, err = s.GetSwiftAddress("unknownstorage")
+		_, err = s.GetSwiftAddress(unknownStorage)
 		r.Error(err)
 		// s3 storage
 		_, err = s.GetSwiftAddress(s3Stor)
@@ -150,356 +169,245 @@ func Test_credsSvc_Disabled(t *testing.T) {
 	})
 }
 
+type credentialDistributionCase struct {
+	name              string
+	disableEncryption bool
+}
+
 func Test_credsSvc_Enabled(t *testing.T) {
-	var (
-		validS3Creds = s3.CredentialsV4{
-			AccessKeyID:     "dynamic_access_key",
-			SecretAccessKey: "dynamic_secret_key",
-		}
-		validSwiftCreds = swift.Credentials{
-			Username:   "dynamic_swift_user",
-			Password:   "dynamic_swift_password",
-			DomainName: "dynamic_domain",
-			TenantName: "dynamic_tenant",
-		}
-	)
-	c := testutil.SetupRedis(t)
-	s3Stor, swiftStor := "s3storage", "swiftstorage"
-	pollInterval := 100 * time.Millisecond
-	conf := &Config{
-		Main: s3Stor,
-		Storages: map[string]Storage{
-			s3Stor: {
-				CommonConfig: CommonConfig{Type: dom.S3},
-				S3:           &validS3,
-			},
-			swiftStor: {
-				CommonConfig: CommonConfig{Type: dom.Swift},
-				Swift:        &validSwift,
-			},
-		},
-		DynamicCredentials: DynamicCredentialsConfig{
-			Enabled:           true,
-			DisableEncryption: false,
-			MasterPassword:    "superseretlongpassword",
-			PollInterval:      pollInterval,
+	cases := []credentialDistributionCase{
+		{name: "encrypted"},
+		{
+			name:              "plaintext",
+			disableEncryption: true,
 		},
 	}
-	testEncryption := map[string]bool{
-		"encrypted": true,
-		"plaintext": false,
-	}
-	for name, enabled := range testEncryption {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			r := require.New(t)
 			ctx := t.Context()
-			r.NoError(c.FlushAll(ctx).Err())
-			conf.DynamicCredentials.DisableEncryption = !enabled
-			conf.DynamicCredentials.MasterPassword = "superseretlongpassword"
+			client := testutil.SetupRedis(t)
 
-			// create two instances to emlulate multiple replicas
-			svcA, err := NewCredsSvc(ctx, conf, c)
-			r.NoError(err)
-			conf.DynamicCredentials.DisableEncryption = !enabled
-			conf.DynamicCredentials.MasterPassword = "superseretlongpassword"
-			svcB, err := NewCredsSvc(ctx, conf, c)
-			r.NoError(err)
-
-			// veryfy existing creds from config
-			r.NoError(svcA.HasUser(s3Stor, validUser))
-			r.NoError(svcA.HasUser(swiftStor, validUser))
-			r.NoError(svcB.HasUser(s3Stor, validUser))
-			r.NoError(svcB.HasUser(swiftStor, validUser))
-
-			// unknown user should not exist
-			r.Error(svcA.HasUser(s3Stor, "unknownuser"))
-			r.Error(svcA.HasUser(swiftStor, "unknownuser"))
-			r.Error(svcB.HasUser(s3Stor, "unknownuser"))
-			r.Error(svcB.HasUser(swiftStor, "unknownuser"))
-
-			// unknown storage
-			r.Error(svcA.HasUser("unknownstorage", validUser))
-			r.Error(svcB.HasUser("unknownstorage", validUser))
-
-			newUser := "newuser"
-			r.NoError(validS3Creds.Validate())
-			r.NoError(validSwiftCreds.Validate())
-			// cannot set creds for unknown storage
-			r.Error(svcA.SetS3Credentials(ctx, "unknownstorage", newUser, validS3Creds))
-			r.Error(svcA.SetSwiftCredentials(ctx, "unknownstorage", newUser, validSwiftCreds))
-			r.Error(svcB.SetS3Credentials(ctx, "unknownstorage", newUser, validS3Creds))
-			r.Error(svcB.SetSwiftCredentials(ctx, "unknownstorage", newUser, validSwiftCreds))
-
-			// cannot set S3 creds on Swift storage and vice versa
-			r.Error(svcA.SetS3Credentials(ctx, swiftStor, newUser, validS3Creds))
-			r.Error(svcA.SetSwiftCredentials(ctx, s3Stor, newUser, validSwiftCreds))
-			r.Error(svcB.SetS3Credentials(ctx, swiftStor, newUser, validS3Creds))
-			r.Error(svcB.SetSwiftCredentials(ctx, s3Stor, newUser, validSwiftCreds))
-
-			// cannot update users from config
-			r.Error(svcA.SetS3Credentials(ctx, s3Stor, validUser, validS3Creds))
-			r.Error(svcA.SetSwiftCredentials(ctx, swiftStor, validUser, validSwiftCreds))
-			r.Error(svcB.SetS3Credentials(ctx, s3Stor, validUser, validS3Creds))
-			r.Error(svcB.SetSwiftCredentials(ctx, swiftStor, validUser, validSwiftCreds))
-
-			// cannot set invalid creds
-			r.Error(svcA.SetS3Credentials(ctx, s3Stor, newUser, s3.CredentialsV4{}))
-			r.Error(svcA.SetSwiftCredentials(ctx, swiftStor, newUser, swift.Credentials{}))
-			r.Error(svcB.SetS3Credentials(ctx, s3Stor, newUser, s3.CredentialsV4{}))
-			r.Error(svcB.SetSwiftCredentials(ctx, swiftStor, newUser, swift.Credentials{}))
-
-			// check that there are existing users from config
-			s3Users := svcA.ListUsers(s3Stor)
-			r.Len(s3Users, 1)
-			r.Contains(s3Users, validUser)
-			swiftUsers := svcA.ListUsers(swiftStor)
-			r.Len(swiftUsers, 1)
-			r.Contains(swiftUsers, validUser)
-			s3Users = svcB.ListUsers(s3Stor)
-			r.Len(s3Users, 1)
-			r.Contains(s3Users, validUser)
-			swiftUsers = svcB.ListUsers(swiftStor)
-			r.Len(swiftUsers, 1)
-			r.Contains(swiftUsers, validUser)
-			// check that HasUser returns ok for existing users
-			r.NoError(svcA.HasUser(s3Stor, validUser))
-			r.NoError(svcA.HasUser(swiftStor, validUser))
-			r.NoError(svcB.HasUser(s3Stor, validUser))
-			r.NoError(svcB.HasUser(swiftStor, validUser))
-			// check that HasUser returns error for new user
-			r.Error(svcA.HasUser(s3Stor, newUser))
-			r.Error(svcA.HasUser(swiftStor, newUser))
-			r.Error(svcB.HasUser(s3Stor, newUser))
-			r.Error(svcB.HasUser(swiftStor, newUser))
-
-			// set new S3 creds via svcA
-			newS3Creds := s3.CredentialsV4{
-				AccessKeyID:     "new_access_key",
-				SecretAccessKey: "new_secret_key",
+			config := &Config{
+				Main: s3Stor,
+				Storages: map[string]Storage{
+					s3Stor: {
+						CommonConfig: CommonConfig{Type: dom.S3},
+						S3:           &validS3,
+					},
+					swiftStor: {
+						CommonConfig: CommonConfig{Type: dom.Swift},
+						Swift:        &validSwift,
+					},
+				},
+				DynamicCredentials: DynamicCredentialsConfig{
+					Enabled:           true,
+					DisableEncryption: tc.disableEncryption,
+					MasterPassword:    legacyRedisPassword,
+					PollInterval:      credentialPollInterval,
+				},
 			}
-			r.NoError(svcA.SetS3Credentials(ctx, s3Stor, newUser, newS3Creds))
 
-			// get new S3 creds via svcA
-			r.Eventually(func() bool {
-				creds, err := svcA.GetS3Credentials(s3Stor, newUser)
-				if err != nil {
-					return false
-				}
-				return creds.AccessKeyID == newS3Creds.AccessKeyID && creds.SecretAccessKey == newS3Creds.SecretAccessKey
-			}, pollInterval*2, pollInterval/2)
+			t.Log("Starting two replicas with matching inline S3 and Swift users")
+			first, err := NewCredsSvc(ctx, config, client)
+			r.NoError(err)
+			second, err := NewCredsSvc(ctx, config, client)
+			r.NoError(err)
+			replicas := []CredsService{
+				first,
+				second,
+			}
 
-			// get new S3 creds via svcB
-			r.Eventually(func() bool {
-				creds, err := svcB.GetS3Credentials(s3Stor, newUser)
-				if err != nil {
-					return false
-				}
-				return creds.AccessKeyID == newS3Creds.AccessKeyID && creds.SecretAccessKey == newS3Creds.SecretAccessKey
-			}, pollInterval*2, pollInterval/2)
+			pair := s3.CredentialsV4{
+				AccessKeyID:     "dynamic_access_key",
+				SecretAccessKey: "dynamic_secret_key",
+			}
+			account := swift.Credentials{
+				Username:   "dynamic_swift_user",
+				Password:   "dynamic_swift_password",
+				DomainName: "dynamic_domain",
+				TenantName: "dynamic_tenant",
+			}
 
-			// check that new S3 creds cannot be accessed as Swift creds
-			_, err = svcA.GetSwiftCredentials(swiftStor, newUser)
-			r.Error(err)
-			_, err = svcB.GetSwiftCredentials(swiftStor, newUser)
-			r.Error(err)
-			_, err = svcA.GetSwiftCredentials(s3Stor, newUser)
-			r.Error(err)
-			_, err = svcB.GetSwiftCredentials(s3Stor, newUser)
-			r.Error(err)
-			// check that new creds cannot be accessed as S3 creds on Swift storage
-			_, err = svcA.GetS3Credentials(swiftStor, newUser)
-			r.Error(err)
-			_, err = svcB.GetS3Credentials(swiftStor, newUser)
-			r.Error(err)
-			// test HasUser for new user
-			r.NoError(svcA.HasUser(s3Stor, newUser))
-			r.NoError(svcB.HasUser(s3Stor, newUser))
-			r.Error(svcA.HasUser(swiftStor, newUser))
-			r.Error(svcB.HasUser(swiftStor, newUser))
-			// test ListUsers
-			s3UsersA := svcA.ListUsers(s3Stor)
-			r.Len(s3UsersA, 2)
-			r.Contains(s3UsersA, newUser)
-			s3UsersB := svcB.ListUsers(s3Stor)
-			r.Len(s3UsersB, 2)
-			r.Contains(s3UsersB, newUser)
-			swiftUsersA := svcA.ListUsers(swiftStor)
-			r.Len(swiftUsersA, 1)
-			r.NotContains(swiftUsersA, newUser)
-			swiftUsersB := svcB.ListUsers(swiftStor)
-			r.Len(swiftUsersB, 1)
-			r.NotContains(swiftUsersB, newUser)
-			// test find existing by access key
-			user, creds, err := svcA.FindS3Credentials(s3Stor, validS3.Credentials[validUser].AccessKeyID)
-			r.NoError(err)
-			r.Equal(validUser, user)
-			r.EqualValues(validS3.Credentials[validUser], creds)
-			user, creds, err = svcB.FindS3Credentials(s3Stor, validS3.Credentials[validUser].AccessKeyID)
-			r.NoError(err)
-			r.Equal(validUser, user)
-			r.EqualValues(validS3.Credentials[validUser], creds)
-			// test find new by access key
-			user, creds, err = svcA.FindS3Credentials(s3Stor, newS3Creds.AccessKeyID)
-			r.NoError(err)
-			r.Equal(newUser, user)
-			r.EqualValues(newS3Creds, creds)
-			user, creds, err = svcB.FindS3Credentials(s3Stor, newS3Creds.AccessKeyID)
-			r.NoError(err)
-			r.Equal(newUser, user)
-			r.EqualValues(newS3Creds, creds)
-			// test cannot find new by secret key
-			_, _, err = svcA.FindS3Credentials(s3Stor, newS3Creds.SecretAccessKey)
-			r.Error(err)
-			// test cannot find on Swift storage
-			_, _, err = svcA.FindS3Credentials(swiftStor, newS3Creds.AccessKeyID)
-			r.Error(err)
+			r.NoError(pair.Validate())
+			r.NoError(account.Validate())
+			for _, service := range replicas {
+				checkCredentialWriteRestrictions(t, service, pair, account)
+			}
 
-			// update new S3 creds via svcB
-			updatedS3Creds := s3.CredentialsV4{
+			t.Log("The first replica publishes an S3 user and immediately serves its own write")
+			r.NoError(first.SetS3Credentials(ctx, s3Stor, dynamicAlias, pair))
+			local, err := first.GetS3Credentials(ctx, s3Stor, dynamicAlias)
+			r.NoError(err)
+			r.Equal(pair, local)
+
+			// Only the first encrypted record requires the other replica to derive a key.
+			timeout := credentialRefreshTimeout
+			if !tc.disableEncryption {
+				timeout = firstEncryptedTimeout
+			}
+			r.EventuallyWithT(func(c *assert.CollectT) {
+				check := require.New(c)
+				remote, err := second.GetS3Credentials(ctx, s3Stor, dynamicAlias)
+				check.NoError(err)
+				check.Equal(pair, remote)
+			}, timeout, credentialPollInterval/2)
+
+			t.Log("Checking reverse lookup and storage isolation before adding a Swift account")
+			for _, service := range replicas {
+				checkS3OnlyAlias(t, service, pair)
+			}
+
+			t.Log("Rotating the S3 keys and adding a Swift account on the second replica")
+			updated := s3.CredentialsV4{
 				AccessKeyID:     "updated_access_key",
 				SecretAccessKey: "updated_secret_key",
 			}
-			r.NoError(svcB.SetS3Credentials(ctx, s3Stor, newUser, updatedS3Creds))
-			// add new Swift creds via svcB
-			newSwiftCreds := swift.Credentials{
-				Username:   "new_swift_user",
-				Password:   "new_swift_password",
-				DomainName: "new_domain",
-				TenantName: "new_tenant",
+			r.NoError(second.SetS3Credentials(ctx, s3Stor, dynamicAlias, updated))
+			r.NoError(second.SetSwiftCredentials(ctx, swiftStor, dynamicAlias, account))
+			checkCredentialDistribution(t, second, updated, account)
+
+			r.EventuallyWithT(func(c *assert.CollectT) {
+				check := require.New(c)
+				gotS3, err := first.GetS3Credentials(ctx, s3Stor, dynamicAlias)
+				check.NoError(err)
+				check.Equal(updated, gotS3)
+
+				gotSwift, err := first.GetSwiftCredentials(ctx, swiftStor, dynamicAlias)
+				check.NoError(err)
+				check.Equal(account, gotSwift)
+			}, credentialRefreshTimeout, credentialPollInterval/2)
+			checkCredentialDistribution(t, first, updated, account)
+
+			t.Log("Checking the stored payload independently of the in-memory credentials")
+			field := credsToRedisField(dom.S3, s3Stor, dynamicAlias)
+			raw, err := client.HGet(ctx, redisHashKey, field).Result()
+			r.NoError(err)
+			var stored s3.CredentialsV4
+			if !tc.disableEncryption {
+				r.Error(json.Unmarshal([]byte(raw), &stored))
 			}
-			r.NoError(svcB.SetSwiftCredentials(ctx, swiftStor, newUser, newSwiftCreds))
-
-			// get updated S3 creds via svcA
-			r.Eventually(func() bool {
-				creds, err := svcA.GetS3Credentials(s3Stor, newUser)
-				if err != nil {
-					return false
-				}
-				return creds.AccessKeyID == updatedS3Creds.AccessKeyID && creds.SecretAccessKey == updatedS3Creds.SecretAccessKey
-			}, pollInterval*2, pollInterval/2)
-
-			// get updated S3 creds via svcB
-			r.Eventually(func() bool {
-				creds, err := svcB.GetS3Credentials(s3Stor, newUser)
-				if err != nil {
-					return false
-				}
-				return creds.AccessKeyID == updatedS3Creds.AccessKeyID && creds.SecretAccessKey == updatedS3Creds.SecretAccessKey
-			}, pollInterval*2, pollInterval/2)
-
-			// get new Swift creds via svcA
-			r.Eventually(func() bool {
-				creds, err := svcA.GetSwiftCredentials(swiftStor, newUser)
-				if err != nil {
-					return false
-				}
-				return creds.Username == newSwiftCreds.Username && creds.Password == newSwiftCreds.Password &&
-					creds.DomainName == newSwiftCreds.DomainName && creds.TenantName == newSwiftCreds.TenantName
-			}, pollInterval*2, pollInterval/2)
-			// get new Swift creds via svcB
-			r.Eventually(func() bool {
-				creds, err := svcB.GetSwiftCredentials(swiftStor, newUser)
-				if err != nil {
-					return false
-				}
-				return creds.Username == newSwiftCreds.Username && creds.Password == newSwiftCreds.Password &&
-					creds.DomainName == newSwiftCreds.DomainName && creds.TenantName == newSwiftCreds.TenantName
-			}, pollInterval*2, pollInterval/2)
-
-			// validate that all credentilas from both services match with expected values
-			// users from config:
-			gotS3A, err := svcA.GetS3Credentials(s3Stor, validUser)
+			decoded, err := first.current.Load().encryption.decode(raw)
 			r.NoError(err)
-			r.EqualValues(validS3.Credentials[validUser], gotS3A, "svcA config s3 user match")
-			gotS3B, err := svcB.GetS3Credentials(s3Stor, validUser)
-			r.NoError(err)
-			r.EqualValues(validS3.Credentials[validUser], gotS3B, "svcB config s3 user match")
-			gotSwiftA, err := svcA.GetSwiftCredentials(swiftStor, validUser)
-			r.NoError(err)
-			r.EqualValues(validSwift.Credentials[validUser], gotSwiftA, "svcA config swift user match")
-			gotSwiftB, err := svcB.GetSwiftCredentials(swiftStor, validUser)
-			r.NoError(err)
-			r.EqualValues(validSwift.Credentials[validUser], gotSwiftB, "svcB config swift user match")
-
-			// updated s3 user:
-			gotNewS3A, err := svcA.GetS3Credentials(s3Stor, newUser)
-			r.NoError(err)
-			r.EqualValues(updatedS3Creds, gotNewS3A, "svcA updated s3 user match")
-			gotNewS3B, err := svcB.GetS3Credentials(s3Stor, newUser)
-			r.NoError(err)
-			r.EqualValues(updatedS3Creds, gotNewS3B, "svcB updated s3 user match")
-
-			// new swift user:
-			gotNewSwiftA, err := svcA.GetSwiftCredentials(swiftStor, newUser)
-			r.NoError(err)
-			r.EqualValues(newSwiftCreds, gotNewSwiftA, "svcA new swift user match")
-			gotNewSwiftB, err := svcB.GetSwiftCredentials(swiftStor, newUser)
-			r.NoError(err)
-			r.EqualValues(newSwiftCreds, gotNewSwiftB, "svcB new swift user match")
-
-			// verify HasUser for all users
-			r.NoError(svcA.HasUser(s3Stor, validUser))
-			r.NoError(svcA.HasUser(swiftStor, validUser))
-			r.NoError(svcA.HasUser(s3Stor, newUser))
-			r.NoError(svcA.HasUser(swiftStor, newUser))
-			r.NoError(svcB.HasUser(s3Stor, validUser))
-			r.NoError(svcB.HasUser(swiftStor, validUser))
-			r.NoError(svcB.HasUser(s3Stor, newUser))
-			r.NoError(svcB.HasUser(swiftStor, newUser))
-
-			// verify ListUsers for both services
-			s3UsersA = svcA.ListUsers(s3Stor)
-			r.Len(s3UsersA, 2)
-			r.Contains(s3UsersA, validUser)
-			r.Contains(s3UsersA, newUser)
-			swiftUsersA = svcA.ListUsers(swiftStor)
-			r.Len(swiftUsersA, 2)
-			r.Contains(swiftUsersA, validUser)
-			r.Contains(swiftUsersA, newUser)
-			s3UsersB = svcB.ListUsers(s3Stor)
-			r.Len(s3UsersB, 2)
-			r.Contains(s3UsersB, validUser)
-			r.Contains(s3UsersB, newUser)
-			swiftUsersB = svcB.ListUsers(swiftStor)
-			r.Len(swiftUsersB, 2)
-			r.Contains(swiftUsersB, validUser)
-			r.Contains(swiftUsersB, newUser)
-
-			// verify that creds are stored encrypted in Redis
-			s3Key := credsToRedisField(dom.S3, s3Stor, newUser)
-			rawCred, err := c.HGet(ctx, redisHashKey, s3Key).Result()
-			r.NoError(err)
-			if enabled {
-				// encryption enabled - stored as encrypted and base64-encoded string
-				// cannot be unmarshalled directly
-				var storedCreds s3.CredentialsV4
-				r.Error(json.Unmarshal([]byte(rawCred), &storedCreds))
-				decrypted, err := svcA.decrypt([]byte(rawCred))
-				r.NoError(err)
-				r.NoError(json.Unmarshal(decrypted, &storedCreds))
-				r.EqualValues(updatedS3Creds, storedCreds)
-			} else {
-				// encryption disabled - stored as plaintext json
-				var storedCreds s3.CredentialsV4
-				r.NoError(json.Unmarshal([]byte(rawCred), &storedCreds))
-				r.EqualValues(updatedS3Creds, storedCreds)
-			}
+			r.NoError(json.Unmarshal(decoded, &stored))
+			r.Equal(updated, stored)
 		})
 	}
 }
 
+func checkCredentialWriteRestrictions(t *testing.T, service CredsService, pair s3.CredentialsV4, account swift.Credentials) {
+	t.Helper()
+	r := require.New(t)
+	ctx := t.Context()
+
+	r.ErrorIs(service.HasUser(unknownStorage, validUser), dom.ErrNotFound)
+	r.ErrorIs(service.SetS3Credentials(ctx, unknownStorage, dynamicAlias, pair), dom.ErrInvalidArg)
+	r.ErrorIs(service.SetSwiftCredentials(ctx, unknownStorage, dynamicAlias, account), dom.ErrInvalidArg)
+
+	r.ErrorIs(service.SetS3Credentials(ctx, swiftStor, dynamicAlias, pair), dom.ErrInvalidArg)
+	r.ErrorIs(service.SetSwiftCredentials(ctx, s3Stor, dynamicAlias, account), dom.ErrInvalidArg)
+	r.ErrorIs(service.SetS3Credentials(ctx, s3Stor, validUser, pair), dom.ErrInvalidArg)
+	r.ErrorIs(service.SetSwiftCredentials(ctx, swiftStor, validUser, account), dom.ErrInvalidArg)
+
+	r.ErrorIs(service.SetS3Credentials(ctx, s3Stor, dynamicAlias, s3.CredentialsV4{}), dom.ErrInvalidArg)
+	r.ErrorIs(service.SetSwiftCredentials(ctx, swiftStor, dynamicAlias, swift.Credentials{}), dom.ErrInvalidArg)
+
+	storages := []string{
+		s3Stor,
+		swiftStor,
+	}
+	for _, storage := range storages {
+		r.NoError(service.HasUser(storage, validUser))
+		r.ErrorIs(service.HasUser(storage, dynamicAlias), dom.ErrNotFound)
+		r.Equal([]string{validUser}, service.ListUsers(storage))
+	}
+}
+
+func checkS3OnlyAlias(t *testing.T, service CredsService, pair s3.CredentialsV4) {
+	t.Helper()
+	r := require.New(t)
+	ctx := t.Context()
+
+	_, err := service.GetSwiftCredentials(ctx, swiftStor, dynamicAlias)
+	r.ErrorIs(err, dom.ErrNotFound)
+	_, err = service.GetSwiftCredentials(ctx, s3Stor, dynamicAlias)
+	r.ErrorIs(err, dom.ErrNotFound)
+	_, err = service.GetS3Credentials(ctx, swiftStor, dynamicAlias)
+	r.ErrorIs(err, dom.ErrNotFound)
+
+	r.NoError(service.HasUser(s3Stor, dynamicAlias))
+	r.ErrorIs(service.HasUser(swiftStor, dynamicAlias), dom.ErrNotFound)
+	r.ElementsMatch([]string{
+		validUser,
+		dynamicAlias,
+	}, service.ListUsers(s3Stor))
+	r.Equal([]string{validUser}, service.ListUsers(swiftStor))
+
+	inline := validS3.Credentials[validUser]
+	user, keys, err := service.FindS3Credentials(ctx, s3Stor, inline.AccessKeyID)
+	r.NoError(err)
+	r.Equal(validUser, user)
+	r.Equal(inline, keys)
+
+	user, keys, err = service.FindS3Credentials(ctx, s3Stor, pair.AccessKeyID)
+	r.NoError(err)
+	r.Equal(dynamicAlias, user)
+	r.Equal(pair, keys)
+
+	_, _, err = service.FindS3Credentials(ctx, s3Stor, pair.SecretAccessKey)
+	r.ErrorIs(err, dom.ErrNotFound)
+	_, _, err = service.FindS3Credentials(ctx, swiftStor, pair.AccessKeyID)
+	r.ErrorIs(err, dom.ErrNotFound)
+}
+
+func checkCredentialDistribution(t *testing.T, service CredsService, pair s3.CredentialsV4, account swift.Credentials) {
+	t.Helper()
+	r := require.New(t)
+	ctx := t.Context()
+
+	inlineS3, err := service.GetS3Credentials(ctx, s3Stor, validUser)
+	r.NoError(err)
+	r.Equal(validS3.Credentials[validUser], inlineS3)
+	inlineSwift, err := service.GetSwiftCredentials(ctx, swiftStor, validUser)
+	r.NoError(err)
+	r.Equal(validSwift.Credentials[validUser], inlineSwift)
+
+	storedS3, err := service.GetS3Credentials(ctx, s3Stor, dynamicAlias)
+	r.NoError(err)
+	r.Equal(pair, storedS3)
+	storedSwift, err := service.GetSwiftCredentials(ctx, swiftStor, dynamicAlias)
+	r.NoError(err)
+	r.Equal(account, storedSwift)
+
+	storages := []string{
+		s3Stor,
+		swiftStor,
+	}
+	wantUsers := []string{
+		validUser,
+		dynamicAlias,
+	}
+	for _, storage := range storages {
+		r.NoError(service.HasUser(storage, validUser))
+		r.NoError(service.HasUser(storage, dynamicAlias))
+		r.ElementsMatch(wantUsers, service.ListUsers(storage))
+	}
+}
+
+type dynamicConfigCase struct {
+	name    string
+	conf    DynamicCredentialsConfig
+	wantErr bool
+}
+
 func TestDynamicCredentialsConfig_Validate(t *testing.T) {
-	tests := []struct {
-		name    string
-		conf    DynamicCredentialsConfig
-		wantErr bool
-	}{
+	tests := []dynamicConfigCase{
 		{
 			name: "valid encryption enabled",
 			conf: DynamicCredentialsConfig{
 				Enabled:           true,
 				DisableEncryption: false,
-				MasterPassword:    "superseretlongpassword",
+				MasterPassword:    legacyRedisPassword,
 				PollInterval:      time.Second,
 			},
 			wantErr: false,
@@ -565,16 +473,55 @@ func TestDynamicCredentialsConfig_Validate(t *testing.T) {
 	}
 }
 
+func TestMissingReplicationAlias(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	config := redisTestConfig(false)
+	config.Storages[otherStorage] = Storage{
+		CommonConfig: CommonConfig{Type: dom.S3},
+		S3:           &s3.Storage{},
+	}
+	config.Storages[referenceS3].S3.Credentials = map[string]s3.CredentialsV4{
+		referenceAlias: redisTestPair(),
+	}
+	id := entity.UniversalFromUserReplication(entity.UserReplicationPolicy{
+		User:        referenceAlias,
+		FromStorage: referenceS3,
+		ToStorage:   otherStorage,
+	})
+
+	t.Log("A missing dynamic alias reports NotFound until a replica observes it")
+	dynamic, err := NewCredsSvc(ctx, config, testutil.SetupRedis(t))
+	r.NoError(err)
+	r.ErrorIs(dynamic.HasUser(otherStorage, referenceAlias), dom.ErrNotFound)
+	r.ErrorIs(dynamic.ValidateReplicationID(id), dom.ErrNotFound)
+
+	t.Log("A missing static alias remains an invalid argument for management API callers")
+	config.DynamicCredentials.Enabled = false
+	static, err := NewCredsSvc(ctx, config, nil)
+	r.NoError(err)
+	r.ErrorIs(static.HasUser(otherStorage, referenceAlias), dom.ErrInvalidArg)
+	err = static.ValidateReplicationID(id)
+	r.ErrorIs(err, dom.ErrInvalidArg)
+	r.ErrorContains(err, otherStorage)
+	r.ErrorContains(err, referenceAlias)
+}
+
+type replicationCredentialCase struct {
+	name              string
+	dynamicS3Users    map[string]map[string]s3.CredentialsV4
+	dynamicSwiftUsers map[string]map[string]swift.Credentials
+	in                entity.UniversalReplicationID
+	wantErr           bool
+}
+
 func Test_credsSvc_ValidateReplicationID(t *testing.T) {
-	c := testutil.SetupRedis(t)
-	pollInterval := 100 * time.Millisecond
-	s3A, s3B, swiftA, swiftB := "s3storagea", "s3storageb", "swiftstoragea", "swiftstorageb"
 	conf := &Config{
 		DynamicCredentials: DynamicCredentialsConfig{
 			Enabled:           true,
 			DisableEncryption: true,
-			MasterPassword:    "superseretlongpassword",
-			PollInterval:      pollInterval,
+			MasterPassword:    legacyRedisPassword,
+			PollInterval:      credentialPollInterval,
 		},
 		Main: s3A,
 		Storages: map[string]Storage{
@@ -596,17 +543,9 @@ func Test_credsSvc_ValidateReplicationID(t *testing.T) {
 			},
 		},
 	}
-	tests := []struct {
-		name              string
-		config            *Config
-		dynamicS3Users    map[string]map[string]s3.CredentialsV4
-		dynamicSwiftUsers map[string]map[string]swift.Credentials
-		in                entity.UniversalReplicationID
-		wantErr           bool
-	}{
+	tests := []replicationCredentialCase{
 		{
-			name:   "valid same bucket replication ID",
-			config: conf,
+			name: "valid same bucket replication ID",
 			in: entity.UniversalFromBucketReplication(entity.BucketReplicationPolicy{
 				User:        validUser,
 				FromStorage: s3A,
@@ -617,8 +556,7 @@ func Test_credsSvc_ValidateReplicationID(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:   "valid different bucket replication ID",
-			config: conf,
+			name: "valid different bucket replication ID",
 			in: entity.UniversalFromBucketReplication(entity.BucketReplicationPolicy{
 				User:        validUser,
 				FromStorage: swiftA,
@@ -629,8 +567,7 @@ func Test_credsSvc_ValidateReplicationID(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:   "valid user replication",
-			config: conf,
+			name: "valid user replication",
 			in: entity.UniversalFromUserReplication(entity.UserReplicationPolicy{
 				User:        validUser,
 				FromStorage: s3A,
@@ -640,8 +577,7 @@ func Test_credsSvc_ValidateReplicationID(t *testing.T) {
 		},
 		// same valid but with dynamic users
 		{
-			name:   "valid same bucket replication ID with dynamic user",
-			config: conf,
+			name: "valid same bucket replication ID with dynamic user",
 			dynamicS3Users: map[string]map[string]s3.CredentialsV4{
 				s3A: {
 					"dynamicuser": {
@@ -660,8 +596,7 @@ func Test_credsSvc_ValidateReplicationID(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:   "valid dynamic user level replication",
-			config: conf,
+			name: "valid dynamic user level replication",
 			dynamicSwiftUsers: map[string]map[string]swift.Credentials{
 				swiftA: {
 					"dynamicuser": {
@@ -687,10 +622,9 @@ func Test_credsSvc_ValidateReplicationID(t *testing.T) {
 			}),
 			wantErr: false,
 		},
-		// invalid for storage types missmatch
+		// invalid for storage types mismatch
 		{
-			name:   "invalid storage type missmatch",
-			config: conf,
+			name: "invalid storage type mismatch",
 			in: entity.UniversalFromUserReplication(entity.UserReplicationPolicy{
 				User:        validUser,
 				FromStorage: s3A,
@@ -700,30 +634,27 @@ func Test_credsSvc_ValidateReplicationID(t *testing.T) {
 		},
 		// invalid unknown from storage
 		{
-			name:   "invalid unknown from storage",
-			config: conf,
+			name: "invalid unknown from storage",
 			in: entity.UniversalFromUserReplication(entity.UserReplicationPolicy{
 				User:        validUser,
-				FromStorage: "unknownstorage",
+				FromStorage: unknownStorage,
 				ToStorage:   s3B,
 			}),
 			wantErr: true,
 		},
 		// invalid unknown to storage
 		{
-			name:   "invalid unknown to storage",
-			config: conf,
+			name: "invalid unknown to storage",
 			in: entity.UniversalFromUserReplication(entity.UserReplicationPolicy{
 				User:        validUser,
 				FromStorage: s3A,
-				ToStorage:   "unknownstorage",
+				ToStorage:   unknownStorage,
 			}),
 			wantErr: true,
 		},
 		// invalid unknown user
 		{
-			name:   "invalid unknown user",
-			config: conf,
+			name: "invalid unknown user",
 			in: entity.UniversalFromUserReplication(entity.UserReplicationPolicy{
 				User:        "unknownuser",
 				FromStorage: s3A,
@@ -736,45 +667,23 @@ func Test_credsSvc_ValidateReplicationID(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := require.New(t)
 			ctx := t.Context()
-			r.NoError(c.FlushAll(ctx).Err())
-			// create two instances to emlulate multiple replicas
-			svcA, err := NewCredsSvc(ctx, conf, c)
+			service, err := NewCredsSvc(ctx, conf, testutil.SetupRedis(t))
 			r.NoError(err)
 
-			if tt.dynamicS3Users != nil {
-				for stor, users := range tt.dynamicS3Users {
-					for user, creds := range users {
-						r.NoError(svcA.SetS3Credentials(ctx, stor, user, creds))
-					}
+			for storage, users := range tt.dynamicS3Users {
+				for alias, pair := range users {
+					r.NoError(service.SetS3Credentials(ctx, storage, alias, pair))
 				}
+				r.Len(service.ListUsers(storage), len(users)+1, "dynamic users plus the inline S3 user")
 			}
-			if tt.dynamicSwiftUsers != nil {
-				for stor, users := range tt.dynamicSwiftUsers {
-					for user, creds := range users {
-						r.NoError(svcA.SetSwiftCredentials(ctx, stor, user, creds))
-					}
+			for storage, users := range tt.dynamicSwiftUsers {
+				for alias, account := range users {
+					r.NoError(service.SetSwiftCredentials(ctx, storage, alias, account))
 				}
-			}
-			// wait for user lens to be updated
-			if len(tt.dynamicS3Users) != 0 || len(tt.dynamicSwiftUsers) != 0 {
-				r.Eventually(func() bool {
-					for stor, users := range tt.dynamicS3Users {
-						listed := svcA.ListUsers(stor)
-						if len(listed) != len(users)+1 {
-							return false
-						}
-					}
-					for stor, users := range tt.dynamicSwiftUsers {
-						listed := svcA.ListUsers(stor)
-						if len(listed) != len(users)+1 {
-							return false
-						}
-					}
-					return true
-				}, pollInterval*2, pollInterval/2)
+				r.Len(service.ListUsers(storage), len(users)+1, "dynamic users plus the inline Swift user")
 			}
 
-			err = svcA.ValidateReplicationID(tt.in)
+			err = service.ValidateReplicationID(tt.in)
 			if tt.wantErr {
 				r.Error(err)
 			} else {
@@ -784,63 +693,84 @@ func Test_credsSvc_ValidateReplicationID(t *testing.T) {
 	}
 }
 
-func Test_getOrCreateSalt(t *testing.T) {
-	c := testutil.SetupRedis(t)
-
-	t.Run("new deployment stores fixed parallelism", func(t *testing.T) {
+func TestRedisCredentialSalt(t *testing.T) {
+	t.Run("new deployment stores fixed parallelism on its first write", func(t *testing.T) {
 		r := require.New(t)
 		ctx := t.Context()
-		r.NoError(c.FlushAll(ctx).Err())
-
-		salt, parallelism, err := getOrCreateSalt(ctx, c)
+		client := testutil.SetupRedis(t)
+		writer, err := NewCredsSvc(ctx, redisTestConfig(true), client)
 		r.NoError(err)
-		r.Len(salt, 16)
+
+		count, err := client.Exists(ctx, redisHashKey).Result()
+		r.NoError(err)
+		r.Zero(count, "startup must not create a salt or require Redis write access")
+
+		r.NoError(writer.SetS3Credentials(ctx, referenceS3, referenceAlias, redisTestPair()))
+		stored, err := client.HGet(ctx, redisHashKey, redisHFieldSalt).Result()
+		r.NoError(err)
+		salt, parallelism, err := decodeSalt(ctx, stored)
+		r.NoError(err)
+		r.Len(salt, len(legacySaltBytes), "new records must keep the original Redis salt length")
 		r.EqualValues(kdfParallelism, parallelism)
-		stored, err := c.HGet(ctx, redisHashKey, redisHFieldSalt).Result()
-		r.NoError(err)
-		r.Equal(strconv.Itoa(kdfParallelism)+":"+base64.StdEncoding.EncodeToString(salt), stored)
+		r.Equal(fmt.Sprintf("%d:%s", kdfParallelism, base64.StdEncoding.EncodeToString(salt)), stored)
 
-		// subsequent calls return stored values
-		salt2, parallelism2, err := getOrCreateSalt(ctx, c)
+		t.Log("A second writer must pick up the first salt and keep the original records readable")
+		another, err := NewCredsSvc(ctx, redisTestConfig(true), client)
 		r.NoError(err)
-		r.Equal(salt, salt2)
-		r.Equal(parallelism, parallelism2)
+		r.NoError(another.SetS3Credentials(ctx, referenceS3, dynamicAlias, redisTestPair()))
+		current, err := client.HGet(ctx, redisHashKey, redisHFieldSalt).Result()
+		r.NoError(err)
+		r.Equal(stored, current)
+		r.NoError(writer.sync(ctx))
+		got, err := writer.GetS3Credentials(ctx, referenceS3, dynamicAlias)
+		r.NoError(err)
+		r.Equal(redisTestPair(), got)
 	})
 
 	t.Run("legacy deployment without stored parallelism", func(t *testing.T) {
 		r := require.New(t)
 		ctx := t.Context()
-		r.NoError(c.FlushAll(ctx).Err())
-		legacySalt := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
-		r.NoError(c.HSet(ctx, redisHashKey, redisHFieldSalt, legacySalt).Err())
+		client := testutil.SetupRedis(t)
+		legacySalt := base64.StdEncoding.EncodeToString([]byte(legacySaltBytes))
+		r.NoError(client.HSet(ctx, redisHashKey, redisHFieldSalt, legacySalt).Err())
 
-		salt, parallelism, err := getOrCreateSalt(ctx, c)
+		salt, parallelism, err := decodeSalt(ctx, legacySalt)
 		r.NoError(err)
-		r.Equal([]byte("0123456789abcdef"), salt)
+		r.Equal([]byte(legacySaltBytes), salt)
 		r.Equal(legacyKDFParallelism(runtime.NumCPU()), parallelism)
-		// stored salt must not be changed for existing deployment
-		stored, err := c.HGet(ctx, redisHashKey, redisHFieldSalt).Result()
+
+		writer, err := NewCredsSvc(ctx, redisTestConfig(true), client)
+		r.NoError(err)
+		r.NoError(writer.SetS3Credentials(ctx, referenceS3, referenceAlias, redisTestPair()))
+		stored, err := client.HGet(ctx, redisHashKey, redisHFieldSalt).Result()
 		r.NoError(err)
 		r.Equal(legacySalt, stored)
 	})
 
-	for _, invalid := range []string{"0", "256", "-1", "abc", ""} {
+	invalidParallelism := []string{
+		"0",
+		"256",
+		"-1",
+		"abc",
+		"",
+	}
+	for _, invalid := range invalidParallelism {
 		t.Run("invalid stored parallelism "+invalid, func(t *testing.T) {
 			r := require.New(t)
 			ctx := t.Context()
-			r.NoError(c.FlushAll(ctx).Err())
-			r.NoError(c.HSet(ctx, redisHashKey, redisHFieldSalt,
-				invalid+":"+base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))).Err())
+			client := testutil.SetupRedis(t)
+			stored := fmt.Sprintf("%s:%s", invalid, base64.StdEncoding.EncodeToString([]byte(legacySaltBytes)))
+			r.NoError(client.HSet(ctx, redisHashKey, redisHFieldSalt, stored).Err())
 
-			_, _, err := getOrCreateSalt(ctx, c)
-			r.Error(err)
+			_, err := NewCredsSvc(ctx, redisTestConfig(true), client)
+			r.ErrorIs(err, dom.ErrInternal)
 		})
 	}
 }
 
 func Test_deriveKey(t *testing.T) {
 	r := require.New(t)
-	salt := []byte("0123456789abcdef")
+	salt := []byte(legacySaltBytes)
 	key := deriveKey("master-password", salt, kdfParallelism)
 	r.Len(key, 32)
 	r.Equal(key, deriveKey("master-password", salt, kdfParallelism))
@@ -849,19 +779,39 @@ func Test_deriveKey(t *testing.T) {
 	r.NotEqual(key, deriveKey("master-password", salt, kdfParallelism+1))
 }
 
+type parallelismCase struct {
+	numCPU int
+	want   uint8
+}
+
 func Test_legacyKDFParallelism(t *testing.T) {
-	tests := []struct {
-		numCPU int
-		want   uint8
-	}{
-		{numCPU: 1, want: 1},
-		{numCPU: 8, want: 8},
-		{numCPU: 255, want: 255},
+	tests := []parallelismCase{
+		{
+			numCPU: 1,
+			want:   1,
+		},
+		{
+			numCPU: 8,
+			want:   8,
+		},
+		{
+			numCPU: 255,
+			want:   255,
+		},
 		// truncation to 0 used to panic: fixed parallelism is used
-		{numCPU: 256, want: kdfParallelism},
-		{numCPU: 512, want: kdfParallelism},
-		// must be truncated, not capped, to derive the same key as before
-		{numCPU: 300, want: 44},
+		{
+			numCPU: 256,
+			want:   kdfParallelism,
+		},
+		{
+			numCPU: 512,
+			want:   kdfParallelism,
+		},
+		// The released derivation truncated counts above 255 to eight bits.
+		{
+			numCPU: 300,
+			want:   44,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(strconv.Itoa(tt.numCPU), func(t *testing.T) {
@@ -875,34 +825,55 @@ func Test_credsSvc_LegacyKey(t *testing.T) {
 	r := require.New(t)
 	ctx := t.Context()
 	c := testutil.SetupRedis(t)
-	const pwd = "superseretlongpassword"
-	creds := s3.CredentialsV4{AccessKeyID: "legacy_access_key", SecretAccessKey: "legacy_secret_key"}
+	creds := s3.CredentialsV4{
+		AccessKeyID:     "legacy_access_key",
+		SecretAccessKey: "legacy_secret_key",
+	}
+
 	conf := &Config{
-		Main: "s3storage",
+		Main: s3Stor,
 		Storages: map[string]Storage{
-			"s3storage": {CommonConfig: CommonConfig{Type: dom.S3}, S3: &validS3},
+			s3Stor: {
+				CommonConfig: CommonConfig{Type: dom.S3},
+				S3:           &validS3,
+			},
 		},
 		DynamicCredentials: DynamicCredentialsConfig{
 			Enabled:        true,
-			MasterPassword: pwd,
+			MasterPassword: legacyRedisPassword,
 			PollInterval:   time.Second,
 		},
 	}
 
-	// emulate deployment created before parallelism was stored:
-	// salt only, credentials encrypted with key derived by the old code.
-	salt := []byte("0123456789abcdef")
+	t.Log("Seeding the original Redis hash before the parallelism was part of the salt")
+	salt := []byte(legacySaltBytes)
 	r.NoError(c.HSet(ctx, redisHashKey, redisHFieldSalt, base64.StdEncoding.EncodeToString(salt)).Err())
-	oldKey := argon2.IDKey([]byte(pwd), salt, 3, 64*1024, uint8(runtime.NumCPU()), 32)
-	legacySvc := &credsSvc{config: conf, key: oldKey}
-	value, err := legacySvc.encrypt(creds)
+
+	// Pin the released Argon2id parameters and the original JSON field names.
+	parallelism := uint8(runtime.NumCPU())
+	if parallelism == 0 {
+		// The original writer could not run on a multiple of 256 CPUs.
+		// Simulate data from a host matching the supported fallback.
+		parallelism = kdfParallelism
+	}
+	oldKey := argon2.IDKey([]byte(legacyRedisPassword), salt, 3, 64*1024, parallelism, 32)
+	block, err := aes.NewCipher(oldKey)
 	r.NoError(err)
-	r.NoError(c.HSet(ctx, redisHashKey, credsToRedisField(dom.S3, "s3storage", "legacy_user"), value).Err())
+	gcm, err := cipher.NewGCM(block)
+	r.NoError(err)
+
+	// The released encoding explicitly prepended the nonce. Generate that format
+	// independently of the current credential encoder.
+	raw := []byte(`{"AccessKeyID":"legacy_access_key","SecretAccessKey":"legacy_secret_key"}`)
+	nonce := []byte("legacy-nonce")
+	value := base64.StdEncoding.EncodeToString(gcm.Seal(nonce, nonce, raw, nil))
+	r.NoError(c.HSet(ctx, redisHashKey, "S3:s3storage:legacy_user", value).Err())
 	r.NoError(c.HIncrBy(ctx, redisHashKey, redisHFieldVersion, 1).Err())
 
+	t.Log("Opening the earlier credential with the current service")
 	svc, err := NewCredsSvc(ctx, conf, c)
 	r.NoError(err)
-	got, err := svc.GetS3Credentials("s3storage", "legacy_user")
+	got, err := svc.GetS3Credentials(ctx, s3Stor, legacyRedisAlias)
 	r.NoError(err)
 	r.Equal(creds, got)
 }

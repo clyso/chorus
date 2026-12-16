@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	aws_s3 "github.com/aws/aws-sdk-go/service/s3"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/johannesboyne/gofakes3"
 	"github.com/johannesboyne/gofakes3/backend/s3mem"
 	"github.com/stretchr/testify/require"
@@ -20,6 +20,13 @@ import (
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/s3client"
 	"github.com/clyso/chorus/pkg/tasks"
+)
+
+const (
+	switchBucket      = "bucket"
+	switchUser        = "user"
+	switchSource      = "from"
+	switchDestination = "to"
 )
 
 func Test_SwitchWithDowntimeStateMachine(t *testing.T) {
@@ -486,47 +493,82 @@ type s3ClientsStub struct {
 }
 
 func (c s3ClientsStub) AsS3(_ context.Context, storage, user string) (s3client.Client, error) {
-	if storage != "from" || user != "user" {
+	if storage != switchSource || user != switchUser {
 		return nil, fmt.Errorf("unexpected client %s/%s", storage, user)
 	}
 	return c.client, nil
 }
 
+type preSwitchUploadCase struct {
+	name         string
+	startedAt    time.Time
+	ttl          time.Duration
+	noBucket     bool
+	createUpload bool
+	wantComplete bool
+}
+
 func Test_ZeroDowntimeSwitchWaitsForPreSwitchUploads(t *testing.T) {
-	const bucket = "bucket"
 	now := time.Now()
 	// fake storage clock: all uploads are initiated at this time
 	uploadAt := now.Add(-2 * time.Hour)
 
 	replications := map[string]entity.UniversalReplicationID{
-		"user": entity.UniversalFromUserReplication(entity.UserReplicationPolicy{
-			User:        "user",
-			FromStorage: "from",
-			ToStorage:   "to",
+		switchUser: entity.UniversalFromUserReplication(entity.UserReplicationPolicy{
+			User:        switchUser,
+			FromStorage: switchSource,
+			ToStorage:   switchDestination,
 		}),
-		"bucket": entity.UniversalFromBucketReplication(entity.BucketReplicationPolicy{
-			User:        "user",
-			FromBucket:  bucket,
-			FromStorage: "from",
-			ToStorage:   "to",
-			ToBucket:    bucket,
+		switchBucket: entity.UniversalFromBucketReplication(entity.BucketReplicationPolicy{
+			User:        switchUser,
+			FromBucket:  switchBucket,
+			FromStorage: switchSource,
+			ToStorage:   switchDestination,
+			ToBucket:    switchBucket,
 		}),
 	}
-	tests := []struct {
-		name         string
-		startedAt    time.Time
-		ttl          time.Duration
-		noBucket     bool
-		createUpload bool
-		wantComplete bool
-	}{
-		{name: "no uploads", startedAt: now.Add(-30 * time.Minute), ttl: time.Hour, wantComplete: true},
-		{name: "no bucket on old storage", startedAt: now.Add(-30 * time.Minute), ttl: time.Hour, noBucket: true, wantComplete: true},
-		{name: "pre-switch upload within ttl", startedAt: now.Add(-90 * time.Minute), ttl: 2 * time.Hour, createUpload: true, wantComplete: false},
-		{name: "pre-switch upload ttl exceeded", startedAt: now.Add(-90 * time.Minute), ttl: time.Hour, createUpload: true, wantComplete: true},
-		{name: "abandoned upload started ttl before switch", startedAt: now.Add(-30 * time.Minute), ttl: time.Hour, createUpload: true, wantComplete: true},
-		{name: "upload started on old storage after switch", startedAt: now.Add(-3 * time.Hour), ttl: 24 * time.Hour, createUpload: true, wantComplete: false},
+	tests := []preSwitchUploadCase{
+		{
+			name:         "no uploads",
+			startedAt:    now.Add(-30 * time.Minute),
+			ttl:          time.Hour,
+			wantComplete: true,
+		},
+		{
+			name:         "no bucket on old storage",
+			startedAt:    now.Add(-30 * time.Minute),
+			ttl:          time.Hour,
+			noBucket:     true,
+			wantComplete: true,
+		},
+		{
+			name:         "pre-switch upload within ttl",
+			startedAt:    now.Add(-90 * time.Minute),
+			ttl:          2 * time.Hour,
+			createUpload: true,
+		},
+		{
+			name:         "pre-switch upload ttl exceeded",
+			startedAt:    now.Add(-90 * time.Minute),
+			ttl:          time.Hour,
+			createUpload: true,
+			wantComplete: true,
+		},
+		{
+			name:         "abandoned upload started ttl before switch",
+			startedAt:    now.Add(-30 * time.Minute),
+			ttl:          time.Hour,
+			createUpload: true,
+			wantComplete: true,
+		},
+		{
+			name:         "upload started on old storage after switch",
+			startedAt:    now.Add(-3 * time.Hour),
+			ttl:          24 * time.Hour,
+			createUpload: true,
+		},
 	}
+
 	for replType, id := range replications {
 		for _, tt := range tests {
 			t.Run(replType+" "+tt.name, func(t *testing.T) {
@@ -537,16 +579,26 @@ func Test_ZeroDowntimeSwitchWaitsForPreSwitchUploads(t *testing.T) {
 				fake := gofakes3.New(backend, gofakes3.WithTimeSource(gofakes3.FixedTimeSource(uploadAt)), gofakes3.WithTimeSkewLimit(0))
 				ts := httptest.NewServer(fake.Server())
 				t.Cleanup(ts.Close)
-				client, err := s3client.NewClient(ctx, metrics.NewS3Service(false), s3.StorageAddress{Address: ts.URL, HttpTimeout: time.Minute},
-					s3.CredentialsV4{AccessKeyID: "key", SecretAccessKey: "secret"}, "from", "user")
+
+				address := s3.StorageAddress{
+					Address:     ts.URL,
+					HttpTimeout: time.Minute,
+				}
+				credentials := s3.CredentialsV4{
+					AccessKeyID:     "key",
+					SecretAccessKey: "secret",
+				}
+				client, err := s3client.NewClient(ctx, metrics.NewS3Service(false), address, credentials, switchSource, switchUser)
 				r.NoError(err)
+
 				if !tt.noBucket {
-					r.NoError(backend.CreateBucket(bucket))
+					r.NoError(backend.CreateBucket(switchBucket))
 				}
 				if tt.createUpload {
-					_, err = client.AWS().CreateMultipartUploadWithContext(ctx, &aws_s3.CreateMultipartUploadInput{
-						Bucket: stringPtr(bucket),
-						Key:    stringPtr("obj"),
+					t.Log("Leaving a multipart upload open on the old storage")
+					_, err = client.AWS().CreateMultipartUpload(ctx, &awss3.CreateMultipartUploadInput{
+						Bucket: new(switchBucket),
+						Key:    new("obj"),
 					})
 					r.NoError(err)
 				}

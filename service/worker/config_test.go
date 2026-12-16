@@ -19,6 +19,7 @@ package worker
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -26,9 +27,7 @@ import (
 	"github.com/clyso/chorus/pkg/dom"
 )
 
-func TestGetConfig(t *testing.T) {
-	r := require.New(t)
-	const storagesOverride = `storage:
+const workerS3AndSwiftSettings = `storage:
   main: my_s3_storage
   storages:
     my_s3_storage:
@@ -53,7 +52,57 @@ func TestGetConfig(t *testing.T) {
       storageEndpointName: swift
       authURL: http://auth.url/v3`
 
-	res, err := GetConfig(config.Reader(strings.NewReader(storagesOverride), "test"))
+const workerHelmSettings = `storage:
+  main: s3
+  storages:
+    s3:
+      type: S3
+      provider: Ceph
+      credentials:
+        user1:
+          accessKeyID: key
+          secretAccessKey: secret
+      address: s3.example.com`
+
+const workerProviderSettings = `credentialProviders:
+  mounted:
+    type: filesystem
+    directory: /run/chorus
+    cacheTTL: 3s
+  company:
+    type: vault
+    address: https://vault.example.org
+    mount: kv
+    tokenFile: /run/chorus/token
+storage:
+  main: source
+  storages:
+    source:
+      type: S3
+      provider: Other
+      isSecure: true
+      address: https://storage.example.org
+      credentials:
+        operator:
+          accessKeyID: '${mounted:/team/user}'
+          secretAccessKey: '${company:/team/s3:keys.password}'
+        escaped:
+          accessKeyID: '\${unknown:/team/id}'
+          secretAccessKey: '${mounted:/team/creds\:pw:tls\.key}'
+    archive:
+      type: SWIFT
+      storageEndpointName: swift
+      authURL: https://identity.example.org/v3
+      credentials:
+        operator:
+          username: '${mounted:user}'
+          password: '${mounted:secret:password}'
+          domainName: domain
+          tenantName: '${company:/project:tenant}'`
+
+func TestGetConfig(t *testing.T) {
+	r := require.New(t)
+	res, err := GetConfig(config.Reader(strings.NewReader(workerS3AndSwiftSettings), "test"))
 	r.NoError(err)
 	r.NoError(res.Validate())
 
@@ -86,22 +135,10 @@ func TestGetConfig_DisableProxyEnv(t *testing.T) {
 
 // TestHelmEnvOverrides tests env vars from deploy/chorus/templates/worker/deployment-worker.yaml
 func TestHelmEnvOverrides(t *testing.T) {
-	const storagesOverride = `storage:
-  main: s3
-  storages:
-    s3:
-      type: S3
-      provider: Ceph
-      credentials:
-        user1:
-          accessKeyID: key
-          secretAccessKey: secret
-      address: s3.example.com`
-
 	t.Run("CFG_REDIS_PASSWORD", func(t *testing.T) {
 		r := require.New(t)
 		t.Setenv("CFG_REDIS_PASSWORD", "secret-from-helm")
-		conf, err := GetConfig(config.Reader(strings.NewReader(storagesOverride), "test"))
+		conf, err := GetConfig(config.Reader(strings.NewReader(workerHelmSettings), "test"))
 		r.NoError(err)
 		r.Equal("secret-from-helm", conf.Redis.Password)
 	})
@@ -109,7 +146,7 @@ func TestHelmEnvOverrides(t *testing.T) {
 	t.Run("CFG_REDIS_SENTINEL_MASTERNAME", func(t *testing.T) {
 		r := require.New(t)
 		t.Setenv("CFG_REDIS_SENTINEL_MASTERNAME", "mymaster")
-		conf, err := GetConfig(config.Reader(strings.NewReader(storagesOverride), "test"))
+		conf, err := GetConfig(config.Reader(strings.NewReader(workerHelmSettings), "test"))
 		r.NoError(err)
 		r.Equal("mymaster", conf.Redis.Sentinel.MasterName)
 	})
@@ -117,8 +154,46 @@ func TestHelmEnvOverrides(t *testing.T) {
 	t.Run("CFG_STORAGE_DYNAMICCREDENTIALS_MASTERPASSWORD", func(t *testing.T) {
 		r := require.New(t)
 		t.Setenv("CFG_STORAGE_DYNAMICCREDENTIALS_MASTERPASSWORD", "encryption-key!!")
-		conf, err := GetConfig(config.Reader(strings.NewReader(storagesOverride), "test"))
+		conf, err := GetConfig(config.Reader(strings.NewReader(workerHelmSettings), "test"))
 		r.NoError(err)
 		r.Equal("encryption-key!!", conf.Storage.DynamicCredentials.MasterPassword)
 	})
+}
+
+func TestCredentialReferences(t *testing.T) {
+	r := require.New(t)
+	t.Setenv("CFG_CREDENTIALPROVIDERS_MOUNTED_CACHETTL", "0s")
+	t.Log("Checking mixed S3 and Swift credentials before any provider is available")
+	conf, err := GetConfig(config.Reader(strings.NewReader(workerProviderSettings), "worker providers"))
+	r.NoError(err)
+	r.NoError(conf.Validate())
+	r.Len(conf.CredentialProviders, 2)
+	ttl := conf.CredentialProviders["mounted"].CacheTTL
+	r.NotNil(ttl)
+	r.Equal(time.Duration(0), *ttl)
+
+	t.Log("Single-quoted YAML keeps backslashes for the credential resolver")
+	escaped := conf.Storage.Storages["source"].S3.Credentials["escaped"]
+	r.Equal(`\${unknown:/team/id}`, escaped.AccessKeyID)
+	r.Equal(`${mounted:/team/creds\:pw:tls\.key}`, escaped.SecretAccessKey)
+
+	t.Log("Rejecting a typo in a single Swift field without returning the referenced path")
+	archive := conf.Storage.Storages["archive"].Swift
+	operator := archive.Credentials["operator"]
+	operator.DomainName = "${missing:private-path}"
+	archive.Credentials["operator"] = operator
+	err = conf.Validate()
+	r.ErrorIs(err, dom.ErrInvalidStorageConfig)
+	r.NotContains(err.Error(), "private-path")
+}
+
+func TestUnknownS3CredentialProvider(t *testing.T) {
+	r := require.New(t)
+	t.Setenv("CFG_STORAGE_STORAGES_SOURCE_CREDENTIALS_OPERATOR_ACCESSKEYID", "${unknown:/private-id}")
+
+	conf, err := GetConfig(config.Reader(strings.NewReader(workerProviderSettings), "unknown provider"))
+	r.NoError(err)
+	err = conf.Validate()
+	r.ErrorIs(err, dom.ErrInvalidStorageConfig)
+	r.NotContains(err.Error(), "private-id")
 }

@@ -57,7 +57,7 @@ func (m *middleware) doesPresignedSignatureV4Match(r *http.Request) (string, str
 		return "", unsignedPayload, err
 	}
 
-	credInfo, err := m.getCred(psv.Credential.AccessKey)
+	credInfo, err := m.getCred(r.Context(), psv.Credential.AccessKey)
 	if err != nil {
 		return "", unsignedPayload, err
 	}

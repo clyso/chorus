@@ -19,14 +19,16 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
-	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/hibiken/asynq"
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/rs/zerolog"
 
-	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/log"
 	s3api "github.com/clyso/chorus/pkg/s3"
@@ -123,43 +125,56 @@ func (s *svc) createBucketIfNotExists(ctx context.Context, toClient s3client.Cli
 	logger := zerolog.Ctx(ctx)
 	_, toBucket := p.ID.FromToBuckets(p.Bucket)
 
-	// check if bucket already exists:
-	_, err := toClient.AWS().HeadBucketWithContext(ctx, &s3.HeadBucketInput{
-		Bucket: &toBucket,
-	})
+	client := toClient.AWS()
+	_, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: &toBucket})
 	if err == nil {
-		// already exists
 		return nil
 	}
 
-	// create bucket
-	_, err = toClient.AWS().CreateBucketWithContext(ctx, &s3.CreateBucketInput{
-		Bucket: &toBucket,
-		CreateBucketConfiguration: &s3.CreateBucketConfiguration{
-			LocationConstraint: &p.Location,
-		},
-	})
-	if err != nil && (dom.ErrContains(err, "region", "location")) {
-		toStorageConfig, errConf := s.credsSvc.GetS3Address(p.ID.ToStorage())
-		if errConf != nil {
-			return fmt.Errorf("unable to get storage config for storage %q: %w", p.ID.ToStorage(), errConf)
+	_, err = client.CreateBucket(ctx, createBucketInput(toBucket, p.Location))
+	if isBucketLocationError(err) {
+		address, lookupErr := s.credsSvc.GetS3Address(p.ID.ToStorage())
+		if lookupErr != nil {
+			return fmt.Errorf("unable to get storage config for storage %q: %w", p.ID.ToStorage(), lookupErr)
 		}
-		defaultRegion := toStorageConfig.DefaultRegion
-		logger.Warn().Msgf("unable to create bucket: invalid region %q: retry with default region %q", p.Location, defaultRegion)
-		_, err = toClient.AWS().CreateBucketWithContext(ctx, &s3.CreateBucketInput{
-			Bucket: &toBucket,
-			CreateBucketConfiguration: &s3.CreateBucketConfiguration{
-				LocationConstraint: &defaultRegion,
-			},
-		})
+
+		logger.Warn().Msgf("unable to create bucket in region %q, retrying in %q", p.Location, address.DefaultRegion)
+		_, err = client.CreateBucket(ctx, createBucketInput(toBucket, address.DefaultRegion))
 	}
-	if err != nil {
-		if !dom.ErrContains(err, "BucketAlreadyExists") {
-			return err
+
+	// A concurrent task can create the bucket between HEAD and PUT.
+	if _, exists := errors.AsType[*types.BucketAlreadyExists](err); exists {
+		return nil
+	}
+	if _, owned := errors.AsType[*types.BucketAlreadyOwnedByYou](err); owned {
+		return nil
+	}
+	return err
+}
+
+func isBucketLocationError(err error) bool {
+	apiErr, ok := errors.AsType[smithy.APIError](err)
+	if !ok {
+		return false
+	}
+
+	switch apiErr.ErrorCode() {
+	case "InvalidLocationConstraint", "IllegalLocationConstraintException", "InvalidRegion":
+		return true
+	default:
+		return false
+	}
+}
+
+func createBucketInput(bucket, region string) *s3.CreateBucketInput {
+	input := &s3.CreateBucketInput{Bucket: &bucket}
+	// S3 expects the default US region to be represented by an absent constraint.
+	if region != "" && region != "us-east-1" {
+		input.CreateBucketConfiguration = &types.CreateBucketConfiguration{
+			LocationConstraint: types.BucketLocationConstraint(region),
 		}
-		// else BucketAlreadyExists - ok
 	}
-	return nil
+	return input
 }
 
 func (s *svc) bucketCopyLC(ctx context.Context, fromClient, toClient s3client.Client, p tasks.BucketCreatePayload) error {

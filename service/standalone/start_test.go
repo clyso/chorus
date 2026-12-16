@@ -18,22 +18,27 @@ package standalone
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/clyso/chorus/pkg/config"
 	"github.com/clyso/chorus/pkg/dom"
+	"github.com/clyso/chorus/pkg/util"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 )
 
-func TestStandaloneStart(t *testing.T) {
-	const noProxyConf = `proxy:
+const (
+	standaloneStartupTimeout = 5 * time.Second
+	defaultShutdownTimeout   = 5 * time.Second
+	testShutdownTimeout      = 500 * time.Millisecond
+	standaloneStopLimit      = 2 * time.Second
+	noProxyConf              = `proxy:
   enabled: false
 api:
   enabled: true
@@ -46,15 +51,48 @@ storage:
           accessKeyID: testKey1
           secretAccessKey: testSecretKey1
       provider: Other`
-	tests := []struct {
-		name             string
-		src              []config.Opt
-		wantDisableProxy bool
-		wantStorages     int
-	}{
+)
+
+const standaloneProviderSettings = `credentialProviders:
+  mounted:
+    type: filesystem
+    directory: /run/chorus
+storage: &storage
+  main: source
+  storages:
+    source:
+      type: S3
+      provider: Other
+      address: http://127.0.0.1:0
+      credentials:
+        operator:
+          accessKeyID: '${mounted:/id}'
+          secretAccessKey: literal
+proxy:
+  enabled: true
+  storage: *storage
+  auth:
+    useStorage: source`
+
+type standaloneStartCase struct {
+	name             string
+	wantAlias        string
+	src              []config.Opt
+	wantDisableProxy bool
+	wantStorages     int
+}
+
+func TestStandaloneStart(t *testing.T) {
+	tests := []standaloneStartCase{
 		{
 			name:         "default config",
 			wantStorages: 2,
+		},
+		{
+			name:         "alias with an unavailable provider",
+			wantAlias:    "operator",
+			src:          []config.Opt{config.Reader(strings.NewReader(standaloneProviderSettings), "unavailable file")},
+			wantStorages: 1,
 		},
 		{
 			name:             "without proxy and main storage",
@@ -69,39 +107,70 @@ storage:
 			conf, err := GetConfig(tt.src...)
 			r.NoError(err)
 			r.Equal(tt.wantDisableProxy, conf.Storage.DisableProxy)
-			r.EqualValues(5*time.Second, conf.ShutdownTimeout)
-			conf.ShutdownTimeout = 500 * time.Millisecond
+			r.Equal(defaultShutdownTimeout, conf.ShutdownTimeout)
+			conf.ShutdownTimeout = testShutdownTimeout
+			address := localhost(conf.Api.GrpcPort)
 
-			ctx, cancel := context.WithCancel(context.TODO())
-			defer cancel()
-
-			done := false
+			t.Log("Starting the configured services with embedded Redis")
+			ctx, cancel := context.WithCancel(t.Context())
+			stopped := make(chan error, 1)
 			go func() {
-				_ = Start(ctx, dom.AppInfo{}, conf)
-				done = true
+				stopped <- Start(ctx, dom.AppInfo{}, conf)
 			}()
-
-			grpcConn, err := grpc.DialContext(ctx, fmt.Sprintf("localhost:%d", conf.Api.GrpcPort),
-				grpc.WithInsecure(),
-				grpc.WithBackoffMaxDelay(time.Second),
-				grpc.WithBlock(),
-				grpc.WithTimeout(5*time.Second),
-			)
-			r.NoError(err)
-			apiClient := pb.NewChorusClient(grpcConn)
-
-			r.Eventually(func() bool {
-				res, err := apiClient.GetStorages(ctx, &emptypb.Empty{})
-				if err != nil {
-					return false
+			t.Cleanup(func() {
+				cancel()
+				select {
+				case err := <-stopped:
+					if util.IsServerError(err) {
+						t.Errorf("unable to run standalone: %v", err)
+					}
+				case <-time.After(standaloneStopLimit):
+					t.Error("standalone did not stop in time")
 				}
-				return len(res.Storages) == tt.wantStorages
-			}, 2*time.Second, 10*time.Millisecond, "standalone is not up")
+			})
 
-			cancel()
-			r.Eventually(func() bool {
-				return done
-			}, 2*time.Second, 10*time.Millisecond, "unable to shutdown standalone")
+			t.Log("Waiting for the management API to list the configured storages")
+			conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			r.NoError(err)
+			t.Cleanup(func() {
+				r.NoError(conn.Close())
+			})
+
+			ready, stop := context.WithTimeout(ctx, standaloneStartupTimeout)
+			defer stop()
+			client := pb.NewChorusClient(conn)
+			res, err := client.GetStorages(ready, &emptypb.Empty{}, grpc.WaitForReady(true))
+			r.NoError(err)
+			r.Len(res.Storages, tt.wantStorages)
+			if tt.wantAlias != "" {
+				r.Len(res.Storages[0].Credentials, 1)
+				credential := res.Storages[0].Credentials[0]
+				r.Equal(tt.wantAlias, credential.Alias)
+				r.Empty(credential.AccessKey)
+				r.Empty(credential.SecretKey)
+			}
 		})
 	}
+}
+
+func TestStandaloneCredentialReferences(t *testing.T) {
+	r := require.New(t)
+	conf, err := GetConfig(config.Reader(strings.NewReader(standaloneProviderSettings), "standalone references"))
+	r.NoError(err)
+	r.NoError(conf.Validate())
+
+	t.Log("The startup banner must not print credential references even with fake storage enabled")
+	banner := printCreds(conf, true)
+	r.Contains(banner, "operator")
+	r.NotContains(banner, "${")
+	r.NotContains(banner, "literal")
+
+	t.Log("Checking the Proxy copy independently of the Worker storage")
+	source := conf.Proxy.Storage.Storages["source"].S3
+	pair := source.Credentials["operator"]
+	pair.SecretAccessKey = "${missing:private}"
+	source.Credentials["operator"] = pair
+
+	r.NoError(conf.Config.Validate())
+	r.ErrorIs(conf.Validate(), dom.ErrInvalidStorageConfig)
 }

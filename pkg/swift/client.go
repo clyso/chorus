@@ -15,6 +15,7 @@ package swift
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/gophercloud/gophercloud/v2"
@@ -113,7 +114,11 @@ func NewClient(ctx context.Context, addr StorageAddress, user Credentials) (*gop
 		AllowReauth:      true,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("swift client: failed to authenticate for tenant %q: %w", user.TenantName, err)
+		// Keystone may echo a credential in its response body.
+		if response, ok := errors.AsType[gophercloud.ErrUnexpectedResponseCode](err); ok {
+			return nil, fmt.Errorf("unable to authenticate with Keystone: HTTP %d", response.GetStatusCode())
+		}
+		return nil, fmt.Errorf("unable to authenticate with Keystone: %w", err)
 	}
 
 	if addr.StorageEndpointType == "" {
@@ -126,7 +131,7 @@ func NewClient(ctx context.Context, addr StorageAddress, user Credentials) (*gop
 		Region:       addr.Region,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("swift client: failed to create swift client for tenant %q, region %q, endpoint (%q %q): %w", user.TenantName, addr.Region, addr.StorageEndpointType, addr.StorageEndpointName, err)
+		return nil, fmt.Errorf("unable to create a Swift client for region %q and endpoint %q: %w", addr.Region, addr.StorageEndpointName, err)
 	}
 	return swiftClient, nil
 }

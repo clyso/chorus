@@ -239,20 +239,34 @@ func TestNoProxy_WorkerWithProxyRefusesToStartAfterNoProxyReplication(t *testing
 	ctx := t.Context()
 	storages := noProxyStorages(t)
 	e := app.SetupChorus(t, workerConfFor(t, storages, ""), nil)
-	r.NoError(storageClient(t, storages["a"], noProxyUser).MakeBucket(ctx, "bucket", mclient.MakeBucketOptions{}))
+
 	bucket := "bucket"
-	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: &pb.ReplicationID{
-		User: noProxyUser, FromStorage: "a", ToStorage: "b", FromBucket: &bucket, ToBucket: &bucket,
-	}})
+	r.NoError(storageClient(t, storages["a"], noProxyUser).MakeBucket(ctx, bucket, mclient.MakeBucketOptions{}))
+	id := &pb.ReplicationID{
+		User:        noProxyUser,
+		FromStorage: "a",
+		ToStorage:   "b",
+		FromBucket:  &bucket,
+		ToBucket:    &bucket,
+	}
+	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
 	r.NoError(err)
 
+	t.Log("Stopping the Worker before restarting with proxy support and the same Redis")
+	e.StopServices()
+
 	restartConf := workerConfFor(t, storages, "a")
-	restartConf.Redis.Address = e.RedisAddr
+	restartConf.Redis.Addresses = []string{e.RedisAddr}
 	restartConf.Api.Enabled = false
 	r.NoError(restartConf.Validate())
 	startCtx, cancel := context.WithTimeout(ctx, e.WaitShort)
 	defer cancel()
-	err = worker.Start(startCtx, dom.AppInfo{Version: "test", App: "worker", AppID: xid.New().String()}, restartConf)
+	appInfo := dom.AppInfo{
+		Version: "test",
+		App:     "worker",
+		AppID:   xid.New().String(),
+	}
+	err = worker.Start(startCtx, appInfo, restartConf)
 	r.ErrorIs(err, dom.ErrInvalidStorageConfig)
 	r.ErrorContains(err, "storage.disableProxy")
 	r.ErrorContains(err, "test:a:b:bucket:bucket")
@@ -263,9 +277,16 @@ func TestNoProxy_WorkerStartsAfterProxyReplication(t *testing.T) {
 	ctx := t.Context()
 	storages := noProxyStorages(t)
 	withProxy := app.SetupChorus(t, workerConfFor(t, storages, "a"), nil)
-	r.NoError(storageClient(t, storages["a"], noProxyUser).MakeBucket(ctx, "bucket", mclient.MakeBucketOptions{}))
+
 	bucket := "bucket"
-	id := &pb.ReplicationID{User: noProxyUser, FromStorage: "a", ToStorage: "b", FromBucket: &bucket, ToBucket: &bucket}
+	r.NoError(storageClient(t, storages["a"], noProxyUser).MakeBucket(ctx, bucket, mclient.MakeBucketOptions{}))
+	id := &pb.ReplicationID{
+		User:        noProxyUser,
+		FromStorage: "a",
+		ToStorage:   "b",
+		FromBucket:  &bucket,
+		ToBucket:    &bucket,
+	}
 	_, err := withProxy.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
 	r.NoError(err)
 	r.Eventually(func() bool {
@@ -273,6 +294,8 @@ func TestNoProxy_WorkerStartsAfterProxyReplication(t *testing.T) {
 		return err == nil && repl.IsInitDone
 	}, withProxy.WaitShort, withProxy.RetryShort, "replication init done")
 
+	t.Log("Restarting without proxy support and checking the saved replication mode")
+	withProxy.StopServices()
 	noProxy := app.SetupChorusWithRedis(t, withProxy.RedisAddr, workerConfFor(t, storages, ""), nil)
 	repl, err := noProxy.PolicyClient.GetReplication(ctx, id)
 	r.NoError(err)

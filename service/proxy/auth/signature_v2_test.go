@@ -58,31 +58,22 @@ func TestGetResource(t *testing.T) {
 func TestDoesSignatureV2MatchAcceptsSignedVirtualHostRequest(t *testing.T) {
 	t.Parallel()
 
-	const (
-		accessKey = "test-access-key"
-		secretKey = "test-secret-key"
-		user      = "test-user"
-	)
-
+	r := require.New(t)
 	req := httptest.NewRequest(http.MethodGet, "/object/nested?acl", nil)
 	req.Host = "bucket.s3.example.com"
-	req = signer.SignV2(*req, accessKey, secretKey, true)
+	req = signer.SignV2(*req, presignTestAccessKey, presignTestSecretKey, true)
 
-	m := &middleware{
-		allowV2: true,
-		custom: map[string]credMeta{
-			accessKey: {
-				cred: s3.CredentialsV4{
-					AccessKeyID:     accessKey,
-					SecretAccessKey: secretKey,
-				},
-				user: user,
+	m := signatureTestMiddleware(t, &Config{
+		AllowV2Signature: true,
+		Custom: map[string]s3.CredentialsV4{
+			presignTestUser: {
+				AccessKeyID:     presignTestAccessKey,
+				SecretAccessKey: presignTestSecretKey,
 			},
 		},
-		endpoint: "http://s3.example.com",
-	}
+	}, "http://s3.example.com")
 
 	got, err := m.doesSignatureV2Match(req)
-	require.NoError(t, err)
-	require.Equal(t, user, got)
+	r.NoError(err)
+	r.Equal(presignTestUser, got)
 }

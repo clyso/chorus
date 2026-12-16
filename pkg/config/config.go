@@ -25,6 +25,7 @@ import (
 	stdlog "github.com/rs/zerolog/log"
 	"gopkg.in/yaml.v3"
 
+	"github.com/clyso/chorus/pkg/credentials"
 	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/metrics"
@@ -35,11 +36,12 @@ import (
 var configFile embed.FS
 
 type Common struct {
-	Log      *log.Config      `yaml:"log,omitempty"`
-	Trace    *trace.Config    `yaml:"trace,omitempty"`
-	Metrics  *metrics.Config  `yaml:"metrics,omitempty"`
-	Redis    *Redis           `yaml:"redis,omitempty"`
-	Features *features.Config `yaml:"features,omitempty"`
+	CredentialProviders credentials.Providers `yaml:"credentialProviders,omitempty"`
+	Log                 *log.Config           `yaml:"log,omitempty"`
+	Trace               *trace.Config         `yaml:"trace,omitempty"`
+	Metrics             *metrics.Config       `yaml:"metrics,omitempty"`
+	Redis               *Redis                `yaml:"redis,omitempty"`
+	Features            *features.Config      `yaml:"features,omitempty"`
 }
 
 type Redis struct {
@@ -144,6 +146,10 @@ func Get(conf any, sources ...Opt) error {
 }
 
 func (c *Common) Validate() error {
+	if err := c.CredentialProviders.Validate(); err != nil {
+		return err
+	}
+
 	if c.Features == nil {
 		return fmt.Errorf("app config: empty Features config")
 	}

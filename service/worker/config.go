@@ -62,6 +62,10 @@ func (c *Config) Validate() error {
 	if err := c.Storage.Validate(); err != nil {
 		return err
 	}
+	if err := objstore.ValidateReferences(&c.Storage, c.CredentialProviders); err != nil {
+		return err
+	}
+
 	if c.Worker == nil {
 		return fmt.Errorf("worker config: empty Worker config")
 	}
