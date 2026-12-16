@@ -58,6 +58,13 @@ chorctl repl add -u <user> -f <from storage> -t <to storage>
 # Bucket-level replication
 chorctl repl add -u <user> -b <bucket> -f <from storage> -t <to storage>
 
+# Bucket-level replication that copies tags but not ACLs
+chorctl repl add -u <user> -b <bucket> -f <from storage> -t <to storage> --tagging --acl=false
+
+# Change options of an existing replication. --unset returns an option to the worker default.
+# Changes to versioning, lifecycle and policy apply only to buckets that start replicating afterwards.
+chorctl repl update -u <user> -b <bucket> -f <from storage> -t <to storage> --acl --unset tagging
+
 # See all repl subcommands
 chorctl repl --help
 ```

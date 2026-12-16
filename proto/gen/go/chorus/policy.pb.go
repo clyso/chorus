@@ -150,7 +150,7 @@ func (x ReplicationSwitch_Status) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ReplicationSwitch_Status.Descriptor instead.
 func (ReplicationSwitch_Status) EnumDescriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{13, 0}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{14, 0}
 }
 
 // Represents user-level and bucket-level replication source and destination
@@ -251,7 +251,9 @@ type AddReplicationRequest struct {
 	// REQUIRED: Specifies replication source and destination.
 	Id *ReplicationID `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	// OPTIONAL: Additional replication options.
-	Opts          *ReplicationOpts `protobuf:"bytes,2,opt,name=opts,proto3" json:"opts,omitempty"`
+	Opts *ReplicationOpts `protobuf:"bytes,2,opt,name=opts,proto3" json:"opts,omitempty"`
+	// Determines how ongoing data change events are captured.
+	EventSource   EventSource `protobuf:"varint,3,opt,name=event_source,json=eventSource,proto3,enum=chorus.EventSource" json:"event_source,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -300,18 +302,100 @@ func (x *AddReplicationRequest) GetOpts() *ReplicationOpts {
 	return nil
 }
 
-// Additional replication options for bucket and user-level replications.
-type ReplicationOpts struct {
+func (x *AddReplicationRequest) GetEventSource() EventSource {
+	if x != nil {
+		return x.EventSource
+	}
+	return EventSource_EVENT_SOURCE_PROXY
+}
+
+type UpdateReplicationOptionsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Determines how ongoing data change events are captured.
-	EventSource   EventSource `protobuf:"varint,2,opt,name=event_source,json=eventSource,proto3,enum=chorus.EventSource" json:"event_source,omitempty"`
+	// REQUIRED: replication to change.
+	Id *ReplicationID `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// OPTIONAL: new options of the replication.
+	Opts          *ReplicationOpts `protobuf:"bytes,2,opt,name=opts,proto3" json:"opts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
+func (x *UpdateReplicationOptionsRequest) Reset() {
+	*x = UpdateReplicationOptionsRequest{}
+	mi := &file_chorus_policy_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateReplicationOptionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateReplicationOptionsRequest) ProtoMessage() {}
+
+func (x *UpdateReplicationOptionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_chorus_policy_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateReplicationOptionsRequest.ProtoReflect.Descriptor instead.
+func (*UpdateReplicationOptionsRequest) Descriptor() ([]byte, []int) {
+	return file_chorus_policy_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *UpdateReplicationOptionsRequest) GetId() *ReplicationID {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *UpdateReplicationOptionsRequest) GetOpts() *ReplicationOpts {
+	if x != nil {
+		return x.Opts
+	}
+	return nil
+}
+
+// Additional replication options for bucket and user-level replications.
+type ReplicationOpts struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// OPTIONAL: if true, bucket versioning is copied to the destination
+	// bucket, and if the source bucket has versioning enabled, all object
+	// versions are copied. If false, only the latest version of each object
+	// is copied.
+	// Applied when the bucket replication starts (the destination bucket is
+	// created), so a later change affects only buckets replicated afterwards.
+	Versioning *bool `protobuf:"varint,3,opt,name=versioning,proto3,oneof" json:"versioning,omitempty"`
+	// OPTIONAL: if true, object and bucket tags are copied.
+	Tagging *bool `protobuf:"varint,4,opt,name=tagging,proto3,oneof" json:"tagging,omitempty"`
+	// OPTIONAL: if true, object and bucket ACLs are copied.
+	Acl *bool `protobuf:"varint,5,opt,name=acl,proto3,oneof" json:"acl,omitempty"`
+	// OPTIONAL: if true, the bucket lifecycle configuration is copied.
+	// Applied when the bucket replication starts (the destination bucket is
+	// created), so a later change affects only buckets replicated afterwards.
+	Lifecycle *bool `protobuf:"varint,6,opt,name=lifecycle,proto3,oneof" json:"lifecycle,omitempty"`
+	// OPTIONAL: if true, the bucket policy is copied.
+	// Applied when the bucket replication starts (the destination bucket is
+	// created), so a later change affects only buckets replicated afterwards.
+	Policy *bool `protobuf:"varint,7,opt,name=policy,proto3,oneof" json:"policy,omitempty"`
+	// OPTIONAL: if true, ACL grants are copied unchanged. If false, grants to
+	// the source owner become grants to the destination owner.
+	// Used only when ACLs are copied (see acl).
+	PreserveAclGrants *bool `protobuf:"varint,8,opt,name=preserve_acl_grants,json=preserveAclGrants,proto3,oneof" json:"preserve_acl_grants,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
 func (x *ReplicationOpts) Reset() {
 	*x = ReplicationOpts{}
-	mi := &file_chorus_policy_proto_msgTypes[2]
+	mi := &file_chorus_policy_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -323,7 +407,7 @@ func (x *ReplicationOpts) String() string {
 func (*ReplicationOpts) ProtoMessage() {}
 
 func (x *ReplicationOpts) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[2]
+	mi := &file_chorus_policy_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -336,14 +420,49 @@ func (x *ReplicationOpts) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationOpts.ProtoReflect.Descriptor instead.
 func (*ReplicationOpts) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{2}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{3}
 }
 
-func (x *ReplicationOpts) GetEventSource() EventSource {
-	if x != nil {
-		return x.EventSource
+func (x *ReplicationOpts) GetVersioning() bool {
+	if x != nil && x.Versioning != nil {
+		return *x.Versioning
 	}
-	return EventSource_EVENT_SOURCE_PROXY
+	return false
+}
+
+func (x *ReplicationOpts) GetTagging() bool {
+	if x != nil && x.Tagging != nil {
+		return *x.Tagging
+	}
+	return false
+}
+
+func (x *ReplicationOpts) GetAcl() bool {
+	if x != nil && x.Acl != nil {
+		return *x.Acl
+	}
+	return false
+}
+
+func (x *ReplicationOpts) GetLifecycle() bool {
+	if x != nil && x.Lifecycle != nil {
+		return *x.Lifecycle
+	}
+	return false
+}
+
+func (x *ReplicationOpts) GetPolicy() bool {
+	if x != nil && x.Policy != nil {
+		return *x.Policy
+	}
+	return false
+}
+
+func (x *ReplicationOpts) GetPreserveAclGrants() bool {
+	if x != nil && x.PreserveAclGrants != nil {
+		return *x.PreserveAclGrants
+	}
+	return false
 }
 
 // Filters replications list.
@@ -363,7 +482,7 @@ type ListReplicationsRequest struct {
 
 func (x *ListReplicationsRequest) Reset() {
 	*x = ListReplicationsRequest{}
-	mi := &file_chorus_policy_proto_msgTypes[3]
+	mi := &file_chorus_policy_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -375,7 +494,7 @@ func (x *ListReplicationsRequest) String() string {
 func (*ListReplicationsRequest) ProtoMessage() {}
 
 func (x *ListReplicationsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[3]
+	mi := &file_chorus_policy_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -388,7 +507,7 @@ func (x *ListReplicationsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListReplicationsRequest.ProtoReflect.Descriptor instead.
 func (*ListReplicationsRequest) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{3}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *ListReplicationsRequest) GetHideUserReplications() bool {
@@ -428,7 +547,7 @@ type ListReplicationsResponse struct {
 
 func (x *ListReplicationsResponse) Reset() {
 	*x = ListReplicationsResponse{}
-	mi := &file_chorus_policy_proto_msgTypes[4]
+	mi := &file_chorus_policy_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -440,7 +559,7 @@ func (x *ListReplicationsResponse) String() string {
 func (*ListReplicationsResponse) ProtoMessage() {}
 
 func (x *ListReplicationsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[4]
+	mi := &file_chorus_policy_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -453,7 +572,7 @@ func (x *ListReplicationsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListReplicationsResponse.ProtoReflect.Descriptor instead.
 func (*ListReplicationsResponse) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{4}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ListReplicationsResponse) GetReplications() []*Replication {
@@ -519,7 +638,7 @@ type Replication struct {
 
 func (x *Replication) Reset() {
 	*x = Replication{}
-	mi := &file_chorus_policy_proto_msgTypes[5]
+	mi := &file_chorus_policy_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -531,7 +650,7 @@ func (x *Replication) String() string {
 func (*Replication) ProtoMessage() {}
 
 func (x *Replication) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[5]
+	mi := &file_chorus_policy_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -544,7 +663,7 @@ func (x *Replication) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Replication.ProtoReflect.Descriptor instead.
 func (*Replication) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{5}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Replication) GetId() *ReplicationID {
@@ -680,7 +799,7 @@ type AvailableBucketsRequest struct {
 
 func (x *AvailableBucketsRequest) Reset() {
 	*x = AvailableBucketsRequest{}
-	mi := &file_chorus_policy_proto_msgTypes[6]
+	mi := &file_chorus_policy_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -692,7 +811,7 @@ func (x *AvailableBucketsRequest) String() string {
 func (*AvailableBucketsRequest) ProtoMessage() {}
 
 func (x *AvailableBucketsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[6]
+	mi := &file_chorus_policy_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -705,7 +824,7 @@ func (x *AvailableBucketsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AvailableBucketsRequest.ProtoReflect.Descriptor instead.
 func (*AvailableBucketsRequest) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{6}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *AvailableBucketsRequest) GetUser() string {
@@ -746,7 +865,7 @@ type AvailableBucketsResponse struct {
 
 func (x *AvailableBucketsResponse) Reset() {
 	*x = AvailableBucketsResponse{}
-	mi := &file_chorus_policy_proto_msgTypes[7]
+	mi := &file_chorus_policy_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -758,7 +877,7 @@ func (x *AvailableBucketsResponse) String() string {
 func (*AvailableBucketsResponse) ProtoMessage() {}
 
 func (x *AvailableBucketsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[7]
+	mi := &file_chorus_policy_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -771,7 +890,7 @@ func (x *AvailableBucketsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AvailableBucketsResponse.ProtoReflect.Descriptor instead.
 func (*AvailableBucketsResponse) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{7}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *AvailableBucketsResponse) GetBuckets() []string {
@@ -800,7 +919,7 @@ type CompareBucketRequest struct {
 
 func (x *CompareBucketRequest) Reset() {
 	*x = CompareBucketRequest{}
-	mi := &file_chorus_policy_proto_msgTypes[8]
+	mi := &file_chorus_policy_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -812,7 +931,7 @@ func (x *CompareBucketRequest) String() string {
 func (*CompareBucketRequest) ProtoMessage() {}
 
 func (x *CompareBucketRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[8]
+	mi := &file_chorus_policy_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -825,7 +944,7 @@ func (x *CompareBucketRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompareBucketRequest.ProtoReflect.Descriptor instead.
 func (*CompareBucketRequest) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{8}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *CompareBucketRequest) GetTarget() *ReplicationID {
@@ -863,7 +982,7 @@ type CompareBucketResponse struct {
 
 func (x *CompareBucketResponse) Reset() {
 	*x = CompareBucketResponse{}
-	mi := &file_chorus_policy_proto_msgTypes[9]
+	mi := &file_chorus_policy_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -875,7 +994,7 @@ func (x *CompareBucketResponse) String() string {
 func (*CompareBucketResponse) ProtoMessage() {}
 
 func (x *CompareBucketResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[9]
+	mi := &file_chorus_policy_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -888,7 +1007,7 @@ func (x *CompareBucketResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompareBucketResponse.ProtoReflect.Descriptor instead.
 func (*CompareBucketResponse) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{9}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *CompareBucketResponse) GetIsMatch() bool {
@@ -950,7 +1069,7 @@ type SwitchZeroDowntimeRequest struct {
 
 func (x *SwitchZeroDowntimeRequest) Reset() {
 	*x = SwitchZeroDowntimeRequest{}
-	mi := &file_chorus_policy_proto_msgTypes[10]
+	mi := &file_chorus_policy_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -962,7 +1081,7 @@ func (x *SwitchZeroDowntimeRequest) String() string {
 func (*SwitchZeroDowntimeRequest) ProtoMessage() {}
 
 func (x *SwitchZeroDowntimeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[10]
+	mi := &file_chorus_policy_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -975,7 +1094,7 @@ func (x *SwitchZeroDowntimeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwitchZeroDowntimeRequest.ProtoReflect.Descriptor instead.
 func (*SwitchZeroDowntimeRequest) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{10}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *SwitchZeroDowntimeRequest) GetReplicationId() *ReplicationID {
@@ -1012,7 +1131,7 @@ type SwitchDowntimeRequest struct {
 
 func (x *SwitchDowntimeRequest) Reset() {
 	*x = SwitchDowntimeRequest{}
-	mi := &file_chorus_policy_proto_msgTypes[11]
+	mi := &file_chorus_policy_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1024,7 +1143,7 @@ func (x *SwitchDowntimeRequest) String() string {
 func (*SwitchDowntimeRequest) ProtoMessage() {}
 
 func (x *SwitchDowntimeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[11]
+	mi := &file_chorus_policy_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1037,7 +1156,7 @@ func (x *SwitchDowntimeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwitchDowntimeRequest.ProtoReflect.Descriptor instead.
 func (*SwitchDowntimeRequest) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{11}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *SwitchDowntimeRequest) GetReplicationId() *ReplicationID {
@@ -1094,7 +1213,7 @@ type SwitchDowntimeOpts struct {
 
 func (x *SwitchDowntimeOpts) Reset() {
 	*x = SwitchDowntimeOpts{}
-	mi := &file_chorus_policy_proto_msgTypes[12]
+	mi := &file_chorus_policy_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1106,7 +1225,7 @@ func (x *SwitchDowntimeOpts) String() string {
 func (*SwitchDowntimeOpts) ProtoMessage() {}
 
 func (x *SwitchDowntimeOpts) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[12]
+	mi := &file_chorus_policy_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1119,7 +1238,7 @@ func (x *SwitchDowntimeOpts) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwitchDowntimeOpts.ProtoReflect.Descriptor instead.
 func (*SwitchDowntimeOpts) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{12}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *SwitchDowntimeOpts) GetStartOnInitDone() bool {
@@ -1194,7 +1313,7 @@ type ReplicationSwitch struct {
 
 func (x *ReplicationSwitch) Reset() {
 	*x = ReplicationSwitch{}
-	mi := &file_chorus_policy_proto_msgTypes[13]
+	mi := &file_chorus_policy_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1206,7 +1325,7 @@ func (x *ReplicationSwitch) String() string {
 func (*ReplicationSwitch) ProtoMessage() {}
 
 func (x *ReplicationSwitch) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[13]
+	mi := &file_chorus_policy_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1219,7 +1338,7 @@ func (x *ReplicationSwitch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationSwitch.ProtoReflect.Descriptor instead.
 func (*ReplicationSwitch) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{13}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ReplicationSwitch) GetLastStatus() ReplicationSwitch_Status {
@@ -1292,7 +1411,7 @@ type RoutingsRequest struct {
 
 func (x *RoutingsRequest) Reset() {
 	*x = RoutingsRequest{}
-	mi := &file_chorus_policy_proto_msgTypes[14]
+	mi := &file_chorus_policy_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1304,7 +1423,7 @@ func (x *RoutingsRequest) String() string {
 func (*RoutingsRequest) ProtoMessage() {}
 
 func (x *RoutingsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[14]
+	mi := &file_chorus_policy_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1317,7 +1436,7 @@ func (x *RoutingsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoutingsRequest.ProtoReflect.Descriptor instead.
 func (*RoutingsRequest) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{14}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *RoutingsRequest) GetHideUserRoutings() bool {
@@ -1356,7 +1475,7 @@ type RoutingsResponse struct {
 
 func (x *RoutingsResponse) Reset() {
 	*x = RoutingsResponse{}
-	mi := &file_chorus_policy_proto_msgTypes[15]
+	mi := &file_chorus_policy_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1368,7 +1487,7 @@ func (x *RoutingsResponse) String() string {
 func (*RoutingsResponse) ProtoMessage() {}
 
 func (x *RoutingsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[15]
+	mi := &file_chorus_policy_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1381,7 +1500,7 @@ func (x *RoutingsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoutingsResponse.ProtoReflect.Descriptor instead.
 func (*RoutingsResponse) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{15}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *RoutingsResponse) GetMain() string {
@@ -1420,7 +1539,7 @@ type UserRouting struct {
 
 func (x *UserRouting) Reset() {
 	*x = UserRouting{}
-	mi := &file_chorus_policy_proto_msgTypes[16]
+	mi := &file_chorus_policy_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1432,7 +1551,7 @@ func (x *UserRouting) String() string {
 func (*UserRouting) ProtoMessage() {}
 
 func (x *UserRouting) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[16]
+	mi := &file_chorus_policy_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1445,7 +1564,7 @@ func (x *UserRouting) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserRouting.ProtoReflect.Descriptor instead.
 func (*UserRouting) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{16}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *UserRouting) GetUser() string {
@@ -1486,7 +1605,7 @@ type BucketRouting struct {
 
 func (x *BucketRouting) Reset() {
 	*x = BucketRouting{}
-	mi := &file_chorus_policy_proto_msgTypes[17]
+	mi := &file_chorus_policy_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1498,7 +1617,7 @@ func (x *BucketRouting) String() string {
 func (*BucketRouting) ProtoMessage() {}
 
 func (x *BucketRouting) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[17]
+	mi := &file_chorus_policy_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1511,7 +1630,7 @@ func (x *BucketRouting) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BucketRouting.ProtoReflect.Descriptor instead.
 func (*BucketRouting) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{17}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *BucketRouting) GetUser() string {
@@ -1556,7 +1675,7 @@ type AddRoutingRequest struct {
 
 func (x *AddRoutingRequest) Reset() {
 	*x = AddRoutingRequest{}
-	mi := &file_chorus_policy_proto_msgTypes[18]
+	mi := &file_chorus_policy_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1568,7 +1687,7 @@ func (x *AddRoutingRequest) String() string {
 func (*AddRoutingRequest) ProtoMessage() {}
 
 func (x *AddRoutingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[18]
+	mi := &file_chorus_policy_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1581,7 +1700,7 @@ func (x *AddRoutingRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddRoutingRequest.ProtoReflect.Descriptor instead.
 func (*AddRoutingRequest) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{18}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *AddRoutingRequest) GetUser() string {
@@ -1617,7 +1736,7 @@ type RoutingID struct {
 
 func (x *RoutingID) Reset() {
 	*x = RoutingID{}
-	mi := &file_chorus_policy_proto_msgTypes[19]
+	mi := &file_chorus_policy_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1629,7 +1748,7 @@ func (x *RoutingID) String() string {
 func (*RoutingID) ProtoMessage() {}
 
 func (x *RoutingID) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[19]
+	mi := &file_chorus_policy_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1642,7 +1761,7 @@ func (x *RoutingID) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoutingID.ProtoReflect.Descriptor instead.
 func (*RoutingID) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{19}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *RoutingID) GetUser() string {
@@ -1671,7 +1790,7 @@ type TestProxyRequest struct {
 
 func (x *TestProxyRequest) Reset() {
 	*x = TestProxyRequest{}
-	mi := &file_chorus_policy_proto_msgTypes[20]
+	mi := &file_chorus_policy_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1683,7 +1802,7 @@ func (x *TestProxyRequest) String() string {
 func (*TestProxyRequest) ProtoMessage() {}
 
 func (x *TestProxyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[20]
+	mi := &file_chorus_policy_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1696,7 +1815,7 @@ func (x *TestProxyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TestProxyRequest.ProtoReflect.Descriptor instead.
 func (*TestProxyRequest) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{20}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *TestProxyRequest) GetUser() string {
@@ -1727,7 +1846,7 @@ type TestProxyResponse struct {
 
 func (x *TestProxyResponse) Reset() {
 	*x = TestProxyResponse{}
-	mi := &file_chorus_policy_proto_msgTypes[21]
+	mi := &file_chorus_policy_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1739,7 +1858,7 @@ func (x *TestProxyResponse) String() string {
 func (*TestProxyResponse) ProtoMessage() {}
 
 func (x *TestProxyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[21]
+	mi := &file_chorus_policy_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1752,7 +1871,7 @@ func (x *TestProxyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TestProxyResponse.ProtoReflect.Descriptor instead.
 func (*TestProxyResponse) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{21}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *TestProxyResponse) GetRouteToStorage() string {
@@ -1804,7 +1923,7 @@ type ListReplicationsRequest_Filter struct {
 
 func (x *ListReplicationsRequest_Filter) Reset() {
 	*x = ListReplicationsRequest_Filter{}
-	mi := &file_chorus_policy_proto_msgTypes[22]
+	mi := &file_chorus_policy_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1816,7 +1935,7 @@ func (x *ListReplicationsRequest_Filter) String() string {
 func (*ListReplicationsRequest_Filter) ProtoMessage() {}
 
 func (x *ListReplicationsRequest_Filter) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[22]
+	mi := &file_chorus_policy_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1829,7 +1948,7 @@ func (x *ListReplicationsRequest_Filter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListReplicationsRequest_Filter.ProtoReflect.Descriptor instead.
 func (*ListReplicationsRequest_Filter) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{3, 0}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{4, 0}
 }
 
 func (x *ListReplicationsRequest_Filter) GetUser() string {
@@ -1918,7 +2037,7 @@ type RoutingsRequest_Filter struct {
 
 func (x *RoutingsRequest_Filter) Reset() {
 	*x = RoutingsRequest_Filter{}
-	mi := &file_chorus_policy_proto_msgTypes[23]
+	mi := &file_chorus_policy_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1930,7 +2049,7 @@ func (x *RoutingsRequest_Filter) String() string {
 func (*RoutingsRequest_Filter) ProtoMessage() {}
 
 func (x *RoutingsRequest_Filter) ProtoReflect() protoreflect.Message {
-	mi := &file_chorus_policy_proto_msgTypes[23]
+	mi := &file_chorus_policy_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1943,7 +2062,7 @@ func (x *RoutingsRequest_Filter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoutingsRequest_Filter.ProtoReflect.Descriptor instead.
 func (*RoutingsRequest_Filter) Descriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{14, 0}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{15, 0}
 }
 
 func (x *RoutingsRequest_Filter) GetUser() string {
@@ -1989,12 +2108,31 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\tto_bucket\x18\x05 \x01(\tH\x01R\btoBucket\x88\x01\x01B\x0e\n" +
 	"\f_from_bucketB\f\n" +
 	"\n" +
-	"_to_bucket\"k\n" +
+	"_to_bucket\"\xa3\x01\n" +
 	"\x15AddReplicationRequest\x12%\n" +
 	"\x02id\x18\x01 \x01(\v2\x15.chorus.ReplicationIDR\x02id\x12+\n" +
-	"\x04opts\x18\x02 \x01(\v2\x17.chorus.ReplicationOptsR\x04opts\"O\n" +
-	"\x0fReplicationOpts\x126\n" +
-	"\fevent_source\x18\x02 \x01(\x0e2\x13.chorus.EventSourceR\veventSourceJ\x04\b\x01\x10\x02\"\x97\x06\n" +
+	"\x04opts\x18\x02 \x01(\v2\x17.chorus.ReplicationOptsR\x04opts\x126\n" +
+	"\fevent_source\x18\x03 \x01(\x0e2\x13.chorus.EventSourceR\veventSource\"u\n" +
+	"\x1fUpdateReplicationOptionsRequest\x12%\n" +
+	"\x02id\x18\x01 \x01(\v2\x15.chorus.ReplicationIDR\x02id\x12+\n" +
+	"\x04opts\x18\x02 \x01(\v2\x17.chorus.ReplicationOptsR\x04opts\"\xc1\x02\n" +
+	"\x0fReplicationOpts\x12#\n" +
+	"\n" +
+	"versioning\x18\x03 \x01(\bH\x00R\n" +
+	"versioning\x88\x01\x01\x12\x1d\n" +
+	"\atagging\x18\x04 \x01(\bH\x01R\atagging\x88\x01\x01\x12\x15\n" +
+	"\x03acl\x18\x05 \x01(\bH\x02R\x03acl\x88\x01\x01\x12!\n" +
+	"\tlifecycle\x18\x06 \x01(\bH\x03R\tlifecycle\x88\x01\x01\x12\x1b\n" +
+	"\x06policy\x18\a \x01(\bH\x04R\x06policy\x88\x01\x01\x123\n" +
+	"\x13preserve_acl_grants\x18\b \x01(\bH\x05R\x11preserveAclGrants\x88\x01\x01B\r\n" +
+	"\v_versioningB\n" +
+	"\n" +
+	"\b_taggingB\x06\n" +
+	"\x04_aclB\f\n" +
+	"\n" +
+	"_lifecycleB\t\n" +
+	"\a_policyB\x16\n" +
+	"\x14_preserve_acl_grantsJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03\"\x97\x06\n" +
 	"\x17ListReplicationsRequest\x124\n" +
 	"\x16hide_user_replications\x18\x01 \x01(\bR\x14hideUserReplications\x128\n" +
 	"\x18hide_bucket_replications\x18\x02 \x01(\bR\x16hideBucketReplications\x12(\n" +
@@ -2175,7 +2313,8 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\vEventSource\x12\x16\n" +
 	"\x12EVENT_SOURCE_PROXY\x10\x00\x12 \n" +
 	"\x1cEVENT_SOURCE_S3_NOTIFICATION\x10\x01\x12\x18\n" +
-	"\x14EVENT_SOURCE_WEBHOOK\x10\x022\xeb\t\n" +
+	"\x14EVENT_SOURCE_WEBHOOK\x10\x022\xc8\n" +
+	"\n" +
 	"\x06Policy\x12U\n" +
 	"\x10AvailableBuckets\x12\x1f.chorus.AvailableBucketsRequest\x1a .chorus.AvailableBucketsResponse\x12G\n" +
 	"\x0eAddReplication\x12\x1d.chorus.AddReplicationRequest\x1a\x16.google.protobuf.Empty\x12<\n" +
@@ -2184,7 +2323,8 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\x11StreamReplication\x12\x15.chorus.ReplicationID\x1a\x13.chorus.Replication0\x01\x12A\n" +
 	"\x10PauseReplication\x12\x15.chorus.ReplicationID\x1a\x16.google.protobuf.Empty\x12B\n" +
 	"\x11ResumeReplication\x12\x15.chorus.ReplicationID\x1a\x16.google.protobuf.Empty\x12B\n" +
-	"\x11DeleteReplication\x12\x15.chorus.ReplicationID\x1a\x16.google.protobuf.Empty\x12S\n" +
+	"\x11DeleteReplication\x12\x15.chorus.ReplicationID\x1a\x16.google.protobuf.Empty\x12[\n" +
+	"\x18UpdateReplicationOptions\x12'.chorus.UpdateReplicationOptionsRequest\x1a\x16.google.protobuf.Empty\x12S\n" +
 	"\x16SwitchWithZeroDowntime\x12!.chorus.SwitchZeroDowntimeRequest\x1a\x16.google.protobuf.Empty\x12K\n" +
 	"\x12SwitchWithDowntime\x12\x1d.chorus.SwitchDowntimeRequest\x1a\x16.google.protobuf.Empty\x12=\n" +
 	"\fDeleteSwitch\x12\x15.chorus.ReplicationID\x1a\x16.google.protobuf.Empty\x12C\n" +
@@ -2210,110 +2350,115 @@ func file_chorus_policy_proto_rawDescGZIP() []byte {
 }
 
 var file_chorus_policy_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_chorus_policy_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_chorus_policy_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_chorus_policy_proto_goTypes = []any{
-	(EventSource)(0),                       // 0: chorus.EventSource
-	(ReplicationSwitch_Status)(0),          // 1: chorus.ReplicationSwitch.Status
-	(*ReplicationID)(nil),                  // 2: chorus.ReplicationID
-	(*AddReplicationRequest)(nil),          // 3: chorus.AddReplicationRequest
-	(*ReplicationOpts)(nil),                // 4: chorus.ReplicationOpts
-	(*ListReplicationsRequest)(nil),        // 5: chorus.ListReplicationsRequest
-	(*ListReplicationsResponse)(nil),       // 6: chorus.ListReplicationsResponse
-	(*Replication)(nil),                    // 7: chorus.Replication
-	(*AvailableBucketsRequest)(nil),        // 8: chorus.AvailableBucketsRequest
-	(*AvailableBucketsResponse)(nil),       // 9: chorus.AvailableBucketsResponse
-	(*CompareBucketRequest)(nil),           // 10: chorus.CompareBucketRequest
-	(*CompareBucketResponse)(nil),          // 11: chorus.CompareBucketResponse
-	(*SwitchZeroDowntimeRequest)(nil),      // 12: chorus.SwitchZeroDowntimeRequest
-	(*SwitchDowntimeRequest)(nil),          // 13: chorus.SwitchDowntimeRequest
-	(*SwitchDowntimeOpts)(nil),             // 14: chorus.SwitchDowntimeOpts
-	(*ReplicationSwitch)(nil),              // 15: chorus.ReplicationSwitch
-	(*RoutingsRequest)(nil),                // 16: chorus.RoutingsRequest
-	(*RoutingsResponse)(nil),               // 17: chorus.RoutingsResponse
-	(*UserRouting)(nil),                    // 18: chorus.UserRouting
-	(*BucketRouting)(nil),                  // 19: chorus.BucketRouting
-	(*AddRoutingRequest)(nil),              // 20: chorus.AddRoutingRequest
-	(*RoutingID)(nil),                      // 21: chorus.RoutingID
-	(*TestProxyRequest)(nil),               // 22: chorus.TestProxyRequest
-	(*TestProxyResponse)(nil),              // 23: chorus.TestProxyResponse
-	(*ListReplicationsRequest_Filter)(nil), // 24: chorus.ListReplicationsRequest.Filter
-	(*RoutingsRequest_Filter)(nil),         // 25: chorus.RoutingsRequest.Filter
-	(*timestamppb.Timestamp)(nil),          // 26: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),            // 27: google.protobuf.Duration
-	(*emptypb.Empty)(nil),                  // 28: google.protobuf.Empty
+	(EventSource)(0),                        // 0: chorus.EventSource
+	(ReplicationSwitch_Status)(0),           // 1: chorus.ReplicationSwitch.Status
+	(*ReplicationID)(nil),                   // 2: chorus.ReplicationID
+	(*AddReplicationRequest)(nil),           // 3: chorus.AddReplicationRequest
+	(*UpdateReplicationOptionsRequest)(nil), // 4: chorus.UpdateReplicationOptionsRequest
+	(*ReplicationOpts)(nil),                 // 5: chorus.ReplicationOpts
+	(*ListReplicationsRequest)(nil),         // 6: chorus.ListReplicationsRequest
+	(*ListReplicationsResponse)(nil),        // 7: chorus.ListReplicationsResponse
+	(*Replication)(nil),                     // 8: chorus.Replication
+	(*AvailableBucketsRequest)(nil),         // 9: chorus.AvailableBucketsRequest
+	(*AvailableBucketsResponse)(nil),        // 10: chorus.AvailableBucketsResponse
+	(*CompareBucketRequest)(nil),            // 11: chorus.CompareBucketRequest
+	(*CompareBucketResponse)(nil),           // 12: chorus.CompareBucketResponse
+	(*SwitchZeroDowntimeRequest)(nil),       // 13: chorus.SwitchZeroDowntimeRequest
+	(*SwitchDowntimeRequest)(nil),           // 14: chorus.SwitchDowntimeRequest
+	(*SwitchDowntimeOpts)(nil),              // 15: chorus.SwitchDowntimeOpts
+	(*ReplicationSwitch)(nil),               // 16: chorus.ReplicationSwitch
+	(*RoutingsRequest)(nil),                 // 17: chorus.RoutingsRequest
+	(*RoutingsResponse)(nil),                // 18: chorus.RoutingsResponse
+	(*UserRouting)(nil),                     // 19: chorus.UserRouting
+	(*BucketRouting)(nil),                   // 20: chorus.BucketRouting
+	(*AddRoutingRequest)(nil),               // 21: chorus.AddRoutingRequest
+	(*RoutingID)(nil),                       // 22: chorus.RoutingID
+	(*TestProxyRequest)(nil),                // 23: chorus.TestProxyRequest
+	(*TestProxyResponse)(nil),               // 24: chorus.TestProxyResponse
+	(*ListReplicationsRequest_Filter)(nil),  // 25: chorus.ListReplicationsRequest.Filter
+	(*RoutingsRequest_Filter)(nil),          // 26: chorus.RoutingsRequest.Filter
+	(*timestamppb.Timestamp)(nil),           // 27: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),             // 28: google.protobuf.Duration
+	(*emptypb.Empty)(nil),                   // 29: google.protobuf.Empty
 }
 var file_chorus_policy_proto_depIdxs = []int32{
 	2,  // 0: chorus.AddReplicationRequest.id:type_name -> chorus.ReplicationID
-	4,  // 1: chorus.AddReplicationRequest.opts:type_name -> chorus.ReplicationOpts
-	0,  // 2: chorus.ReplicationOpts.event_source:type_name -> chorus.EventSource
-	24, // 3: chorus.ListReplicationsRequest.filter:type_name -> chorus.ListReplicationsRequest.Filter
-	7,  // 4: chorus.ListReplicationsResponse.replications:type_name -> chorus.Replication
-	2,  // 5: chorus.Replication.id:type_name -> chorus.ReplicationID
-	4,  // 6: chorus.Replication.opts:type_name -> chorus.ReplicationOpts
-	26, // 7: chorus.Replication.created_at:type_name -> google.protobuf.Timestamp
-	27, // 8: chorus.Replication.event_lag:type_name -> google.protobuf.Duration
-	26, // 9: chorus.Replication.archived_at:type_name -> google.protobuf.Timestamp
-	15, // 10: chorus.Replication.switch_info:type_name -> chorus.ReplicationSwitch
-	0,  // 11: chorus.Replication.event_source:type_name -> chorus.EventSource
-	2,  // 12: chorus.CompareBucketRequest.target:type_name -> chorus.ReplicationID
-	2,  // 13: chorus.SwitchZeroDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
-	27, // 14: chorus.SwitchZeroDowntimeRequest.multipart_ttl:type_name -> google.protobuf.Duration
-	2,  // 15: chorus.SwitchDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
-	14, // 16: chorus.SwitchDowntimeRequest.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
-	26, // 17: chorus.SwitchDowntimeOpts.start_at:type_name -> google.protobuf.Timestamp
-	27, // 18: chorus.SwitchDowntimeOpts.max_duration:type_name -> google.protobuf.Duration
-	1,  // 19: chorus.ReplicationSwitch.last_status:type_name -> chorus.ReplicationSwitch.Status
-	27, // 20: chorus.ReplicationSwitch.multipart_ttl:type_name -> google.protobuf.Duration
-	14, // 21: chorus.ReplicationSwitch.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
-	26, // 22: chorus.ReplicationSwitch.last_started_at:type_name -> google.protobuf.Timestamp
-	26, // 23: chorus.ReplicationSwitch.done_at:type_name -> google.protobuf.Timestamp
-	2,  // 24: chorus.ReplicationSwitch.replication_id:type_name -> chorus.ReplicationID
-	25, // 25: chorus.RoutingsRequest.filter:type_name -> chorus.RoutingsRequest.Filter
-	18, // 26: chorus.RoutingsResponse.user_routings:type_name -> chorus.UserRouting
-	19, // 27: chorus.RoutingsResponse.bucket_routings:type_name -> chorus.BucketRouting
-	2,  // 28: chorus.TestProxyResponse.replications:type_name -> chorus.ReplicationID
-	0,  // 29: chorus.ListReplicationsRequest.Filter.event_source:type_name -> chorus.EventSource
-	8,  // 30: chorus.Policy.AvailableBuckets:input_type -> chorus.AvailableBucketsRequest
-	3,  // 31: chorus.Policy.AddReplication:input_type -> chorus.AddReplicationRequest
-	2,  // 32: chorus.Policy.GetReplication:input_type -> chorus.ReplicationID
-	5,  // 33: chorus.Policy.ListReplications:input_type -> chorus.ListReplicationsRequest
-	2,  // 34: chorus.Policy.StreamReplication:input_type -> chorus.ReplicationID
-	2,  // 35: chorus.Policy.PauseReplication:input_type -> chorus.ReplicationID
-	2,  // 36: chorus.Policy.ResumeReplication:input_type -> chorus.ReplicationID
-	2,  // 37: chorus.Policy.DeleteReplication:input_type -> chorus.ReplicationID
-	12, // 38: chorus.Policy.SwitchWithZeroDowntime:input_type -> chorus.SwitchZeroDowntimeRequest
-	13, // 39: chorus.Policy.SwitchWithDowntime:input_type -> chorus.SwitchDowntimeRequest
-	2,  // 40: chorus.Policy.DeleteSwitch:input_type -> chorus.ReplicationID
-	2,  // 41: chorus.Policy.GetSwitchStatus:input_type -> chorus.ReplicationID
-	16, // 42: chorus.Policy.ListRoutings:input_type -> chorus.RoutingsRequest
-	20, // 43: chorus.Policy.AddRouting:input_type -> chorus.AddRoutingRequest
-	21, // 44: chorus.Policy.DeleteRouting:input_type -> chorus.RoutingID
-	21, // 45: chorus.Policy.BlockRouting:input_type -> chorus.RoutingID
-	21, // 46: chorus.Policy.UnblockRouting:input_type -> chorus.RoutingID
-	22, // 47: chorus.Policy.TestProxy:input_type -> chorus.TestProxyRequest
-	9,  // 48: chorus.Policy.AvailableBuckets:output_type -> chorus.AvailableBucketsResponse
-	28, // 49: chorus.Policy.AddReplication:output_type -> google.protobuf.Empty
-	7,  // 50: chorus.Policy.GetReplication:output_type -> chorus.Replication
-	6,  // 51: chorus.Policy.ListReplications:output_type -> chorus.ListReplicationsResponse
-	7,  // 52: chorus.Policy.StreamReplication:output_type -> chorus.Replication
-	28, // 53: chorus.Policy.PauseReplication:output_type -> google.protobuf.Empty
-	28, // 54: chorus.Policy.ResumeReplication:output_type -> google.protobuf.Empty
-	28, // 55: chorus.Policy.DeleteReplication:output_type -> google.protobuf.Empty
-	28, // 56: chorus.Policy.SwitchWithZeroDowntime:output_type -> google.protobuf.Empty
-	28, // 57: chorus.Policy.SwitchWithDowntime:output_type -> google.protobuf.Empty
-	28, // 58: chorus.Policy.DeleteSwitch:output_type -> google.protobuf.Empty
-	15, // 59: chorus.Policy.GetSwitchStatus:output_type -> chorus.ReplicationSwitch
-	17, // 60: chorus.Policy.ListRoutings:output_type -> chorus.RoutingsResponse
-	28, // 61: chorus.Policy.AddRouting:output_type -> google.protobuf.Empty
-	28, // 62: chorus.Policy.DeleteRouting:output_type -> google.protobuf.Empty
-	28, // 63: chorus.Policy.BlockRouting:output_type -> google.protobuf.Empty
-	28, // 64: chorus.Policy.UnblockRouting:output_type -> google.protobuf.Empty
-	23, // 65: chorus.Policy.TestProxy:output_type -> chorus.TestProxyResponse
-	48, // [48:66] is the sub-list for method output_type
-	30, // [30:48] is the sub-list for method input_type
-	30, // [30:30] is the sub-list for extension type_name
-	30, // [30:30] is the sub-list for extension extendee
-	0,  // [0:30] is the sub-list for field type_name
+	5,  // 1: chorus.AddReplicationRequest.opts:type_name -> chorus.ReplicationOpts
+	0,  // 2: chorus.AddReplicationRequest.event_source:type_name -> chorus.EventSource
+	2,  // 3: chorus.UpdateReplicationOptionsRequest.id:type_name -> chorus.ReplicationID
+	5,  // 4: chorus.UpdateReplicationOptionsRequest.opts:type_name -> chorus.ReplicationOpts
+	25, // 5: chorus.ListReplicationsRequest.filter:type_name -> chorus.ListReplicationsRequest.Filter
+	8,  // 6: chorus.ListReplicationsResponse.replications:type_name -> chorus.Replication
+	2,  // 7: chorus.Replication.id:type_name -> chorus.ReplicationID
+	5,  // 8: chorus.Replication.opts:type_name -> chorus.ReplicationOpts
+	27, // 9: chorus.Replication.created_at:type_name -> google.protobuf.Timestamp
+	28, // 10: chorus.Replication.event_lag:type_name -> google.protobuf.Duration
+	27, // 11: chorus.Replication.archived_at:type_name -> google.protobuf.Timestamp
+	16, // 12: chorus.Replication.switch_info:type_name -> chorus.ReplicationSwitch
+	0,  // 13: chorus.Replication.event_source:type_name -> chorus.EventSource
+	2,  // 14: chorus.CompareBucketRequest.target:type_name -> chorus.ReplicationID
+	2,  // 15: chorus.SwitchZeroDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
+	28, // 16: chorus.SwitchZeroDowntimeRequest.multipart_ttl:type_name -> google.protobuf.Duration
+	2,  // 17: chorus.SwitchDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
+	15, // 18: chorus.SwitchDowntimeRequest.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
+	27, // 19: chorus.SwitchDowntimeOpts.start_at:type_name -> google.protobuf.Timestamp
+	28, // 20: chorus.SwitchDowntimeOpts.max_duration:type_name -> google.protobuf.Duration
+	1,  // 21: chorus.ReplicationSwitch.last_status:type_name -> chorus.ReplicationSwitch.Status
+	28, // 22: chorus.ReplicationSwitch.multipart_ttl:type_name -> google.protobuf.Duration
+	15, // 23: chorus.ReplicationSwitch.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
+	27, // 24: chorus.ReplicationSwitch.last_started_at:type_name -> google.protobuf.Timestamp
+	27, // 25: chorus.ReplicationSwitch.done_at:type_name -> google.protobuf.Timestamp
+	2,  // 26: chorus.ReplicationSwitch.replication_id:type_name -> chorus.ReplicationID
+	26, // 27: chorus.RoutingsRequest.filter:type_name -> chorus.RoutingsRequest.Filter
+	19, // 28: chorus.RoutingsResponse.user_routings:type_name -> chorus.UserRouting
+	20, // 29: chorus.RoutingsResponse.bucket_routings:type_name -> chorus.BucketRouting
+	2,  // 30: chorus.TestProxyResponse.replications:type_name -> chorus.ReplicationID
+	0,  // 31: chorus.ListReplicationsRequest.Filter.event_source:type_name -> chorus.EventSource
+	9,  // 32: chorus.Policy.AvailableBuckets:input_type -> chorus.AvailableBucketsRequest
+	3,  // 33: chorus.Policy.AddReplication:input_type -> chorus.AddReplicationRequest
+	2,  // 34: chorus.Policy.GetReplication:input_type -> chorus.ReplicationID
+	6,  // 35: chorus.Policy.ListReplications:input_type -> chorus.ListReplicationsRequest
+	2,  // 36: chorus.Policy.StreamReplication:input_type -> chorus.ReplicationID
+	2,  // 37: chorus.Policy.PauseReplication:input_type -> chorus.ReplicationID
+	2,  // 38: chorus.Policy.ResumeReplication:input_type -> chorus.ReplicationID
+	2,  // 39: chorus.Policy.DeleteReplication:input_type -> chorus.ReplicationID
+	4,  // 40: chorus.Policy.UpdateReplicationOptions:input_type -> chorus.UpdateReplicationOptionsRequest
+	13, // 41: chorus.Policy.SwitchWithZeroDowntime:input_type -> chorus.SwitchZeroDowntimeRequest
+	14, // 42: chorus.Policy.SwitchWithDowntime:input_type -> chorus.SwitchDowntimeRequest
+	2,  // 43: chorus.Policy.DeleteSwitch:input_type -> chorus.ReplicationID
+	2,  // 44: chorus.Policy.GetSwitchStatus:input_type -> chorus.ReplicationID
+	17, // 45: chorus.Policy.ListRoutings:input_type -> chorus.RoutingsRequest
+	21, // 46: chorus.Policy.AddRouting:input_type -> chorus.AddRoutingRequest
+	22, // 47: chorus.Policy.DeleteRouting:input_type -> chorus.RoutingID
+	22, // 48: chorus.Policy.BlockRouting:input_type -> chorus.RoutingID
+	22, // 49: chorus.Policy.UnblockRouting:input_type -> chorus.RoutingID
+	23, // 50: chorus.Policy.TestProxy:input_type -> chorus.TestProxyRequest
+	10, // 51: chorus.Policy.AvailableBuckets:output_type -> chorus.AvailableBucketsResponse
+	29, // 52: chorus.Policy.AddReplication:output_type -> google.protobuf.Empty
+	8,  // 53: chorus.Policy.GetReplication:output_type -> chorus.Replication
+	7,  // 54: chorus.Policy.ListReplications:output_type -> chorus.ListReplicationsResponse
+	8,  // 55: chorus.Policy.StreamReplication:output_type -> chorus.Replication
+	29, // 56: chorus.Policy.PauseReplication:output_type -> google.protobuf.Empty
+	29, // 57: chorus.Policy.ResumeReplication:output_type -> google.protobuf.Empty
+	29, // 58: chorus.Policy.DeleteReplication:output_type -> google.protobuf.Empty
+	29, // 59: chorus.Policy.UpdateReplicationOptions:output_type -> google.protobuf.Empty
+	29, // 60: chorus.Policy.SwitchWithZeroDowntime:output_type -> google.protobuf.Empty
+	29, // 61: chorus.Policy.SwitchWithDowntime:output_type -> google.protobuf.Empty
+	29, // 62: chorus.Policy.DeleteSwitch:output_type -> google.protobuf.Empty
+	16, // 63: chorus.Policy.GetSwitchStatus:output_type -> chorus.ReplicationSwitch
+	18, // 64: chorus.Policy.ListRoutings:output_type -> chorus.RoutingsResponse
+	29, // 65: chorus.Policy.AddRouting:output_type -> google.protobuf.Empty
+	29, // 66: chorus.Policy.DeleteRouting:output_type -> google.protobuf.Empty
+	29, // 67: chorus.Policy.BlockRouting:output_type -> google.protobuf.Empty
+	29, // 68: chorus.Policy.UnblockRouting:output_type -> google.protobuf.Empty
+	24, // 69: chorus.Policy.TestProxy:output_type -> chorus.TestProxyResponse
+	51, // [51:70] is the sub-list for method output_type
+	32, // [32:51] is the sub-list for method input_type
+	32, // [32:32] is the sub-list for extension type_name
+	32, // [32:32] is the sub-list for extension extendee
+	0,  // [0:32] is the sub-list for field type_name
 }
 
 func init() { file_chorus_policy_proto_init() }
@@ -2322,23 +2467,24 @@ func file_chorus_policy_proto_init() {
 		return
 	}
 	file_chorus_policy_proto_msgTypes[0].OneofWrappers = []any{}
-	file_chorus_policy_proto_msgTypes[5].OneofWrappers = []any{}
-	file_chorus_policy_proto_msgTypes[10].OneofWrappers = []any{}
+	file_chorus_policy_proto_msgTypes[3].OneofWrappers = []any{}
+	file_chorus_policy_proto_msgTypes[6].OneofWrappers = []any{}
 	file_chorus_policy_proto_msgTypes[11].OneofWrappers = []any{}
 	file_chorus_policy_proto_msgTypes[12].OneofWrappers = []any{}
 	file_chorus_policy_proto_msgTypes[13].OneofWrappers = []any{}
 	file_chorus_policy_proto_msgTypes[14].OneofWrappers = []any{}
-	file_chorus_policy_proto_msgTypes[18].OneofWrappers = []any{}
+	file_chorus_policy_proto_msgTypes[15].OneofWrappers = []any{}
 	file_chorus_policy_proto_msgTypes[19].OneofWrappers = []any{}
-	file_chorus_policy_proto_msgTypes[22].OneofWrappers = []any{}
+	file_chorus_policy_proto_msgTypes[20].OneofWrappers = []any{}
 	file_chorus_policy_proto_msgTypes[23].OneofWrappers = []any{}
+	file_chorus_policy_proto_msgTypes[24].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chorus_policy_proto_rawDesc), len(file_chorus_policy_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   24,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

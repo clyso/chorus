@@ -46,7 +46,7 @@ func StorageRow(in *pb.Storage) string {
 }
 
 func ReplHeader() string {
-	return "NAME\tPROGRESS\tOBJECTS\tEVENTS\tLAG\tPAUSED\tAGE\tARCHIEVED\tHAS_SWITCH"
+	return "NAME\tPROGRESS\tOBJECTS\tEVENTS\tLAG\tPAUSED\tAGE\tARCHIEVED\tHAS_SWITCH\tOPTIONS"
 }
 
 func ReplRow(in *pb.Replication) string {
@@ -58,7 +58,7 @@ func ReplRow(in *pb.Replication) string {
 	if in.HasSwitch {
 		switchStatus = in.SwitchInfo.LastStatus.String()
 	}
-	return fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%v\t%s\t%v\t%s",
+	return fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%v\t%s\t%v\t%s\t%s",
 		id,
 		ToPercentage(p),
 		objects,
@@ -68,7 +68,43 @@ func ReplRow(in *pb.Replication) string {
 		DateToAge(in.CreatedAt),
 		in.IsArchived,
 		switchStatus,
+		ReplOptsToString(in.Opts),
 	)
+}
+
+type ReplOption struct {
+	Field func(*pb.ReplicationOpts) **bool
+	Name  string
+	Usage string
+}
+
+var ReplOptions = []ReplOption{
+	{Name: "versioning", Usage: "copy bucket versioning and all object versions", Field: func(o *pb.ReplicationOpts) **bool { return &o.Versioning }},
+	{Name: "tagging", Usage: "copy object and bucket tags", Field: func(o *pb.ReplicationOpts) **bool { return &o.Tagging }},
+	{Name: "acl", Usage: "copy object and bucket ACLs", Field: func(o *pb.ReplicationOpts) **bool { return &o.Acl }},
+	{Name: "lifecycle", Usage: "copy bucket lifecycle configuration", Field: func(o *pb.ReplicationOpts) **bool { return &o.Lifecycle }},
+	{Name: "policy", Usage: "copy bucket policy", Field: func(o *pb.ReplicationOpts) **bool { return &o.Policy }},
+	{
+		Name:  "preserve-acl-grants",
+		Usage: "copy ACL grants unchanged instead of mapping the source owner to the destination owner",
+		Field: func(o *pb.ReplicationOpts) **bool { return &o.PreserveAclGrants },
+	},
+}
+
+func ReplOptsToString(in *pb.ReplicationOpts) string {
+	if in == nil {
+		return "-"
+	}
+	var res []string
+	for _, o := range ReplOptions {
+		if v := *o.Field(in); v != nil {
+			res = append(res, fmt.Sprintf("%s=%t", o.Name, *v))
+		}
+	}
+	if len(res) == 0 {
+		return "-"
+	}
+	return strings.Join(res, ",")
 }
 
 func ReplIDToString(in *pb.ReplicationID) string {

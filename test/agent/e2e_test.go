@@ -94,8 +94,8 @@ func Test_e2e_s3_notification_webhook(t *testing.T) {
 			ToBucket:    &fromBucket,
 		}
 		_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{
-			Id:   replID,
-			Opts: &pb.ReplicationOpts{EventSource: pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION},
+			Id:          replID,
+			EventSource: pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION,
 		})
 		r.NoError(err)
 

@@ -41,6 +41,10 @@ func (s *svc) HandleBucketACL(ctx context.Context, t *asynq.Task) error {
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("BucketSyncACLPayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
 	}
+	if !features.ACL(ctx) {
+		zerolog.Ctx(ctx).Debug().Msg("ACL feature is disabled: skip bucket ACL sync")
+		return nil
+	}
 	ctx = log.WithBucket(ctx, p.Bucket)
 	logger := zerolog.Ctx(ctx)
 	// acquire rate limits for source and destination storage before proceeding
@@ -75,6 +79,10 @@ func (s *svc) HandleObjectACL(ctx context.Context, t *asynq.Task) error {
 	var p tasks.ObjSyncACLPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("ObjSyncACLPayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
+	}
+	if !features.ACL(ctx) {
+		zerolog.Ctx(ctx).Debug().Msg("ACL feature is disabled: skip object ACL sync")
+		return nil
 	}
 	ctx = log.WithBucket(ctx, p.Object.Bucket)
 	ctx = log.WithObjName(ctx, p.Object.Name)
@@ -169,10 +177,6 @@ func (s *svc) syncBucketACL(ctx context.Context, fromClient, toClient s3client.C
 }
 
 func (s *svc) syncObjectACL(ctx context.Context, fromClient, toClient s3client.Client, replID entity.UniversalReplicationID, object dom.Object) error {
-	if !features.ACL(ctx) {
-		zerolog.Ctx(ctx).Info().Msg("ACL feature is disabled: skip object ACL sync")
-		return nil
-	}
 	fromBucket, toBucket := replID.FromToBuckets(object.Bucket)
 	versions, err := s.versionSvc.GetACL(ctx, replID, object)
 	if err != nil {

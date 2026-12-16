@@ -35,6 +35,13 @@ service Policy {
   // Deletes given replication
   rpc DeleteReplication(ReplicationID) returns (google.protobuf.Empty);
 
+  // Replaces all options of an existing replication.
+  // Errors:
+  //   - NOT_FOUND: the replication does not exist.
+  //   - INVALID_ARGUMENT: the replication is archived.
+  rpc UpdateReplicationOptions(UpdateReplicationOptionsRequest)
+      returns (google.protobuf.Empty);
+
   // Switches source<->destination replication targets without downtime.
   // Zero-downtime switch will take effect immediately on chorus proxy:
   // - all writes will be now routed to replication destination
@@ -140,6 +147,15 @@ message AddReplicationRequest {
   ReplicationID id = 1;
   // OPTIONAL: Additional replication options.
   ReplicationOpts opts = 2;
+  // Determines how ongoing data change events are captured.
+  EventSource event_source = 3;
+}
+
+message UpdateReplicationOptionsRequest {
+  // REQUIRED: replication to change.
+  ReplicationID id = 1;
+  // OPTIONAL: new options of the replication.
+  ReplicationOpts opts = 2;
 }
 
 // Determines how ongoing data change events are captured for replication.
@@ -157,8 +173,34 @@ enum EventSource {
 // Additional replication options for bucket and user-level replications.
 message ReplicationOpts {
   reserved 1; // was agent_url, removed in favor of event_source
-  // Determines how ongoing data change events are captured.
-  EventSource event_source = 2;
+  reserved 2; // was event_source, moved to AddReplicationRequest
+
+  // The options below choose what is copied besides object data. An option
+  // that is not set uses the worker's default from its `features` config.
+
+  // OPTIONAL: if true, bucket versioning is copied to the destination
+  // bucket, and if the source bucket has versioning enabled, all object
+  // versions are copied. If false, only the latest version of each object
+  // is copied.
+  // Applied when the bucket replication starts (the destination bucket is
+  // created), so a later change affects only buckets replicated afterwards.
+  optional bool versioning = 3;
+  // OPTIONAL: if true, object and bucket tags are copied.
+  optional bool tagging = 4;
+  // OPTIONAL: if true, object and bucket ACLs are copied.
+  optional bool acl = 5;
+  // OPTIONAL: if true, the bucket lifecycle configuration is copied.
+  // Applied when the bucket replication starts (the destination bucket is
+  // created), so a later change affects only buckets replicated afterwards.
+  optional bool lifecycle = 6;
+  // OPTIONAL: if true, the bucket policy is copied.
+  // Applied when the bucket replication starts (the destination bucket is
+  // created), so a later change affects only buckets replicated afterwards.
+  optional bool policy = 7;
+  // OPTIONAL: if true, ACL grants are copied unchanged. If false, grants to
+  // the source owner become grants to the destination owner.
+  // Used only when ACLs are copied (see acl).
+  optional bool preserve_acl_grants = 8;
 
   // TODO: implement for https://github.com/clyso/chorus/issues/141
   // message OriginToMeta {
@@ -178,7 +220,7 @@ message ReplicationOpts {
   //
   // // OPTIONAL: allows to copy internal source object properties
   // // as user metadata on destination objects.
-  // optional OriginToMeta origin_to_meta = 6;
+  // optional OriginToMeta origin_to_meta = 9;
 }
 
 // Filters replications list.

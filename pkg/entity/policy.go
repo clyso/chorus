@@ -46,8 +46,15 @@ type UserReplicationPolicy struct {
 }
 
 type ReplicationOptions struct {
-	AgentURL    string
-	EventSource dom.EventSource
+	// A nil option uses the value from the worker's features config.
+	Versioning        *bool
+	Tagging           *bool
+	ACL               *bool
+	Lifecycle         *bool
+	Policy            *bool
+	PreserveACLGrants *bool
+	AgentURL          string
+	EventSource       dom.EventSource
 }
 
 func (p UserReplicationPolicy) LookupID() string {
@@ -99,6 +106,13 @@ type ReplicationStatus struct {
 
 	ArchivedAt *time.Time `redis:"archived_at,omitempty"`
 
+	Versioning        *bool `redis:"versioning,omitempty"`
+	Tagging           *bool `redis:"tagging,omitempty"`
+	ACL               *bool `redis:"acl,omitempty"`
+	Lifecycle         *bool `redis:"lifecycle,omitempty"`
+	Policy            *bool `redis:"policy,omitempty"`
+	PreserveACLGrants *bool `redis:"preserve_acl_grants,omitempty"`
+
 	// Options belongs to status to store in the same hash in Redis.
 	// Embedded stucts are not supported by redis tag parser.
 	// TODO: add other replication options here, like copy origin timestamp, etc.
@@ -112,8 +126,14 @@ type ReplicationStatus struct {
 func StatusFromOptions(opts ReplicationOptions) ReplicationStatus {
 	// TODO: add other replication options here, like copy origin timestamp, etc.
 	return ReplicationStatus{
-		AgentURL:    opts.AgentURL,
-		EventSource: string(opts.EventSource),
+		AgentURL:          opts.AgentURL,
+		EventSource:       string(opts.EventSource),
+		Versioning:        opts.Versioning,
+		Tagging:           opts.Tagging,
+		ACL:               opts.ACL,
+		Lifecycle:         opts.Lifecycle,
+		Policy:            opts.Policy,
+		PreserveACLGrants: opts.PreserveACLGrants,
 	}
 }
 

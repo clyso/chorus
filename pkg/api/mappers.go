@@ -54,6 +54,7 @@ func replicationToPb(id entity.UniversalReplicationID, value entity.ReplicationS
 		EventLag:      durationToPb(value.Latency()),
 		SwitchInfo:    toPbSwitchStatus(value.Switch),
 		EventSource:   eventSourceFromStatus(value.ReplicationStatus),
+		Opts:          replicationOptsToPb(value.ReplicationStatus),
 		WebhookUrl:    webhookURLFromStatus(value.ReplicationStatus),
 		DisableProxy:  value.DisableProxy,
 	}
@@ -83,6 +84,34 @@ func eventSourceFromStatus(s *entity.ReplicationStatus) pb.EventSource {
 			return pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION
 		}
 		return pb.EventSource_EVENT_SOURCE_PROXY
+	}
+}
+
+func replicationOptsToPb(s *entity.ReplicationStatus) *pb.ReplicationOpts {
+	if s == nil {
+		return nil
+	}
+	return &pb.ReplicationOpts{
+		Versioning:        s.Versioning,
+		Tagging:           s.Tagging,
+		Acl:               s.ACL,
+		Lifecycle:         s.Lifecycle,
+		Policy:            s.Policy,
+		PreserveAclGrants: s.PreserveACLGrants,
+	}
+}
+
+func pbToReplicationOpts(in *pb.ReplicationOpts) entity.ReplicationOptions {
+	if in == nil {
+		return entity.ReplicationOptions{}
+	}
+	return entity.ReplicationOptions{
+		Versioning:        in.Versioning,
+		Tagging:           in.Tagging,
+		ACL:               in.Acl,
+		Lifecycle:         in.Lifecycle,
+		Policy:            in.Policy,
+		PreserveACLGrants: in.PreserveAclGrants,
 	}
 }
 

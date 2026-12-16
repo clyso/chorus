@@ -112,6 +112,8 @@ existingCredentialsSecret: ""
 # =============================================================================
 # FEATURES
 # =============================================================================
+# Default replication options of the worker. Each replication can set its own
+# values with chorctl repl add and chorctl repl update.
 features:
   tagging: true
   acl: true

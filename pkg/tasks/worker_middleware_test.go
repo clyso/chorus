@@ -14,10 +14,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/clyso/chorus/pkg/entity"
+	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/testutil"
 )
 
-func Test_DropStaleReplicationTasks(t *testing.T) {
+func Test_ReplicationMiddleware(t *testing.T) {
+	features.Set(&features.Config{Tagging: false})
+	t.Cleanup(func() { features.Set(nil) })
+	replicationStatus := entity.ReplicationStatus{Tagging: new(true)}
 	replID := entity.UniversalFromUserReplication(entity.UserReplicationPolicy{
 		User:        "user",
 		FromStorage: "main",
@@ -40,6 +44,7 @@ func Test_DropStaleReplicationTasks(t *testing.T) {
 		wantGenerationGet bool
 		wantRetry         bool
 		wantArchived      bool
+		wantTagging       bool
 	}{
 		{
 			name:              "current generation",
@@ -48,6 +53,7 @@ func Test_DropStaleReplicationTasks(t *testing.T) {
 			currentGeneration: 2,
 			wantProcessed:     true,
 			wantGenerationGet: true,
+			wantTagging:       true,
 		},
 		{
 			name:              "deleted replication",
@@ -70,6 +76,7 @@ func Test_DropStaleReplicationTasks(t *testing.T) {
 			currentGeneration: 0,
 			wantProcessed:     true,
 			wantGenerationGet: true,
+			wantTagging:       true,
 		},
 		{
 			name:              "legacy task of replication created after upgrade",
@@ -112,14 +119,15 @@ func Test_DropStaleReplicationTasks(t *testing.T) {
 
 			var mu sync.Mutex
 			var requestedIDs []entity.UniversalReplicationID
-			currentGeneration := func(_ context.Context, id entity.UniversalReplicationID) (int64, error) {
+			generationAndStatus := func(_ context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				requestedIDs = append(requestedIDs, id)
-				return tt.currentGeneration, tt.generationErr
+				return tt.currentGeneration, replicationStatus, tt.generationErr
 			}
-			var processed atomic.Bool
-			handler := DropStaleReplicationTasks(currentGeneration)(asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
+			var processed, tagging atomic.Bool
+			handler := ReplicationMiddleware(generationAndStatus)(asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
+				tagging.Store(features.Tagging(ctx))
 				processed.Store(true)
 				return nil
 			}))
@@ -141,6 +149,7 @@ func Test_DropStaleReplicationTasks(t *testing.T) {
 				return err == nil && info.Size == wantRetry+wantArchived && info.Retry == wantRetry && info.Archived == wantArchived
 			}, 5*time.Second, 10*time.Millisecond, "task reaches expected state")
 			r.Equal(tt.wantProcessed, processed.Load())
+			r.Equal(tt.wantTagging, tagging.Load(), "replication options apply only to tasks in replication queues")
 
 			mu.Lock()
 			defer mu.Unlock()

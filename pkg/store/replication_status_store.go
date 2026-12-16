@@ -29,6 +29,8 @@ import (
 Replication status stores historical information about replication jobs.
 - Status is NOT USED by chorus business logic, it is only used for monitoring and reporting purposes.
 - Status cannot be changed directly - it is updated by replication workers during replication process.
+- Replication options stored in the status are the exception: workers apply them to replication tasks,
+  and the API can change them.
 - Status is deleted together with its replication policy. A switch archives the status of the replication it replaces
   instead of deleting it.
 
@@ -123,6 +125,11 @@ func (r *BucketReplicationStatusStore) AddOp(ctx context.Context, id entity.Buck
 	res["add index"] = r.index.AddOp(ctx, id.User, id).Status()
 	res["add info"] = r.status.SetOp(ctx, id, status)
 	return JoinRedisOperationStatusWithMessages("add bucket replication status", res)
+}
+
+// UpdateOptionsOp writes the replication options of status and removes the ones that are nil. Other status fields are not changed.
+func (r *BucketReplicationStatusStore) UpdateOptionsOp(ctx context.Context, id entity.BucketReplicationPolicy, status entity.ReplicationStatus) OperationStatus {
+	return updateOptionsOp(ctx, r.status, id, status)
 }
 
 func (r *BucketReplicationStatusStore) ArchieveOp(ctx context.Context, id entity.BucketReplicationPolicy) OperationStatus {
@@ -225,6 +232,11 @@ func (r *UserReplicationStatusStore) AddOp(ctx context.Context, id entity.UserRe
 	return JoinRedisOperationStatusWithMessages("add user replication status", res)
 }
 
+// UpdateOptionsOp writes the replication options of status and removes the ones that are nil. Other status fields are not changed.
+func (r *UserReplicationStatusStore) UpdateOptionsOp(ctx context.Context, id entity.UserReplicationPolicy, status entity.ReplicationStatus) OperationStatus {
+	return updateOptionsOp(ctx, r.status, id, status)
+}
+
 func (r *UserReplicationStatusStore) ArchieveOp(ctx context.Context, id entity.UserReplicationPolicy) OperationStatus {
 	res := map[string]OperationStatus{}
 	res["set archived"] = r.status.SetFieldOp(ctx, id, "archived", true).Status()
@@ -237,6 +249,26 @@ func (r *UserReplicationStatusStore) DeleteOp(ctx context.Context, id entity.Use
 	res["remove index"] = r.index.RemoveOp(ctx, "", id).Status()
 	res["remove info"] = r.status.DropOp(ctx, id).Status()
 	return JoinRedisOperationStatusWithMessages("delete user replication status", res)
+}
+
+func updateOptionsOp[ID any](ctx context.Context, hash *RedisIDKeyHash[ID, entity.ReplicationStatus], id ID, status entity.ReplicationStatus) OperationStatus {
+	options := map[string]*bool{
+		"versioning":          status.Versioning,
+		"tagging":             status.Tagging,
+		"acl":                 status.ACL,
+		"lifecycle":           status.Lifecycle,
+		"policy":              status.Policy,
+		"preserve_acl_grants": status.PreserveACLGrants,
+	}
+	res := map[string]OperationStatus{}
+	for field, value := range options {
+		if value == nil {
+			res[field] = hash.DelFieldOp(ctx, id, field).Status()
+		} else {
+			res[field] = hash.SetFieldOp(ctx, id, field, *value).Status()
+		}
+	}
+	return JoinRedisOperationStatusWithMessages("update replication options", res)
 }
 
 // -------------------------------- ID converters --------------------------------
