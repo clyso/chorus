@@ -58,7 +58,7 @@ External webhook event source (e.g. Swift access log exporter):
   chorctl repl add --from main --to follower --user admin --event-source webhook`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		if raToBucket != "" && raFromBucket == "" {
-			return fmt.Errorf("--to-bucket must be set when --from-bucket is set")
+			return fmt.Errorf("--from-bucket must be set when --to-bucket is set")
 		}
 		if raEventSource != "" && raEventSource != "proxy" && raEventSource != "s3-notification" && raEventSource != "webhook" {
 			return fmt.Errorf("--event-source must be one of: proxy, s3-notification, webhook")
