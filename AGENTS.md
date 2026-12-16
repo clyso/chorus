@@ -140,6 +140,9 @@ Storage credentials can be configured statically in config or dynamically via th
 
 - Unexported unless used outside the package. Declare variables right before first use.
 - Comment only non-obvious logic; no comments that restate the code.
+- Write comments for someone reading the code after it is merged, not for the reviewer of the change. Do not describe the change, its history or why it was made ("now", "moved", "no longer", "cannot be changed with the new RPC").
+- Do not add or rewrite comments on code whose behaviour your change does not touch.
+- Proto comments are API docs for a caller who knows S3 and the Chorus public API, not its internals. Say what a field means, its default, and when it takes effect. State each fact once, where the caller looks for it, e.g. enum values on the enum, not on every field that uses it.
 - Use the shared sentinel errors in `pkg/dom` (`ErrNotFound`, `ErrInvalidArg`, ...) instead of package-local ones. Compare errors with `errors.Is`, never `==`.
 - Do not assume S3, Ceph RGW or other storage behaviour from general knowledge: verify it against docs, source or a test with a real storage.
 
