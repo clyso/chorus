@@ -24,15 +24,18 @@ import (
 )
 
 var (
-	ErrInternal             = errors.New("InternalError")
-	ErrNotImplemented       = errors.New("NotImplemented")
-	ErrInvalidStorageConfig = errors.New("InvalidStorageConfig")
-	ErrAlreadyExists        = errors.New("AlreadyExists")
-	ErrNotFound             = errors.New("NotFound")
-	ErrInvalidArg           = errors.New("InvalidArg")
-	ErrAuth                 = errors.New("AuthError")
-	ErrPolicy               = errors.New("PolicyError")
-	ErrRoutingBlock         = errors.New("RoutingBlockedError")
+	ErrInternal               = errors.New("InternalError")
+	ErrNotImplemented         = errors.New("NotImplemented")
+	ErrInvalidStorageConfig   = errors.New("InvalidStorageConfig")
+	ErrS3ClientLookup         = errors.New("S3ClientLookupFailed")
+	ErrCredentialsUnavailable = errors.New("CredentialsUnavailable")
+	ErrStorageUnavailable     = errors.New("StorageUnavailable")
+	ErrAlreadyExists          = errors.New("AlreadyExists")
+	ErrNotFound               = errors.New("NotFound")
+	ErrInvalidArg             = errors.New("InvalidArg")
+	ErrAuth                   = errors.New("AuthError")
+	ErrPolicy                 = errors.New("PolicyError")
+	ErrRoutingBlock           = errors.New("RoutingBlockedError")
 )
 
 func ErrCode(err error) int {

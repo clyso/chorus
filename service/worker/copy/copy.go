@@ -24,7 +24,9 @@ import (
 	"slices"
 	"time"
 
-	awss3 "github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
 	"github.com/rs/zerolog"
@@ -272,7 +274,7 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to F
 		case from.Version != "" && isNotFound(err):
 			// Ceph RGW answers a delete marker version with 404 and without the delete marker header:
 			// tell it apart from a missing version by the object versions list.
-			isDeleteMarker, listErr := r.isDeleteMarkerVersion(ctx, user, from)
+			isDeleteMarker, listErr := isDeleteMarkerVersion(ctx, objstore.WrapS3common(fromClient), from)
 			if listErr != nil {
 				return fmt.Errorf("unable to list from object versions: %w", listErr)
 			}
@@ -406,8 +408,10 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to F
 	}
 
 	if features.ACL(ctx) {
-		if err := r.CopyACLs(ctx, user, from, to); err != nil {
-			return fmt.Errorf("unable to copy acl %w", err)
+		// Keep the clients that performed the upload. A retry can skip an
+		// already copied object before it gets another chance to set the ACL.
+		if err := copyObjectACL(ctx, fromClient, toClient, from, to, provider); err != nil {
+			return fmt.Errorf("unable to copy object ACL: %w", err)
 		}
 	}
 
@@ -440,12 +444,8 @@ func (r *sourceReader) setErr(err error) {
 	}
 }
 
-func (r *S3CopySvc) isDeleteMarkerVersion(ctx context.Context, user string, file File) (bool, error) {
-	client, err := r.clientRegistry.AsCommon(ctx, file.Storage, user)
-	if err != nil {
-		return false, fmt.Errorf("unable to get %s storage client: %w", file.Storage, err)
-	}
-	// the listing is read to the end: stopping it early leaks the minio-go listing goroutine
+func isDeleteMarkerVersion(ctx context.Context, client objstore.Common, file File) (bool, error) {
+	// Drain the listing so the minio-go producer can exit.
 	isDeleteMarker := false
 	for object, err := range client.ObjectVersions(ctx, file.Bucket, file.Name) {
 		if errors.Is(err, objstore.ErrBucketDoesntExist) {
@@ -458,6 +458,7 @@ func (r *S3CopySvc) isDeleteMarkerVersion(ctx context.Context, user string, file
 			isDeleteMarker = object.IsDeleteMarker
 		}
 	}
+
 	return isDeleteMarker, nil
 }
 
@@ -466,21 +467,28 @@ func isNotFound(err error) bool {
 	return errors.As(err, &errorResp) && (errorResp.Code == minio.NoSuchKey || errorResp.StatusCode == http.StatusNotFound)
 }
 
+// CopyACLs resolves current clients for an independent ACL task. Client lookup
+// failures wrap dom.ErrS3ClientLookup so the worker can apply its retry policy.
 func (r *S3CopySvc) CopyACLs(ctx context.Context, user string, from File, to File) error {
 	fromClient, err := r.clientRegistry.AsS3(ctx, from.Storage, user)
 	if err != nil {
-		return fmt.Errorf("unable to get from client: %w", err)
+		return fmt.Errorf("unable to get source client for storage %q: %w: %w", from.Storage, dom.ErrS3ClientLookup, err)
 	}
+
 	toClient, err := r.clientRegistry.AsS3(ctx, to.Storage, user)
 	if err != nil {
-		return fmt.Errorf("unable to get to client: %w", err)
+		return fmt.Errorf("unable to get destination client for storage %q: %w: %w", to.Storage, dom.ErrS3ClientLookup, err)
 	}
-	// check if copy ACL supported for versioned objects with the same version ID
+
 	toStorage, err := r.credsSvc.GetS3Address(to.Storage)
 	if err != nil {
-		return fmt.Errorf("unable to get to storage address: %w", err)
+		return fmt.Errorf("unable to get destination storage address for object ACL: %w", err)
 	}
-	toProvider := toStorage.Provider
+
+	return copyObjectACL(ctx, fromClient, toClient, from, to, toStorage.Provider)
+}
+
+func copyObjectACL(ctx context.Context, fromClient, toClient s3client.Client, from, to File, toProvider s3.Provider) error {
 	isVersioned := from.Version != ""
 	sameVersion := from.Version == to.Version
 	if isVersioned && sameVersion && !toProvider.SupportsRetainVersionID() {
@@ -489,10 +497,10 @@ func (r *S3CopySvc) CopyACLs(ctx context.Context, user string, from File, to Fil
 		return nil
 	}
 
-	fromACL, err := fromClient.AWS().GetObjectAclWithContext(ctx, &awss3.GetObjectAclInput{
+	fromACL, err := fromClient.AWS().GetObjectAcl(ctx, &awss3.GetObjectAclInput{
 		Bucket:    &from.Bucket,
 		Key:       &from.Name,
-		VersionId: &from.Version,
+		VersionId: from.versionID(),
 	})
 	if err != nil {
 		if s3client.AwsErrRetry(err) {
@@ -502,10 +510,10 @@ func (r *S3CopySvc) CopyACLs(ctx context.Context, user string, from File, to Fil
 		return nil
 	}
 
-	toACL, err := toClient.AWS().GetObjectAclWithContext(ctx, &awss3.GetObjectAclInput{
+	toACL, err := toClient.AWS().GetObjectAcl(ctx, &awss3.GetObjectAclInput{
 		Bucket:    &to.Bucket,
 		Key:       &to.Name,
-		VersionId: &to.Version,
+		VersionId: to.versionID(),
 	})
 	if err != nil {
 		if s3client.AwsErrRetry(err) {
@@ -515,16 +523,21 @@ func (r *S3CopySvc) CopyACLs(ctx context.Context, user string, from File, to Fil
 		return nil
 	}
 
-	var toOwnerID *string
-	if toACL != nil && toACL.Owner != nil {
-		toOwnerID = toACL.Owner.ID
+	if IsMinIOPlaceholderACL(fromACL.Owner, fromACL.Grants) || IsMinIOPlaceholderACL(toACL.Owner, toACL.Grants) {
+		zerolog.Ctx(ctx).Debug().Msg("skipping object ACL sync for a MinIO placeholder ACL")
+		return nil
 	}
 
-	_, err = toClient.AWS().PutObjectAclWithContext(ctx, &awss3.PutObjectAclInput{
-		AccessControlPolicy: MapOwnersACL(fromACL.Owner, fromACL.Grants, toOwnerID, features.PreserveACLGrants(ctx)),
+	policy, err := MapOwnersACL(fromACL.Owner, fromACL.Grants, toACL.Owner, features.PreserveACLGrants(ctx))
+	if err != nil {
+		return fmt.Errorf("unable to map object ACL: %w", err)
+	}
+
+	_, err = toClient.AWS().PutObjectAcl(ctx, &awss3.PutObjectAclInput{
+		AccessControlPolicy: policy,
 		Bucket:              &to.Bucket,
 		Key:                 &to.Name,
-		VersionId:           &to.Version,
+		VersionId:           to.versionID(),
 	})
 	if err != nil {
 		if s3client.AwsErrRetry(err) {
@@ -537,47 +550,74 @@ func (r *S3CopySvc) CopyACLs(ctx context.Context, user string, from File, to Fil
 	return nil
 }
 
-func MapOwnersACL(srcOwner *awss3.Owner, srcGrants []*awss3.Grant, dstOwner *string, preserveACLGrants bool) *awss3.AccessControlPolicy {
-	destGrants := make([]*awss3.Grant, 0, len(srcGrants))
-	for _, grant := range srcGrants {
-		var destID *string
-		if preserveACLGrants {
-			destID = grant.Grantee.ID
-		} else {
-			destID = srcOwnerToDestOwner(grant.Grantee.ID, srcOwner.ID, dstOwner)
-		}
-
-		destGrant := &awss3.Grant{
-			Grantee: &awss3.Grantee{
-				ID:           destID,
-				EmailAddress: grant.Grantee.EmailAddress,
-				Type:         grant.Grantee.Type,
-				URI:          grant.Grantee.URI,
-				DisplayName:  grant.Grantee.DisplayName,
-			},
-			Permission: grant.Permission,
-		}
-		destGrants = append(destGrants, destGrant)
+// An omitted version selects the current object. An explicit empty version is a different request.
+func (f File) versionID() *string {
+	if f.Version == "" {
+		return nil
 	}
-
-	res := &awss3.AccessControlPolicy{
-		Grants: destGrants,
-	}
-	if srcOwner != nil {
-		res.Owner = &awss3.Owner{
-			ID:          srcOwnerToDestOwner(srcOwner.ID, srcOwner.ID, dstOwner),
-			DisplayName: srcOwner.DisplayName,
-		}
-	}
-
-	return res
+	return &f.Version
 }
 
-func srcOwnerToDestOwner(owner, srcBucketOwner, dstBucketOwner *string) *string {
-	if owner == nil || *owner != *srcBucketOwner {
-		return owner
+// IsMinIOPlaceholderACL recognizes the synthetic FULL_CONTROL response returned
+// by MinIO's bucket and object ACL handlers. It has no owner or user to transfer.
+func IsMinIOPlaceholderACL(owner *types.Owner, grants []types.Grant) bool {
+	if owner != nil && aws.ToString(owner.ID) != "" {
+		return false
 	}
-	return dstBucketOwner
+	if len(grants) != 1 || grants[0].Permission != types.PermissionFullControl {
+		return false
+	}
+
+	grantee := grants[0].Grantee
+	return grantee != nil && grantee.Type == types.TypeCanonicalUser && aws.ToString(grantee.ID) == ""
+}
+
+// MapOwnersACL transfers ownership to the destination while retaining grants for
+// other users and groups. Preserve mode also retains the source owner's grant.
+func MapOwnersACL(source *types.Owner, grants []types.Grant, destination *types.Owner, preserve bool) (*types.AccessControlPolicy, error) {
+	if len(grants) == 0 && (source == nil || aws.ToString(source.ID) == "") {
+		return nil, errors.New("source ACL has neither an owner nor any grants")
+	}
+
+	policy := &types.AccessControlPolicy{
+		Grants: make([]types.Grant, len(grants)),
+	}
+	if source != nil && destination != nil {
+		policy.Owner = &types.Owner{
+			ID:          destination.ID,
+			DisplayName: source.DisplayName,
+		}
+	}
+
+	for i, grant := range grants {
+		if grant.Grantee == nil {
+			return nil, errors.New("ACL grant has no grantee")
+		}
+
+		grantee := *grant.Grantee
+		if grantee.Type == types.TypeCanonicalUser && aws.ToString(grantee.ID) == "" {
+			return nil, errors.New("unable to identify the canonical user in the ACL grant")
+		}
+
+		if !preserve && grantee.ID != nil {
+			if source == nil || aws.ToString(source.ID) == "" {
+				return nil, errors.New("unable to identify the source ACL owner")
+			}
+			if *grantee.ID == *source.ID {
+				if destination == nil || aws.ToString(destination.ID) == "" {
+					return nil, errors.New("unable to identify the destination ACL owner")
+				}
+				grantee.ID = destination.ID
+			}
+		}
+
+		policy.Grants[i] = types.Grant{
+			Grantee:    &grantee,
+			Permission: grant.Permission,
+		}
+	}
+
+	return policy, nil
 }
 
 func applyStandardHeaders(opts *minio.PutObjectOptions, stat minio.ObjectInfo) {

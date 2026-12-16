@@ -55,8 +55,15 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	if err := conf.Validate(); err != nil {
 		return err
 	}
+
 	features.Set(conf.Features)
 	logger := log.GetLogger(conf.Log, app.App, app.AppID)
+	return Serve(ctx, app, conf, logger)
+}
+
+// Serve runs the worker with validated settings in a process that already
+// initialized its logger and feature flags. Use Start for a standalone service.
+func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Logger) error {
 	logger.Info().
 		Str("version", app.Version).
 		Str("commit", app.Commit).
@@ -72,6 +79,10 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 
 	appRedis := util.NewRedis(conf.Redis, conf.Redis.MetaDB)
 	defer appRedis.Close()
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	err = appRedis.Ping(ctx).Err()
 	if err != nil {
 		return fmt.Errorf("%w: unable to reach app redis", err)
@@ -93,7 +104,11 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		return fmt.Errorf("%w: unable to instrument tracing app redis", err)
 	}
 
-	credsSvc, err := objstore.NewCredsSvc(ctx, &conf.Storage, appRedis)
+	credsConf := conf.Storage
+	if conf.Redis.Sentinel.MasterName != "" {
+		credsConf.DynamicCredentials.Notifications = false
+	}
+	credsSvc, err := objstore.NewCredsSvcWithProviders(ctx, &credsConf, appRedis, conf.CredentialProviders)
 	if err != nil {
 		return err
 	}

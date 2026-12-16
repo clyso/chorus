@@ -18,11 +18,13 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/hibiken/asynq"
 
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/meta"
 	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/ratelimit"
@@ -104,14 +106,28 @@ func New(conf *Config, credsSvc objstore.CredsService, clients objstore.Clients,
 func (s *svc) getClients(ctx context.Context, user, fromStorage, toStorage string) (fromClient s3client.Client, toClient s3client.Client, err error) {
 	fromClient, err = s.clients.AsS3(ctx, fromStorage, user)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to get %q s3 client: %w: %w", fromStorage, err, asynq.SkipRetry)
+		return nil, nil, fmt.Errorf("unable to get S3 client for source storage %q: %w", fromStorage, applyS3ClientRetryPolicy(err))
 	}
 
 	toClient, err = s.clients.AsS3(ctx, toStorage, user)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to get %q s3 client: %w: %w", toStorage, err, asynq.SkipRetry)
+		return nil, nil, fmt.Errorf("unable to get S3 client for destination storage %q: %w", toStorage, applyS3ClientRetryPolicy(err))
 	}
 	return
+}
+
+// applyS3ClientRetryPolicy allows another attempt when the credentials or
+// endpoint are unavailable or the task was interrupted. Invalid settings and
+// unknown users need operator action and stop the migration.
+func applyS3ClientRetryPolicy(err error) error {
+	if errors.Is(err, dom.ErrCredentialsUnavailable) ||
+		errors.Is(err, dom.ErrStorageUnavailable) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
 }
 
 func (s *svc) rateLimit(ctx context.Context, storage string, methods ...s3.Method) error {

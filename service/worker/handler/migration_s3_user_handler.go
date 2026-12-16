@@ -44,7 +44,7 @@ func (s *svc) HandleMigrationS3User(ctx context.Context, t *asynq.Task) error {
 
 	fromClient, err := s.clients.AsS3(ctx, p.ID.FromStorage(), p.ID.User())
 	if err != nil {
-		return fmt.Errorf("migration bucket list obj: unable to get %q s3 client: %w: %w", p.ID.FromStorage(), err, asynq.SkipRetry)
+		return fmt.Errorf("unable to get S3 client for storage %q while listing user buckets: %w", p.ID.FromStorage(), applyS3ClientRetryPolicy(err))
 	}
 
 	// iterate through account containers

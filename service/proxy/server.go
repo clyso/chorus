@@ -26,6 +26,7 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/extra/redisotel/v9"
 	"github.com/redis/go-redis/v9"
+	"github.com/rs/zerolog"
 
 	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
@@ -54,6 +55,12 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	}
 
 	logger := log.GetLogger(conf.Log, app.App, app.AppID)
+	return Serve(ctx, app, conf, logger)
+}
+
+// Serve runs the proxy with validated settings and an initialized logger.
+// Use Start for a standalone service.
+func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Logger) error {
 	logger.Info().
 		Str("version", app.Version).
 		Str("commit", app.Commit).
@@ -69,6 +76,10 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 
 	appRedis := util.NewRedis(conf.Redis, conf.Redis.MetaDB)
 	defer appRedis.Close()
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	err = appRedis.Ping(ctx).Err()
 	if err != nil {
 		return fmt.Errorf("%w: unable to reach app redis", err)
@@ -100,7 +111,28 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	if err != nil {
 		return err
 	}
-	policySvc, err := policy.NewService(ctx, confRedis, queueSvc, conf.Storage.Main, conf.Storage.DisableProxy, nil)
+
+	// Policy checks saved bucket replications by owner. Static and Redis
+	// aliases are available before the first provider read, just as on Worker.
+	var credsSvc objstore.CredsService
+	var users []string
+	if len(conf.Storage.S3Storages()) != 0 {
+		credsConf, err := ProxyToCredsConf(conf.Storage)
+		if err != nil {
+			return err
+		}
+		if conf.Redis.Sentinel.MasterName != "" {
+			credsConf.DynamicCredentials.Notifications = false
+		}
+
+		credsSvc, err = objstore.NewCredsSvcWithProviders(ctx, &credsConf, appRedis, conf.CredentialProviders)
+		if err != nil {
+			return err
+		}
+		users = credsSvc.ListAllUsers()
+	}
+
+	policySvc, err := policy.NewService(ctx, confRedis, queueSvc, conf.Storage.Main, conf.Storage.DisableProxy, users)
 	if err != nil {
 		return err
 	}
@@ -113,6 +145,7 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		MetricsMiddleware: nil,
 		PolicyMiddleware:  router.PolicyMiddleware(policySvc),
 	}
+
 	if conf.Metrics.Enabled {
 		proxyConfig.MetricsMiddleware = metrics.ProxyMiddleware()
 	}
@@ -122,20 +155,14 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	if conf.Cors.Enabled {
 		proxyConfig.CorsMiddleware = cors.HttpMiddleware(conf.Cors)
 	}
-	if s3Conf := conf.Storage.S3Storages(); len(s3Conf) != 0 {
+
+	if credsSvc != nil {
 		metricsSvc := metrics.NewS3Service(conf.Metrics.Enabled)
-		credsConf, err := ProxyToCredsConf(conf.Storage)
-		if err != nil {
-			return err
-		}
-		credsSvc, err := objstore.NewCredsSvc(ctx, &credsConf, appRedis)
-		if err != nil {
-			return err
-		}
 		clientRegistry, err := objstore.NewRegistry(ctx, credsSvc, metricsSvc)
 		if err != nil {
 			return err
 		}
+
 		routeSvc := router.NewS3Router(clientRegistry, verSvc, uploadSvc, limiter)
 		replSvc := replication.NewS3(queueSvc, verSvc, policySvc)
 		authCheck := auth.Middleware(conf.Auth, credsSvc, conf.Address)
@@ -147,6 +174,7 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		}
 		logger.Info().Msg("s3 proxy configured")
 	}
+
 	if swiftConf := conf.Storage.SwiftStorages(); len(swiftConf) != 0 {
 		routeSvc := router.NewSwiftRouter(swiftConf, limiter)
 		replSvc := replication.NewSwift(queueSvc, policySvc)
@@ -158,11 +186,16 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		}
 		logger.Info().Msg("swift proxy configured")
 	}
+
 	proxyMux, err := router.New(proxyConfig)
 	if err != nil {
 		return err
 	}
-	proxyServer := http.Server{Addr: fmt.Sprintf(":%d", conf.Port), Handler: proxyMux}
+
+	proxyServer := http.Server{
+		Addr:    fmt.Sprintf(":%d", conf.Port),
+		Handler: proxyMux,
+	}
 
 	server := util.NewServer()
 	err = server.Add("proxy_http", func(_ context.Context) error {
@@ -174,9 +207,10 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	logger.Info().Msg("proxy created")
 
 	credentials := []map[string]s3.CredentialsV4{conf.Auth.Custom}
-	if s3torageConf, ok := conf.Storage.S3Storages()[conf.Auth.UseStorage]; ok {
-		credentials = append(credentials, s3torageConf.Credentials)
+	if storage, ok := conf.Storage.S3Storages()[conf.Auth.UseStorage]; ok {
+		credentials = append(credentials, storage.Credentials)
 	}
+
 	err = server.Add("proxy_request_reply", func(ctx context.Context) error {
 		return rpc.ProxyServe(ctx, appRedis, requestReplyServer(conf.Address, credentials...))
 	}, func(ctx context.Context) error { return nil })
@@ -198,8 +232,9 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 
 func requestReplyServer(proxyUrl string, credentials ...map[string]s3.CredentialsV4) rpc.ProxyGetCredentials {
 	creds := make([]*pb.Credential, 0)
-	for _, c := range credentials {
-		for alias, cred := range c {
+	for _, pairs := range credentials {
+		for alias, raw := range pairs {
+			cred := objstore.LiteralS3Credentials(raw)
 			creds = append(creds, &pb.Credential{
 				Alias:     alias,
 				AccessKey: cred.AccessKeyID,

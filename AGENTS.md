@@ -76,7 +76,7 @@ E2E tests live in `test/` and run Chorus in-process. Two kinds of storage backen
 
 Reuse the helpers in `test/app` and `test/env` instead of writing new setup code.
 
-Ginkgo is deprecated: do not use it in new tests. `test/diff`, `test/env` and `test/versioned` still have legacy Ginkgo suites.
+Use testify for new tests and suites. See `test/diff`, `test/env` and `test/versioned` for suite examples.
 
 ```bash
 go test ./test/ ./test/migration/   # fake S3 only

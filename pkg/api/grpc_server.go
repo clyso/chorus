@@ -175,6 +175,12 @@ func convertApiError(ctx context.Context, err error) error {
 	var mappedErr error
 	var retryErr *dom.ErrRateLimitExceeded
 	switch {
+	case errors.Is(err, dom.ErrCredentialsUnavailable):
+		code = codes.Unavailable
+		mappedErr = dom.ErrCredentialsUnavailable
+	case errors.Is(err, dom.ErrStorageUnavailable):
+		code = codes.Unavailable
+		mappedErr = dom.ErrStorageUnavailable
 	case errors.Is(err, dom.ErrInternal):
 		code = codes.Internal
 		mappedErr = dom.ErrInternal

@@ -68,6 +68,15 @@ func (c *Config) Validate() error {
 	if err := ValidateAuth(c.Storage, c.Auth); err != nil {
 		return err
 	}
+
+	for name, storage := range c.Storage.S3Storages() {
+		if err := objstore.ValidateS3References(storage.Credentials, c.CredentialProviders); err != nil {
+			return fmt.Errorf("invalid credentials for storage %q: %w", name, err)
+		}
+	}
+	if c.Auth != nil {
+		return objstore.ValidateS3References(c.Auth.Custom, c.CredentialProviders)
+	}
 	return nil
 }
 
@@ -84,11 +93,12 @@ func ValidateAuth(storage Storages, auth *auth.Config) error {
 			return fmt.Errorf("proxy config: auth UseStorage points to unknown storage")
 		}
 	}
-	if len(auth.Custom) != 0 {
-		for user := range auth.Custom {
-			if err := storage.Exists(storage.Main, user); err != nil {
-				return fmt.Errorf("proxy config: auth custom credentials unknown user %q", user)
-			}
+	for user, pair := range auth.Custom {
+		if err := storage.Exists(storage.Main, user); err != nil {
+			return fmt.Errorf("proxy config: auth custom credentials unknown user %q", user)
+		}
+		if err := pair.Validate(); err != nil {
+			return fmt.Errorf("invalid custom Proxy credentials for user %q: %w", user, err)
 		}
 	}
 	if auth.UseStorage == "" && len(auth.Custom) == 0 {

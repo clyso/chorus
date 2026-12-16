@@ -22,10 +22,13 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"slices"
 	"testing"
 	"time"
 
-	aws_s3 "github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/stretchr/testify/require"
@@ -37,14 +40,112 @@ import (
 	"github.com/clyso/chorus/test/app"
 )
 
-func TestApi_ZeroDowntimeSwitch(t *testing.T) {
-	e := app.SetupEmbedded(t, workerConf, proxyConf)
-	tstCtx := t.Context()
-	var (
-		bucket = "switch-bucket"
-	)
+const (
+	switchPartSize       = 1024
+	switchWriteCount     = 500
+	switchObjectType     = "binary/octet-stream"
+	switchWriteHeadStart = 666 * time.Millisecond
+)
 
+func (obj testObj) put(ctx context.Context, client *mclient.Client, options mclient.PutObjectOptions) error {
+	data := bytes.NewReader(obj.data)
+	_, err := client.PutObject(ctx, obj.bucket, obj.name, data, data.Size(), options)
+	if err != nil {
+		return fmt.Errorf("unable to upload %q to %s: %w", obj.name, client.EndpointURL(), err)
+	}
+	return nil
+}
+
+func (obj testObj) checkAfterSwitch(t *testing.T, client *mclient.Client) {
+	t.Helper()
 	r := require.New(t)
+	ctx := t.Context()
+	endpoint := client.EndpointURL()
+
+	// A failed request alone cannot establish that the deletion replicated.
+	if obj.data == nil {
+		_, err := client.StatObject(ctx, obj.bucket, obj.name, mclient.StatObjectOptions{})
+		var response mclient.ErrorResponse
+		r.ErrorAs(err, &response, "checking deletion of %q at %s", obj.name, endpoint)
+		r.Equal(mclient.NoSuchKey, response.Code, "checking deletion of %q at %s", obj.name, endpoint)
+		return
+	}
+
+	object, err := client.GetObject(ctx, obj.bucket, obj.name, mclient.GetObjectOptions{})
+	r.NoError(err, "opening %q at %s", obj.name, endpoint)
+
+	data, err := io.ReadAll(object)
+	closeErr := object.Close()
+	r.NoError(err, "reading %q at %s", obj.name, endpoint)
+	r.NoError(closeErr, "closing %q at %s", obj.name, endpoint)
+	r.Equal(obj.data, data, "contents of %q at %s", obj.name, endpoint)
+}
+
+// Keep the SDK part number and ETag together so concurrent uploads can be
+// completed in object order, irrespective of the order responses arrive.
+func (obj testObj) uploadPart(ctx context.Context, client *awss3.Client, uploadID *string, number int32, data []byte) (types.CompletedPart, error) {
+	part, err := client.UploadPart(ctx, &awss3.UploadPartInput{
+		Body:          bytes.NewReader(data),
+		Bucket:        &obj.bucket,
+		ContentLength: aws.Int64(int64(len(data))),
+		Key:           &obj.name,
+		PartNumber:    &number,
+		UploadId:      uploadID,
+	})
+	if err != nil {
+		return types.CompletedPart{}, fmt.Errorf("unable to upload part %d of %q: %w", number, obj.name, err)
+	}
+
+	return types.CompletedPart{
+		PartNumber: &number,
+		ETag:       part.ETag,
+	}, nil
+}
+
+func (obj testObj) uploadPartsConcurrently(ctx context.Context, client *awss3.Client) error {
+	upload, err := client.CreateMultipartUpload(ctx, &awss3.CreateMultipartUploadInput{
+		Bucket:      &obj.bucket,
+		ContentType: aws.String(switchObjectType),
+		Key:         &obj.name,
+	})
+	if err != nil {
+		return fmt.Errorf("unable to start multipart upload of %q: %w", obj.name, err)
+	}
+
+	chunks := slices.Collect(slices.Chunk(obj.data, switchPartSize))
+	parts := make([]types.CompletedPart, len(chunks))
+	group, partCtx := errgroup.WithContext(ctx)
+	for i, data := range chunks {
+		group.Go(func() error {
+			part, err := obj.uploadPart(partCtx, client, upload.UploadId, int32(i+1), data)
+			if err != nil {
+				return err
+			}
+
+			parts[i] = part
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+
+	// Wait cancels the group context, so completion belongs to the writer.
+	_, err = client.CompleteMultipartUpload(ctx, &awss3.CompleteMultipartUploadInput{
+		Bucket:          &obj.bucket,
+		Key:             &obj.name,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+		UploadId:        upload.UploadId,
+	})
+	return err
+}
+
+func TestApi_ZeroDowntimeSwitch(t *testing.T) {
+	r := require.New(t)
+	tstCtx := t.Context()
+	e := app.SetupEmbedded(t, workerConf, proxyConf)
+	bucket := "switch-bucket"
+
 	exists, err := e.MainClient.BucketExists(tstCtx, bucket)
 	r.NoError(err)
 	r.False(exists)
@@ -55,28 +156,24 @@ func TestApi_ZeroDowntimeSwitch(t *testing.T) {
 	r.NoError(err)
 	r.False(exists)
 
-	// fill main bucket with init data
+	t.Log("Seeding the source bucket before starting replication")
 	err = e.MainClient.MakeBucket(tstCtx, bucket, mclient.MakeBucketOptions{})
 	r.NoError(err)
 
 	obj1 := getTestObj("obj1", bucket)
-	_, err = e.MainClient.PutObject(tstCtx, obj1.bucket, obj1.name, bytes.NewReader(obj1.data), int64(len(obj1.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream"})
-	r.NoError(err)
 	obj2 := getTestObj("photo/sept/obj2", bucket)
-	_, err = e.MainClient.PutObject(tstCtx, obj2.bucket, obj2.name, bytes.NewReader(obj2.data), int64(len(obj2.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream"})
-	r.NoError(err)
 	obj3 := getTestObj("photo/obj3", bucket)
-	_, err = e.MainClient.PutObject(tstCtx, obj3.bucket, obj3.name, bytes.NewReader(obj3.data), int64(len(obj3.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream"})
-	r.NoError(err)
 	obj4 := getTestObj("obj4", bucket)
-	_, err = e.MainClient.PutObject(tstCtx, obj4.bucket, obj4.name, bytes.NewReader(obj4.data), int64(len(obj4.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream"})
-	r.NoError(err)
 	obj5 := getTestObj("obj5", bucket)
-	_, err = e.MainClient.PutObject(tstCtx, obj5.bucket, obj5.name, bytes.NewReader(obj5.data), int64(len(obj5.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream"})
-	r.NoError(err)
 	obj6 := getTestObj("obj6", bucket)
-	_, err = e.MainClient.PutObject(tstCtx, obj6.bucket, obj6.name, bytes.NewReader(obj6.data), int64(len(obj6.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream"})
-	r.NoError(err)
+
+	sourceOptions := mclient.PutObjectOptions{ContentType: switchObjectType}
+	r.NoError(obj1.put(tstCtx, e.MainClient, sourceOptions))
+	r.NoError(obj2.put(tstCtx, e.MainClient, sourceOptions))
+	r.NoError(obj3.put(tstCtx, e.MainClient, sourceOptions))
+	r.NoError(obj4.put(tstCtx, e.MainClient, sourceOptions))
+	r.NoError(obj5.put(tstCtx, e.MainClient, sourceOptions))
+	r.NoError(obj6.put(tstCtx, e.MainClient, sourceOptions))
 
 	exists, err = e.MainClient.BucketExists(tstCtx, bucket)
 	r.NoError(err)
@@ -110,29 +207,39 @@ func TestApi_ZeroDowntimeSwitch(t *testing.T) {
 		return started
 	}, e.WaitLong, e.RetryLong)
 
-	// perform updates after migration started
+	t.Log("Updating objects through Proxy while the initial migration is running")
+	proxyOptions := mclient.PutObjectOptions{
+		ContentType:          switchObjectType,
+		DisableContentSha256: true,
+	}
+
 	obj7 := getTestObj("photo/sept/obj7", bucket)
-	_, err = e.ProxyClient.PutObject(tstCtx, obj7.bucket, obj7.name, bytes.NewReader(obj7.data), int64(len(obj7.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream", DisableContentSha256: true})
-	r.NoError(err)
+	r.NoError(obj7.put(tstCtx, e.ProxyClient, proxyOptions))
 
 	obj8 := getTestObj("obj8", bucket)
-	_, err = e.ProxyClient.PutObject(tstCtx, obj8.bucket, obj8.name, bytes.NewReader(obj8.data), int64(len(obj8.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream", DisableContentSha256: true})
-	r.NoError(err)
+	r.NoError(obj8.put(tstCtx, e.ProxyClient, proxyOptions))
 
 	obj1 = getTestObj(obj1.name, obj1.bucket)
-	_, err = e.ProxyClient.PutObject(tstCtx, obj1.bucket, obj1.name, bytes.NewReader(obj1.data), int64(len(obj1.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream", DisableContentSha256: true})
-	r.NoError(err)
+	r.NoError(obj1.put(tstCtx, e.ProxyClient, proxyOptions))
 
 	obj4 = getTestObj(obj4.name, obj4.bucket)
-	_, err = e.ProxyClient.PutObject(tstCtx, obj4.bucket, obj4.name, bytes.NewReader(obj4.data), int64(len(obj4.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream", DisableContentSha256: true})
-	r.NoError(err)
+	r.NoError(obj4.put(tstCtx, e.ProxyClient, proxyOptions))
 
-	var objects = []testObj{obj1, obj2, obj3, obj4, obj5, obj6, obj7, obj8}
+	objects := []testObj{
+		obj1,
+		obj2,
+		obj3,
+		obj4,
+		obj5,
+		obj6,
+		obj7,
+		obj8,
+	}
 
 	// check that storages are in sync
 	r.Eventually(func() bool {
-		f1e, _ := e.F1Client.BucketExists(tstCtx, bucket)
-		return f1e
+		exists, err := e.F1Client.BucketExists(tstCtx, bucket)
+		return err == nil && exists
 	}, e.WaitLong, e.RetryLong)
 
 	r.Eventually(func() bool {
@@ -156,99 +263,44 @@ func TestApi_ZeroDowntimeSwitch(t *testing.T) {
 
 	repl, err := e.PolicyClient.GetReplication(tstCtx, replID)
 	r.NoError(err)
-	t.Log("repl events", repl.Events, repl.EventsDone)
 	r.NotNil(repl)
+	t.Logf("Replication events completed %d/%d", repl.EventsDone, repl.Events)
 	r.False(repl.HasSwitch)
 	r.True(repl.IsInitDone)
 
-	writeCtx, cancel := context.WithCancel(tstCtx)
-	defer cancel()
-	go func() {
-		defer cancel()
-		t.Log("start write", time.Now())
-		for n := 0; n < 500; n++ {
-			select {
-			case <-writeCtx.Done():
-				return
-			default:
+	t.Log("Writing, deleting and uploading multipart objects while the switch starts")
+	writer, writeCtx := errgroup.WithContext(tstCtx)
+	writer.Go(func() error {
+		for range switchWriteCount {
+			if err := writeCtx.Err(); err != nil {
+				return err
 			}
-			i := rand.Intn(len(objects))
-			action := rand.Intn(3)
-			switch action {
+
+			obj := &objects[rand.Intn(len(objects))]
+			switch rand.Intn(3) {
 			case 0:
-				//delete
-				_ = e.ProxyClient.RemoveObject(writeCtx, bucket, objects[i].name, mclient.RemoveObjectOptions{})
-				objects[i].data = nil
+				if err := e.ProxyClient.RemoveObject(writeCtx, bucket, obj.name, mclient.RemoveObjectOptions{}); err != nil {
+					return fmt.Errorf("unable to remove %q during switch: %w", obj.name, err)
+				}
+				obj.data = nil
+
 			case 1:
-				// upload
-				objects[i] = getTestObj(objects[i].name, objects[i].bucket)
-				_, err := e.ProxyClient.PutObject(writeCtx, objects[i].bucket, objects[i].name, bytes.NewReader(objects[i].data), int64(len(objects[i].data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream", DisableContentSha256: true})
-				r.NoError(err)
+				*obj = getTestObj(obj.name, obj.bucket)
+				if err := obj.put(writeCtx, e.ProxyClient, proxyOptions); err != nil {
+					return err
+				}
+
 			case 2:
-				// multipart upload
-				objects[i] = getTestObj(objects[i].name, objects[i].bucket)
-
-				uploadID, err := e.ProxyAwsClient.CreateMultipartUpload(&aws_s3.CreateMultipartUploadInput{
-					Bucket:      sPtr(bucket),
-					ContentType: sPtr("binary/octet-stream"),
-					Key:         sPtr(objects[i].name),
-				})
-				r.NoError(err)
-
-				partBuf := make([]byte, 1024)
-				objReader := bytes.NewReader(objects[i].data)
-				partID := 1
-				pn := len(objects[i].data) / 1024
-				if len(objects[i].data)%1024 != 0 {
-					pn++
+				*obj = getTestObj(obj.name, obj.bucket)
+				if err := obj.uploadPartsConcurrently(writeCtx, e.ProxyAwsClient); err != nil {
+					return err
 				}
-				parts := make([]*aws_s3.CompletedPart, pn)
-
-				g, _ := errgroup.WithContext(tstCtx)
-				for nn := len(partBuf); nn >= len(partBuf); {
-					nn, _ = objReader.Read(partBuf)
-					if nn == 0 {
-						break
-					}
-					dd := make([]byte, nn)
-					copy(dd, partBuf[:nn])
-					partIDCopy := partID
-					uplID := *uploadID.UploadId
-					g.Go(func() error {
-						partReader := bytes.NewReader(dd)
-						part, err := e.ProxyAwsClient.UploadPart(&aws_s3.UploadPartInput{
-							Body:          partReader,
-							Bucket:        sPtr(bucket),
-							ContentLength: iPtr(int64(len(dd))),
-							Key:           sPtr(objects[i].name),
-							PartNumber:    iPtr(int64(partIDCopy)),
-							UploadId:      &uplID,
-						})
-
-						if err != nil {
-							return err
-						}
-						parts[partIDCopy-1] = &aws_s3.CompletedPart{
-							PartNumber: iPtr(int64(partIDCopy)),
-							ETag:       part.ETag,
-						}
-						return nil
-					})
-					partID++
-				}
-				r.NoError(g.Wait())
-				_, err = e.ProxyAwsClient.CompleteMultipartUpload(&aws_s3.CompleteMultipartUploadInput{
-					Bucket:          sPtr(bucket),
-					Key:             sPtr(objects[i].name),
-					MultipartUpload: &aws_s3.CompletedMultipartUpload{Parts: parts},
-					UploadId:        uploadID.UploadId,
-				})
-				r.NoError(err)
 			}
 		}
-		t.Log("end write", time.Now())
-	}()
-	time.Sleep(666 * time.Millisecond)
+		return nil
+	})
+
+	time.Sleep(switchWriteHeadStart)
 	_, err = e.PolicyClient.SwitchWithZeroDowntime(tstCtx, &pb.SwitchZeroDowntimeRequest{
 		ReplicationId: replID,
 		MultipartTtl:  durationpb.New(time.Minute),
@@ -276,7 +328,7 @@ func TestApi_ZeroDowntimeSwitch(t *testing.T) {
 	r.EqualValues(time.Minute, switchInfo.MultipartTtl.AsDuration())
 	r.True(proto.Equal(replID, switchInfo.ReplicationId))
 	r.True(switchInfo.ZeroDowntime)
-	<-writeCtx.Done()
+	r.NoError(writer.Wait(), "all writes through the switching proxy should finish")
 
 	r.Eventually(func() bool {
 		switchInfo, err = e.PolicyClient.GetSwitchStatus(tstCtx, replID)
@@ -301,24 +353,10 @@ func TestApi_ZeroDowntimeSwitch(t *testing.T) {
 	r.EqualValues(repl.Events, repl.EventsDone)
 	t.Log("switch done", repl.Events, repl.EventsDone)
 
+	t.Log("Verifying each object through Proxy and directly on the destination")
 	for _, object := range objects {
-		if object.data == nil {
-			_, err = e.ProxyClient.StatObject(tstCtx, bucket, object.name, mclient.StatObjectOptions{})
-			r.Error(err, object.name)
-			_, err = e.F1Client.StatObject(tstCtx, bucket, object.name, mclient.StatObjectOptions{})
-			r.Error(err, object.name)
-			continue
-		}
-		objData, err := e.ProxyClient.GetObject(tstCtx, bucket, object.name, mclient.GetObjectOptions{})
-		r.NoError(err, object.name)
-		objBytes, err := io.ReadAll(objData)
-		r.NoError(err, object.name)
-		r.True(bytes.Equal(object.data, objBytes), object.name)
-		objData, err = e.F1Client.GetObject(tstCtx, bucket, object.name, mclient.GetObjectOptions{})
-		r.NoError(err, object.name)
-		objBytes, err = io.ReadAll(objData)
-		r.NoError(err, object.name)
-		r.True(bytes.Equal(object.data, objBytes), object.name)
+		object.checkAfterSwitch(t, e.ProxyClient)
+		object.checkAfterSwitch(t, e.F1Client)
 	}
 
 	switchInfo, err = e.PolicyClient.GetSwitchStatus(tstCtx, replID)
@@ -497,13 +535,11 @@ func TestApi_ZeroDowntimeSwitch_ReadDuringSwitch(t *testing.T) {
 }
 
 func TestApi_switch_multipart(t *testing.T) {
-	e := app.SetupEmbedded(t, workerConf, proxyConf)
-	tstCtx := t.Context()
-	var (
-		bucket = "switch-bucket-multipart"
-	)
-
 	r := require.New(t)
+	tstCtx := t.Context()
+	e := app.SetupEmbedded(t, workerConf, proxyConf)
+	bucket := "switch-bucket-multipart"
+
 	exists, err := e.MainClient.BucketExists(tstCtx, bucket)
 	r.NoError(err)
 	r.False(exists)
@@ -514,22 +550,20 @@ func TestApi_switch_multipart(t *testing.T) {
 	r.NoError(err)
 	r.False(exists)
 
-	// fill main bucket with init data
+	t.Log("Seeding the source bucket before starting replication")
 	err = e.MainClient.MakeBucket(tstCtx, bucket, mclient.MakeBucketOptions{})
 	r.NoError(err)
 
 	obj1 := getTestObj("obj1", bucket)
-	_, err = e.MainClient.PutObject(tstCtx, obj1.bucket, obj1.name, bytes.NewReader(obj1.data), int64(len(obj1.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream"})
-	r.NoError(err)
 	obj2 := getTestObj("photo/sept/obj2", bucket)
-	_, err = e.MainClient.PutObject(tstCtx, obj2.bucket, obj2.name, bytes.NewReader(obj2.data), int64(len(obj2.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream"})
-	r.NoError(err)
 	obj3 := getTestObj("photo/obj3", bucket)
-	_, err = e.MainClient.PutObject(tstCtx, obj3.bucket, obj3.name, bytes.NewReader(obj3.data), int64(len(obj3.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream"})
-	r.NoError(err)
 	obj4 := getTestObj("obj4", bucket)
-	_, err = e.MainClient.PutObject(tstCtx, obj4.bucket, obj4.name, bytes.NewReader(obj4.data), int64(len(obj4.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream"})
-	r.NoError(err)
+
+	sourceOptions := mclient.PutObjectOptions{ContentType: switchObjectType}
+	r.NoError(obj1.put(tstCtx, e.MainClient, sourceOptions))
+	r.NoError(obj2.put(tstCtx, e.MainClient, sourceOptions))
+	r.NoError(obj3.put(tstCtx, e.MainClient, sourceOptions))
+	r.NoError(obj4.put(tstCtx, e.MainClient, sourceOptions))
 
 	exists, err = e.MainClient.BucketExists(tstCtx, bucket)
 	r.NoError(err)
@@ -563,21 +597,22 @@ func TestApi_switch_multipart(t *testing.T) {
 		return started
 	}, e.WaitLong, e.RetryLong)
 
-	// perform updates after migration started
+	t.Log("Updating objects through Proxy while the initial migration is running")
+	proxyOptions := mclient.PutObjectOptions{
+		ContentType:          switchObjectType,
+		DisableContentSha256: true,
+	}
+
 	obj7 := getTestObj("photo/sept/obj7", bucket)
-	_, err = e.ProxyClient.PutObject(tstCtx, obj7.bucket, obj7.name, bytes.NewReader(obj7.data), int64(len(obj7.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream", DisableContentSha256: true})
-	r.NoError(err)
+	r.NoError(obj7.put(tstCtx, e.ProxyClient, proxyOptions))
 
 	obj4 = getTestObj(obj4.name, obj4.bucket)
-	_, err = e.ProxyClient.PutObject(tstCtx, obj4.bucket, obj4.name, bytes.NewReader(obj4.data), int64(len(obj4.data)), mclient.PutObjectOptions{ContentType: "binary/octet-stream", DisableContentSha256: true})
-	r.NoError(err)
-
-	var objects = []testObj{obj1, obj2, obj3, obj4, obj7}
+	r.NoError(obj4.put(tstCtx, e.ProxyClient, proxyOptions))
 
 	// check that storages are in sync
 	r.Eventually(func() bool {
-		f1e, _ := e.F1Client.BucketExists(tstCtx, bucket)
-		return f1e
+		exists, err := e.F1Client.BucketExists(tstCtx, bucket)
+		return err == nil && exists
 	}, e.WaitLong, e.RetryLong)
 
 	f1Stream, err := e.PolicyClient.StreamReplication(tstCtx, replID)
@@ -596,68 +631,45 @@ func TestApi_switch_multipart(t *testing.T) {
 		return diff.IsMatch
 	}, e.WaitLong, e.RetryLong)
 
-	// start multipart upload
-	// multipart upload
+	t.Log("Starting a multipart upload that will span the switch")
 	obj4 = getTestObj(obj4.name, obj4.bucket)
-	// !!! don't forget to update list of objects for final check
-	objects = []testObj{obj1, obj2, obj3, obj4, obj7}
+	objects := []testObj{
+		obj1,
+		obj2,
+		obj3,
+		obj4,
+		obj7,
+	}
 
-	uploadID, err := e.ProxyAwsClient.CreateMultipartUpload(&aws_s3.CreateMultipartUploadInput{
-		Bucket:      sPtr(bucket),
-		ContentType: sPtr("binary/octet-stream"),
-		Key:         sPtr(obj4.name),
+	upload, err := e.ProxyAwsClient.CreateMultipartUpload(tstCtx, &awss3.CreateMultipartUploadInput{
+		Bucket:      &bucket,
+		ContentType: aws.String(switchObjectType),
+		Key:         &obj4.name,
 	})
 	r.NoError(err)
 
-	partBuf := make([]byte, 1024)
-	objReader := bytes.NewReader(obj4.data)
-	partID := 1
-	pn := len(obj4.data) / 1024
-	if len(obj4.data)%1024 != 0 {
-		pn++
-	}
-	if pn < 3 {
-		panic("increase multipart obj size or decrease part size")
-	}
-
-	parts := make([]*aws_s3.CompletedPart, pn)
-	for n := len(partBuf); n >= len(partBuf); {
-		if (partID - 1) == pn/2 {
+	chunks := slices.Collect(slices.Chunk(obj4.data, switchPartSize))
+	r.GreaterOrEqual(len(chunks), 3, "the test needs parts on both sides of the switch")
+	parts := make([]types.CompletedPart, len(chunks))
+	for i, data := range chunks {
+		if i == len(chunks)/2 {
+			t.Log("Starting the switch halfway through the upload")
 			_, err = e.PolicyClient.SwitchWithZeroDowntime(tstCtx, &pb.SwitchZeroDowntimeRequest{
 				ReplicationId: replID,
 				MultipartTtl:  durationpb.New(time.Minute),
 			})
 			r.NoError(err)
-			t.Log("switch started", partID)
 		}
 
-		n, _ = objReader.Read(partBuf)
-		if n == 0 {
-			break
-		}
-		partReader := bytes.NewReader(partBuf[:n])
-		part, err := e.ProxyAwsClient.UploadPart(&aws_s3.UploadPartInput{
-			Body:          partReader,
-			Bucket:        sPtr(bucket),
-			ContentLength: iPtr(int64(n)),
-			Key:           sPtr(obj4.name),
-			PartNumber:    iPtr(int64(partID)),
-			UploadId:      uploadID.UploadId,
-		})
+		parts[i], err = obj4.uploadPart(tstCtx, e.ProxyAwsClient, upload.UploadId, int32(i+1), data)
 		r.NoError(err)
-		t.Log("part uploaded", partID)
-		parts[partID-1] = &aws_s3.CompletedPart{
-			PartNumber: iPtr(int64(partID)),
-			ETag:       part.ETag,
-		}
-		partID++
 	}
 
-	_, err = e.ProxyAwsClient.CompleteMultipartUpload(&aws_s3.CompleteMultipartUploadInput{
-		Bucket:          sPtr(bucket),
-		Key:             sPtr(obj4.name),
-		MultipartUpload: &aws_s3.CompletedMultipartUpload{Parts: parts},
-		UploadId:        uploadID.UploadId,
+	_, err = e.ProxyAwsClient.CompleteMultipartUpload(tstCtx, &awss3.CompleteMultipartUploadInput{
+		Bucket:          &bucket,
+		Key:             &obj4.name,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+		UploadId:        upload.UploadId,
 	})
 	r.NoError(err)
 
@@ -678,30 +690,28 @@ func TestApi_switch_multipart(t *testing.T) {
 		return repl.Events == repl.EventsDone
 	}, e.WaitLong, e.RetryLong)
 
+	t.Log("Verifying each object through Proxy and directly on the destination")
 	for _, object := range objects {
-		objData, err := e.ProxyClient.GetObject(tstCtx, bucket, object.name, mclient.GetObjectOptions{})
-		r.NoError(err, object.name)
-		objBytes, err := io.ReadAll(objData)
-		r.NoError(err)
-		r.True(bytes.Equal(object.data, objBytes), object.name)
-		objData, err = e.F1Client.GetObject(tstCtx, bucket, object.name, mclient.GetObjectOptions{})
-		r.NoError(err, object.name)
-		objBytes, err = io.ReadAll(objData)
-		r.NoError(err)
-		r.True(bytes.Equal(object.data, objBytes), object.name)
+		object.checkAfterSwitch(t, e.ProxyClient)
+		object.checkAfterSwitch(t, e.F1Client)
 	}
+}
+
+type multipartReplicationCase struct {
+	name        string
+	bucketLevel bool
 }
 
 // TestApi_ZeroDowntimeSwitch_WaitsForPreSwitchMultipart checks that zero-downtime
 // switch does not complete while a multipart upload started on the old storage
 // before the switch is still open (bounded by multipart_ttl).
 func TestApi_ZeroDowntimeSwitch_WaitsForPreSwitchMultipart(t *testing.T) {
-	tests := []struct {
-		name        string
-		bucketLevel bool
-	}{
-		{name: "bucket-level", bucketLevel: true},
-		{name: "user-level", bucketLevel: false},
+	tests := []multipartReplicationCase{
+		{
+			name:        "bucket-level",
+			bucketLevel: true,
+		},
+		{name: "user-level"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -730,20 +740,14 @@ func TestApi_ZeroDowntimeSwitch_WaitsForPreSwitchMultipart(t *testing.T) {
 			// start multipart upload through proxy before switch: it lives on old storage
 			obj := getTestObj("mpu-obj", bucket)
 			half := len(obj.data) / 2
-			upload, err := e.ProxyAwsClient.CreateMultipartUpload(&aws_s3.CreateMultipartUploadInput{
-				Bucket:      sPtr(bucket),
-				ContentType: sPtr("binary/octet-stream"),
-				Key:         sPtr(obj.name),
+			upload, err := e.ProxyAwsClient.CreateMultipartUpload(ctx, &awss3.CreateMultipartUploadInput{
+				Bucket:      &bucket,
+				ContentType: aws.String(switchObjectType),
+				Key:         &obj.name,
 			})
 			r.NoError(err)
-			part1, err := e.ProxyAwsClient.UploadPart(&aws_s3.UploadPartInput{
-				Body:          bytes.NewReader(obj.data[:half]),
-				Bucket:        sPtr(bucket),
-				ContentLength: iPtr(int64(half)),
-				Key:           sPtr(obj.name),
-				PartNumber:    iPtr(1),
-				UploadId:      upload.UploadId,
-			})
+
+			part1, err := obj.uploadPart(ctx, e.ProxyAwsClient, upload.UploadId, 1, obj.data[:half])
 			r.NoError(err)
 
 			// start switch with multipart TTL much longer than test duration
@@ -761,22 +765,18 @@ func TestApi_ZeroDowntimeSwitch_WaitsForPreSwitchMultipart(t *testing.T) {
 			}, e.WaitShort, e.RetryLong, "switch completed while multipart upload started before switch is still open on old storage")
 
 			// finish upload through proxy after switch was started
-			part2, err := e.ProxyAwsClient.UploadPart(&aws_s3.UploadPartInput{
-				Body:          bytes.NewReader(obj.data[half:]),
-				Bucket:        sPtr(bucket),
-				ContentLength: iPtr(int64(len(obj.data) - half)),
-				Key:           sPtr(obj.name),
-				PartNumber:    iPtr(2),
-				UploadId:      upload.UploadId,
-			})
+			part2, err := obj.uploadPart(ctx, e.ProxyAwsClient, upload.UploadId, 2, obj.data[half:])
 			r.NoError(err)
-			_, err = e.ProxyAwsClient.CompleteMultipartUpload(&aws_s3.CompleteMultipartUploadInput{
-				Bucket: sPtr(bucket),
-				Key:    sPtr(obj.name),
-				MultipartUpload: &aws_s3.CompletedMultipartUpload{Parts: []*aws_s3.CompletedPart{
-					{PartNumber: iPtr(1), ETag: part1.ETag},
-					{PartNumber: iPtr(2), ETag: part2.ETag},
-				}},
+
+			_, err = e.ProxyAwsClient.CompleteMultipartUpload(ctx, &awss3.CompleteMultipartUploadInput{
+				Bucket: &bucket,
+				Key:    &obj.name,
+				MultipartUpload: &types.CompletedMultipartUpload{
+					Parts: []types.CompletedPart{
+						part1,
+						part2,
+					},
+				},
 				UploadId: upload.UploadId,
 			})
 			r.NoError(err)
@@ -788,14 +788,20 @@ func TestApi_ZeroDowntimeSwitch_WaitsForPreSwitchMultipart(t *testing.T) {
 			}, e.WaitLong, e.RetryLong)
 
 			// object is available through proxy and in new storage
-			for _, client := range []*mclient.Client{e.ProxyClient, e.F1Client} {
+			clients := []*mclient.Client{
+				e.ProxyClient,
+				e.F1Client,
+			}
+			for _, client := range clients {
 				r.Eventually(func() bool {
 					objData, err := client.GetObject(ctx, bucket, obj.name, mclient.GetObjectOptions{})
 					if err != nil {
 						return false
 					}
-					objBytes, err := io.ReadAll(objData)
-					return err == nil && bytes.Equal(obj.data, objBytes)
+
+					objBytes, readErr := io.ReadAll(objData)
+					closeErr := objData.Close()
+					return readErr == nil && closeErr == nil && bytes.Equal(obj.data, objBytes)
 				}, e.WaitLong, e.RetryLong, client.EndpointURL().String())
 			}
 		})
@@ -1521,11 +1527,4 @@ func Test_User_switch(t *testing.T) {
 	r.True(repl.IsInitDone)
 	r.True(repl.IsArchived)
 	r.EqualValues(repl.Events, repl.EventsDone)
-}
-
-func sPtr(in string) *string {
-	return &in
-}
-func iPtr(in int64) *int64 {
-	return &in
 }

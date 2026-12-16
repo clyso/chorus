@@ -65,7 +65,7 @@ func (m *middleware) doesSignatureV4Match(hashedPayload string, r *http.Request)
 		return "", err
 	}
 
-	credInfo, err := m.getCred(signV4Values.Credential.AccessKey)
+	credInfo, err := m.getCred(r.Context(), signV4Values.Credential.AccessKey)
 	if err != nil {
 		return "", err
 	}

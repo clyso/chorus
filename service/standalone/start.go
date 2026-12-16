@@ -27,7 +27,6 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"golang.org/x/sync/errgroup"
-	"gopkg.in/yaml.v3"
 
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/features"
@@ -103,7 +102,7 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		return err
 	}
 	features.Set(conf.Features)
-	logger := log.GetLogger(conf.Log, "", "")
+	logger := log.GetLogger(conf.Log, app.App, app.AppID)
 	logger.Info().
 		Str("version", app.Version).
 		Str("commit", app.Commit).
@@ -147,44 +146,16 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		proxyURL = httpLocalhost(conf.Proxy.Port)
 	}
 
-	workerConf := conf.Config
-	// deep copy worker config
-	wcBytes, err := yaml.Marshal(&workerConf)
-	if err != nil {
-		return err
-	}
-	err = yaml.Unmarshal(wcBytes, &workerConf)
-	if err != nil {
-		return err
-	}
-	// start worker
+	// Validation and process-wide initialization above cover both services.
+	// Keep the shared settings read-only once either service is running.
 	g.Go(func() error {
-		return worker.Start(ctx, app, &workerConf)
+		return worker.Serve(ctx, app, &conf.Config, logger)
 	})
 
 	if conf.Proxy.Enabled {
-		proxyConf := proxy.Config{
-			Common:  conf.Common,
-			Auth:    conf.Proxy.Auth,
-			Port:    conf.Proxy.Port,
-			Address: conf.Proxy.Address,
-			Storage: conf.Proxy.Storage,
-			Cors:    conf.Proxy.Cors,
-		}
-		proxyConf.Redis = workerConf.Redis
-
-		// deep copy proxy config
-		pcBytes, err := yaml.Marshal(&proxyConf)
-		if err != nil {
-			return err
-		}
-		err = yaml.Unmarshal(pcBytes, &proxyConf)
-		if err != nil {
-			return err
-		}
-		// start proxy
+		proxyConf := conf.proxyConfig()
 		g.Go(func() error {
-			return proxy.Start(ctx, app, &proxyConf)
+			return proxy.Serve(ctx, app, &proxyConf, logger)
 		})
 	}
 
@@ -202,10 +173,7 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 
 	_, useFakeStorageCreds := fake[conf.Proxy.Auth.UseStorage]
 
-	redisURL := conf.Config.Redis.Address
-	if len(conf.Config.Redis.Addresses) != 0 {
-		redisURL = conf.Config.Redis.Addresses[0]
-	}
+	redisURL := conf.Redis.GetAddresses()[0]
 	if embededRedis {
 		redisURL += "  \u001B[33m(embedded)\u001B[0m"
 	}
@@ -234,10 +202,11 @@ func printCreds(conf *Config, printSecrets bool) string {
 	if !conf.Proxy.Enabled {
 		return ""
 	}
+
 	var creds map[string]s3.CredentialsV4
 	if conf.Proxy.Auth.UseStorage != "" {
-		if s3torageConf, ok := conf.Proxy.Storage.S3Storages()[conf.Proxy.Auth.UseStorage]; ok {
-			creds = s3torageConf.Credentials
+		if storage, ok := conf.Proxy.Storage.S3Storages()[conf.Proxy.Auth.UseStorage]; ok {
+			creds = storage.Credentials
 		}
 	} else {
 		creds = conf.Proxy.Auth.Custom
@@ -245,14 +214,22 @@ func printCreds(conf *Config, printSecrets bool) string {
 	if len(creds) == 0 {
 		return "<no credentials provided in config>"
 	}
+
 	res := make([]string, 0, len(creds))
-	for s, v4 := range creds {
-		secret := "<hidden>"
-		if printSecrets {
-			secret = v4.SecretAccessKey
+	for alias, raw := range creds {
+		pair := objstore.LiteralS3Credentials(raw)
+		id := pair.AccessKeyID
+		if id == "" {
+			id = "<hidden>"
 		}
-		res = append(res, fmt.Sprintf(" - %s: [%s|%s]", s, v4.AccessKeyID, secret))
+
+		secret := "<hidden>"
+		if printSecrets && pair.SecretAccessKey != "" {
+			secret = pair.SecretAccessKey
+		}
+		res = append(res, fmt.Sprintf(" - %s: [%s|%s]", alias, id, secret))
 	}
+
 	return strings.Join(res, "\n")
 }
 

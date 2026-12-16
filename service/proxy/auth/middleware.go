@@ -17,14 +17,17 @@
 package auth
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/xml"
+	"errors"
 	"net/http"
 
 	mclient "github.com/minio/minio-go/v7"
 
 	xctx "github.com/clyso/chorus/pkg/ctx"
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/s3"
@@ -32,16 +35,9 @@ import (
 )
 
 func Middleware(conf *Config, credsSvc objstore.CredsService, endpointAddress string) *middleware {
-	custom := map[string]credMeta{}
-	for user, cred := range conf.Custom {
-		custom[cred.AccessKeyID] = credMeta{
-			cred: cred,
-			user: user,
-		}
-	}
 	return &middleware{
 		allowV2:     conf.AllowV2Signature,
-		custom:      custom,
+		custom:      credsSvc.IndexS3Credentials(conf.Custom),
 		storageName: conf.UseStorage,
 		credsSvc:    credsSvc,
 		endpoint:    endpointAddress,
@@ -55,7 +51,7 @@ type credMeta struct {
 
 type middleware struct {
 	allowV2     bool
-	custom      map[string]credMeta
+	custom      *objstore.S3CredentialIndex
 	storageName string
 	credsSvc    objstore.CredsService
 	endpoint    string
@@ -92,25 +88,34 @@ var authDeniedErr = mclient.ErrorResponse{
 	StatusCode: http.StatusForbidden,
 }
 
-func (m *middleware) getCred(accessKey string) (credMeta, error) {
+func (m *middleware) getCred(ctx context.Context, accessKey string) (credMeta, error) {
 	if m.storageName != "" {
-		// check storage creds
-		user, cred, err := m.credsSvc.FindS3Credentials(m.storageName, accessKey)
+		user, cred, err := m.credsSvc.FindS3Credentials(ctx, m.storageName, accessKey)
 		if err == nil {
-			// found:
 			return credMeta{
 				cred: cred,
 				user: user,
 			}, nil
 		}
-		// fallback to custom creds
+
+		// Only a definite miss can fall through. A matching storage user
+		// may have lost access to its signing key during a rotation.
+		if !errors.Is(err, dom.ErrNotFound) {
+			return credMeta{}, err
+		}
 	}
-	// check custom creds
-	res, ok := m.custom[accessKey]
-	if !ok {
-		return res, authDeniedErr
+
+	user, cred, err := m.custom.Find(ctx, accessKey)
+	if errors.Is(err, dom.ErrNotFound) {
+		return credMeta{}, authDeniedErr
 	}
-	return res, nil
+	if err != nil {
+		return credMeta{}, err
+	}
+	return credMeta{
+		cred: cred,
+		user: user,
+	}, nil
 }
 
 // isReqAuthenticated verifies the request signature and returns the

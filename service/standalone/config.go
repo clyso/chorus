@@ -56,14 +56,27 @@ type Config struct {
 
 	UIPort int `yaml:"uiPort"`
 
-	Proxy struct {
-		Storage proxy.Storages `yaml:"storage,omitempty"`
-		Enabled bool           `yaml:"enabled"`
-		Auth    *auth.Config   `yaml:"auth,omitempty"`
-		Port    int            `yaml:"port"`
-		Address string         `yaml:"address"`
-		Cors    *cors.Config   `yaml:"cors"`
-	} `yaml:"proxy"`
+	Proxy proxySettings `yaml:"proxy"`
+}
+
+type proxySettings struct {
+	Storage proxy.Storages `yaml:"storage,omitempty"`
+	Enabled bool           `yaml:"enabled"`
+	Auth    *auth.Config   `yaml:"auth,omitempty"`
+	Port    int            `yaml:"port"`
+	Address string         `yaml:"address"`
+	Cors    *cors.Config   `yaml:"cors"`
+}
+
+func (c *Config) proxyConfig() proxy.Config {
+	return proxy.Config{
+		Common:  c.Common,
+		Auth:    c.Proxy.Auth,
+		Port:    c.Proxy.Port,
+		Address: c.Proxy.Address,
+		Storage: c.Proxy.Storage,
+		Cors:    c.Proxy.Cors,
+	}
 }
 
 func (c *Config) Validate() error {
@@ -75,15 +88,14 @@ func (c *Config) Validate() error {
 	}
 
 	if c.Proxy.Enabled {
-		if err := proxy.ValidateAuth(c.Proxy.Storage, c.Proxy.Auth); err != nil {
-			return err
-		}
 		if c.Proxy.Port <= 0 {
 			return fmt.Errorf("chorus config: Port must be positive: %d", c.Proxy.Port)
 		}
-		if err := c.Proxy.Storage.Validate(); err != nil {
-			return fmt.Errorf("chorus config: invalid proxy storage config: %w", err)
+		proxyConf := c.proxyConfig()
+		if err := proxyConf.Validate(); err != nil {
+			return fmt.Errorf("invalid proxy config: %w", err)
 		}
+
 		// check that proxy and worker storage configs match
 		if c.Storage.Main != c.Proxy.Storage.Main {
 			return fmt.Errorf("chorus config: proxy main storage %q does not match worker main storage %q", c.Proxy.Storage.Main, c.Storage.Main)

@@ -18,23 +18,26 @@ package s3client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	aws_credentials "github.com/aws/aws-sdk-go-v2/credentials"
+	awscredentials "github.com/aws/aws-sdk-go-v2/credentials"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/metrics"
 	"github.com/clyso/chorus/pkg/s3"
 )
 
 type Client interface {
 	S3() *S3
-	AWS() *AWS
+	AWS() *awss3.Client
 	SNS() *sns.Client
 	Do(req *http.Request) (*http.Response, bool, error)
 }
@@ -43,7 +46,7 @@ type client struct {
 	metricsSvc  metrics.Service
 	c           *http.Client
 	mc          *S3
-	aws         *AWS
+	aws         *awss3.Client
 	sns         *sns.Client
 	cred        s3.CredentialsV4
 	storageName string
@@ -77,31 +80,14 @@ func NewClient(ctx context.Context, metricsSvc metrics.Service, storageConf s3.S
 	}
 	c.mc = newMinioClient(storageName, userName, mc, metricsSvc)
 	if err = isOnline(ctx, c); err != nil {
-		return nil, fmt.Errorf("s3 is offline: %w", err)
-	}
-	awsClient, err := newAWSClient(storageConf, cred, storageName, userName, metricsSvc)
-	if err != nil {
-		return nil, err
-	}
-	c.aws = awsClient
-	snsEndpoint := storageConf.Address
-	if !strings.HasPrefix(snsEndpoint, "http") {
-		if storageConf.IsSecure {
-			snsEndpoint = "https://" + snsEndpoint
-		} else {
-			snsEndpoint = "http://" + snsEndpoint
-		}
+		return nil, fmt.Errorf("unable to verify access to S3 storage %q for user %q: %w", storageName, userName, err)
 	}
 
-	c.sns = sns.NewFromConfig(aws.Config{
-		Region:      "default",
-		Credentials: aws_credentials.NewStaticCredentialsProvider(cred.AccessKeyID, cred.SecretAccessKey, ""),
-		// EndpointResolver: aws.EndpointResolverFunc(func(service, region string) (aws.Endpoint, error) {
-		// 	return aws.Endpoint{URL: snsEndpoint}, nil
-		// }),
-		EndpointResolverWithOptions: aws.EndpointResolverWithOptionsFunc(func(service, region string, opts ...interface{}) (aws.Endpoint, error) {
-			return aws.Endpoint{URL: snsEndpoint}, nil
-		}),
+	c.aws = NewAWSClient(storageConf, cred, awss3.WithAPIOptions(c.instrumentAWS))
+	c.sns = sns.New(sns.Options{
+		BaseEndpoint: aws.String(awsEndpoint(storageConf)),
+		Credentials:  awscredentials.NewStaticCredentialsProvider(cred.AccessKeyID, cred.SecretAccessKey, ""),
+		Region:       "default",
 	})
 
 	return c, nil
@@ -110,18 +96,35 @@ func NewClient(ctx context.Context, metricsSvc metrics.Service, storageConf s3.S
 func isOnline(ctx context.Context, c *client) error {
 	// Not GetBucketLocation: with a configured region minio-go answers it without a request.
 	_, err := c.mc.GetBucketVersioning(ctx, "probe-health-test")
-	if err == nil || mclient.IsNetworkOrHostDown(err, false) {
-		return err
+	if err == nil {
+		return nil
 	}
-	errResp := mclient.ToErrorResponse(err)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	// Storage error messages can echo credentials. Only report the status
+	// and known error codes when the endpoint rejected the probe.
+	errResp, ok := errors.AsType[mclient.ErrorResponse](err)
+	if !ok {
+		// MinIO validates the endpoint during construction. A probe can
+		// still fail in transit or while decoding a successful response.
+		// Decoder errors may contain arbitrary text from that response.
+		return fmt.Errorf("%w: unable to complete the S3 probe", dom.ErrStorageUnavailable)
+	}
 	if errResp.StatusCode == http.StatusBadGateway {
-		// gateway in front of the storage cannot reach it
-		return err
+		return fmt.Errorf("%w: S3 gateway returned HTTP %d", dom.ErrStorageUnavailable, errResp.StatusCode)
 	}
+
 	switch errResp.Code {
-	case "", "InvalidAccessKeyId", "SignatureDoesNotMatch", "AuthorizationHeaderMalformed":
-		// not an S3 error response, or the storage rejected the credentials
-		return err
+	case "":
+		return fmt.Errorf("%w: invalid S3 response with HTTP %d", dom.ErrStorageUnavailable, errResp.StatusCode)
+	case "InvalidAccessKeyId", "SignatureDoesNotMatch":
+		// During rotation the storage and the credential source can change
+		// at different times. The next task attempt will look up the pair again.
+		return fmt.Errorf("%w: S3 rejected the credentials with HTTP %d (%s)", dom.ErrCredentialsUnavailable, errResp.StatusCode, errResp.Code)
+	case "AuthorizationHeaderMalformed":
+		return fmt.Errorf("S3 rejected the request with HTTP %d (%s)", errResp.StatusCode, errResp.Code)
 	}
 	// any other S3 error response (NoSuchBucket, AccessDenied, NotImplemented, ...) means the storage is up
 	return nil
@@ -131,7 +134,7 @@ func (c *client) SNS() *sns.Client {
 	return c.sns
 }
 
-func (c *client) AWS() *AWS {
+func (c *client) AWS() *awss3.Client {
 	return c.aws
 }
 

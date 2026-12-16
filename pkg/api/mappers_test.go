@@ -15,13 +15,26 @@
 package api
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/clyso/chorus/pkg/credentials"
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
+	"github.com/clyso/chorus/pkg/objstore"
+	"github.com/clyso/chorus/pkg/s3"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
+)
+
+const (
+	apiStorage   = "main"
+	apiUser      = "operator"
+	apiReference = "${mounted:/private/path}"
 )
 
 func Test_replicationToPbDisableProxy(t *testing.T) {
@@ -85,4 +98,65 @@ func Test_replicationOptsMapping(t *testing.T) {
 			r.True(proto.Equal(want, res.Opts), "get returns options set on create: want %v, got %v", want, res.Opts)
 		})
 	}
+}
+
+func TestStorageListingWithoutProviderAccess(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+
+	providers := credentials.Providers{
+		"mounted": {
+			Type:      credentials.Filesystem,
+			Directory: t.TempDir(),
+		},
+	}
+
+	storage := &s3.Storage{
+		Credentials: map[string]s3.CredentialsV4{
+			apiUser: {
+				AccessKeyID:     apiReference,
+				SecretAccessKey: "literal",
+			},
+		},
+	}
+	config := &objstore.Config{
+		Storages: map[string]objstore.Storage{
+			apiStorage: {
+				CommonConfig: objstore.CommonConfig{Type: dom.S3},
+				S3:           storage,
+			},
+		},
+	}
+
+	service, err := objstore.NewCredsSvcWithProviders(ctx, config, nil, providers)
+	r.NoError(err)
+
+	t.Log("The management API lists the alias without fetching or exposing the access key")
+	storages := toPbStorages(service)
+	r.Len(storages, 1)
+	r.Len(storages[0].Credentials, 1)
+	info := storages[0].Credentials[0]
+	r.Equal(apiUser, info.Alias)
+	r.Empty(info.AccessKey)
+	r.Empty(info.SecretKey)
+
+	t.Log("Management requests with unknown static users remain invalid arguments")
+	err = service.HasUser(apiStorage, "other")
+	r.Equal(codes.InvalidArgument, status.Code(convertApiError(ctx, err)))
+}
+
+func TestUnavailableStorageStatus(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	t.Log("Unavailable credentials produce a retryable status with no provider detail")
+	failure := fmt.Errorf("unable to read %s: %w", apiReference, dom.ErrCredentialsUnavailable)
+	mapped := status.Convert(convertApiError(ctx, failure))
+	r.Equal(codes.Unavailable, mapped.Code())
+	r.NotContains(mapped.Proto().String(), apiReference)
+
+	t.Log("An unreachable storage is also retryable, with the endpoint kept out of the reply")
+	failure = fmt.Errorf("unable to reach private-endpoint: %w", dom.ErrStorageUnavailable)
+	mapped = status.Convert(convertApiError(ctx, failure))
+	r.Equal(codes.Unavailable, mapped.Code())
+	r.NotContains(mapped.Proto().String(), "private-endpoint")
 }

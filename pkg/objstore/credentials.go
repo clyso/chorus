@@ -16,43 +16,38 @@ package objstore
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"encoding/base64"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
-	"runtime"
 	"slices"
-	"strconv"
-	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
-	"golang.org/x/crypto/argon2"
+	"golang.org/x/sync/semaphore"
 
+	"github.com/clyso/chorus/pkg/credentials"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/swift"
 )
 
-const (
-	redisHashKey       = "chorus:dynamic_creds"
-	redisHFieldVersion = "version"
-	redisHFieldSalt    = "salt"
+const minPasswordLength = 12
 
-	// Argon2 parallelism is part of the derived key, so it must be the same on all hosts.
-	kdfParallelism    = 4
-	minPasswordLength = 12
-)
+// CredentialReader lists aliases without fetching provider values and
+// resolves an individual pair when the caller needs it.
+type CredentialReader interface {
+	ListCredentials(storage string) []CredentialInfo
+	GetSwiftCredentials(ctx context.Context, storage, user string) (swift.Credentials, error)
+	GetS3Credentials(ctx context.Context, storage, user string) (s3.CredentialsV4, error)
+}
 
 type CredsService interface {
-	FindS3Credentials(storage, accessKey string) (user string, cred s3.CredentialsV4, err error)
+	CredentialReader
+	Snapshot() CredentialReader
+	FindS3Credentials(ctx context.Context, storage, accessKey string) (user string, cred s3.CredentialsV4, err error)
+	IndexS3Credentials(pairs map[string]s3.CredentialsV4) *S3CredentialIndex
 	MainStorage() string
 	Storages() map[string]dom.StorageType
 	GetS3Address(storage string) (s3.StorageAddress, error)
@@ -62,11 +57,16 @@ type CredsService interface {
 	ListUsers(storage string) []string
 	ListAllUsers() []string
 
-	GetSwiftCredentials(storage, user string) (swift.Credentials, error)
-	GetS3Credentials(storage, user string) (s3.CredentialsV4, error)
-
 	SetSwiftCredentials(ctx context.Context, storage, user string, cred swift.Credentials) error
 	SetS3Credentials(ctx context.Context, storage, user string, cred s3.CredentialsV4) error
+}
+
+// CredentialInfo is safe to list without reading a provider. AccessKey is empty
+// when the S3 access ID or Swift username is itself a reference.
+type CredentialInfo struct {
+	Alias        string
+	AccessKey    string
+	UsesProvider bool
 }
 
 type DynamicCredentialsConfig struct {
@@ -74,6 +74,7 @@ type DynamicCredentialsConfig struct {
 	PollInterval      time.Duration `yaml:"pollInterval"`
 	Enabled           bool          `yaml:"enabled"`
 	DisableEncryption bool          `yaml:"disableEncryption"`
+	Notifications     bool          `yaml:"notifications"`
 }
 
 func (c *DynamicCredentialsConfig) Validate() error {
@@ -92,107 +93,108 @@ func (c *DynamicCredentialsConfig) Validate() error {
 	return nil
 }
 
+var _ CredsService = (*credsSvc)(nil)
+
+type credsSvc struct {
+	lifetime  context.Context
+	client    redis.UniversalClient
+	types     map[string]dom.StorageType
+	providers credentials.Providers
+	resolver  *credentials.Resolver
+
+	current atomic.Pointer[credentialSnapshot]
+	writer  *semaphore.Weighted
+	config  Config
+	reload  bool
+}
+
+// A snapshot contains raw configuration and decrypted Redis records. A refresh
+// publishes the aliases and their access indexes together. A reader never waits
+// on Redis, a different alias, or a provider while holding a snapshot lock.
+type credentialSnapshot struct {
+	s3         map[string]map[string]s3.CredentialsV4
+	swift      map[string]map[string]swift.Credentials
+	indexes    map[string]*S3CredentialIndex
+	resolver   *credentials.Resolver
+	encryption credentialEncryption
+	version    int64
+}
+
 func NewCredsSvc(ctx context.Context, conf *Config, rc redis.UniversalClient) (*credsSvc, error) {
+	return NewCredsSvcWithProviders(ctx, conf, rc, nil)
+}
+
+func NewCredsSvcWithProviders(ctx context.Context, conf *Config, client redis.UniversalClient, providers credentials.Providers) (*credsSvc, error) {
 	if err := conf.DynamicCredentials.Validate(); err != nil {
 		return nil, err
 	}
-	instance := &credsSvc{
-		types:          conf.Types(),
-		s3AccessKeyIdx: buildS3AccessKeyIdxFromConf(conf),
-		config:         conf,
-		client:         rc,
-		version:        -1,
+	if err := ValidateReferences(conf, providers); err != nil {
+		return nil, err
+	}
+	resolver, err := credentials.NewResolver(ctx, providers)
+	if err != nil {
+		return nil, err
+	}
+
+	service := &credsSvc{
+		lifetime:  ctx,
+		config:    *conf,
+		types:     conf.Types(),
+		providers: providers,
+		resolver:  resolver,
+		client:    client,
+		writer:    semaphore.NewWeighted(1),
 	}
 	if !conf.DynamicCredentials.Enabled {
-		// dynamic credentials disabled, return credentials from config only
-		return instance, nil
+		service.publish(service.configuredCredentials())
+		return service, nil
 	}
-	if !conf.DynamicCredentials.DisableEncryption {
-		// derive encryption key
-		salt, parallelism, err := getOrCreateSalt(ctx, rc)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get or create salt: %w", err)
-		}
-		instance.key = deriveKey(conf.DynamicCredentials.MasterPassword, salt, parallelism)
+	if client == nil {
+		return nil, fmt.Errorf("%w: dynamic credentials require a Redis client", dom.ErrInvalidArg)
 	}
+
 	if conf.DynamicCredentials.DisableEncryption {
 		zerolog.Ctx(ctx).Warn().Msg("dynamic credentials encryption is disabled, credentials will be stored in Redis in plaintext")
 	}
-	// fetch initial credentials from redis
-	if err := instance.sync(ctx); err != nil {
-		return nil, fmt.Errorf("failed to sync credentials: %w", err)
+	if err := service.refresh(ctx); err != nil {
+		return nil, fmt.Errorf("unable to load dynamic credentials: %w", err)
 	}
-	// start background sync goroutine
-	go func() {
-		ticker := time.NewTicker(conf.DynamicCredentials.PollInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if err := instance.sync(ctx); err != nil {
-					zerolog.Ctx(ctx).Error().Err(err).Msg("failed to sync credentials")
-				}
-			}
+
+	go service.watch(ctx)
+	return service, nil
+}
+
+func (s *credsSvc) configuredCredentials() *credentialSnapshot {
+	snapshot := &credentialSnapshot{
+		s3:       make(map[string]map[string]s3.CredentialsV4),
+		swift:    make(map[string]map[string]swift.Credentials),
+		indexes:  make(map[string]*S3CredentialIndex),
+		resolver: s.resolver,
+	}
+	for name, storage := range s.config.Storages {
+		switch storage.Type {
+		case dom.S3:
+			users := make(map[string]s3.CredentialsV4, len(storage.S3.Credentials))
+			maps.Copy(users, storage.S3.Credentials)
+			snapshot.s3[name] = users
+		case dom.Swift:
+			users := make(map[string]swift.Credentials, len(storage.Swift.Credentials))
+			maps.Copy(users, storage.Swift.Credentials)
+			snapshot.swift[name] = users
 		}
-	}()
-
-	return instance, nil
-}
-
-var _ CredsService = (*credsSvc)(nil)
-
-/*
-Implements CredsService interface for dynamic credentials management.
-If dynamic credentials are disabled, credentials are read from config only.
-Otherwise, credentials are stored in Redis and cached locally with periodic sync.
-
-Redis HASH structure:
-- Key: "chorus:dynamic_creds"
-- Fields:
-  - "version": int64 - version of the credentials, incremented on each update
-  - "salt": string - "<Argon2 parallelism>:<base64 encoded salt>" for encryption key derivation.
-    Deployments created before parallelism was stored have only "<base64 encoded salt>": key is derived with host CPU count.
-  - "<storType>:<storage>:<user>": credentials encoded string value
-  - value: if encryption is enabled: JSON serialized credentials -> encrypted with AES-GCM -> base64 encoded
-  - value: if encryption is disabled: JSON serialized credentials
-
-Credentials encryption:
-- AES-GCM with 256-bit key derived from master password using Argon2id KDF with per-instance salt and parallelism stored in Redis.
-
-Local cache:
-- Maps of storage:user to credentials for S3 and Swift, updated on sync if version changes in Redis.
-*/
-type credsSvc struct {
-	client     redis.UniversalClient
-	types      map[string]dom.StorageType
-	config     *Config
-	swiftCreds map[string]swift.Credentials
-	s3Creds    map[string]s3.CredentialsV4
-	// index of S3 credentials by access key for chorus Proxy Auth Middleware
-	s3AccessKeyIdx map[string]s3CredsByAccessKey
-	key            []byte
-	version        int64
-	sync.RWMutex
-}
-
-type s3CredsByAccessKey struct {
-	user        string
-	credentials s3.CredentialsV4
-}
-
-func (s *credsSvc) FindS3Credentials(storage, accessKey string) (user string, cred s3.CredentialsV4, err error) {
-	if s.config.DynamicCredentials.Enabled {
-		s.RLock()
-		defer s.RUnlock()
 	}
-	key := s3accessKeyIdxKey(storage, accessKey)
-	res, ok := s.s3AccessKeyIdx[key]
-	if !ok {
-		return "", s3.CredentialsV4{}, dom.ErrNotFound
+	return snapshot
+}
+
+func (s *credsSvc) publish(snapshot *credentialSnapshot) {
+	for name, pairs := range snapshot.s3 {
+		snapshot.indexes[name] = s.IndexS3Credentials(pairs)
 	}
-	return res.user, res.credentials, nil
+	s.current.Store(snapshot)
+}
+
+func (s *credsSvc) MainStorage() string {
+	return s.config.Main
 }
 
 func (s *credsSvc) Storages() map[string]dom.StorageType {
@@ -200,491 +202,178 @@ func (s *credsSvc) Storages() map[string]dom.StorageType {
 }
 
 func (s *credsSvc) StorageType(storage string) (dom.StorageType, error) {
-	storConf, ok := s.config.Storages[storage]
+	kind, ok := s.types[storage]
 	if !ok {
 		return "", fmt.Errorf("%w: storage %q not found", dom.ErrNotFound, storage)
 	}
-	return storConf.CommonConfig.Type, nil
+	return kind, nil
 }
 
 func (s *credsSvc) GetS3Address(storage string) (s3.StorageAddress, error) {
-	res, ok := s.config.S3Storages()[storage]
-	if !ok {
+	config := s.config.Storages[storage].S3
+	if config == nil {
 		return s3.StorageAddress{}, dom.ErrNotFound
 	}
-	return res.StorageAddress, nil
+	return config.StorageAddress, nil
 }
 
 func (s *credsSvc) GetSwiftAddress(storage string) (swift.StorageAddress, error) {
-	res, ok := s.config.SwiftStorages()[storage]
-	if !ok {
+	config := s.config.Storages[storage].Swift
+	if config == nil {
 		return swift.StorageAddress{}, dom.ErrNotFound
 	}
-	return res.StorageAddress, nil
+	return config.StorageAddress, nil
 }
 
 func (s *credsSvc) ListUsers(storage string) []string {
-	storageConf, ok := s.config.Storages[storage]
-	if !ok {
-		return nil
+	current := s.current.Load()
+	if users, ok := current.s3[storage]; ok {
+		return slices.Sorted(maps.Keys(users))
 	}
-	users := storageConf.UserList()
-	if !s.config.DynamicCredentials.Enabled {
-		// dynamic credentials disabled, return users from config only
-		return users
-	}
-	// add users from dynamic credentials cache
-	s.RLock()
-	defer s.RUnlock()
-
-	switch storageConf.CommonConfig.Type {
-	case dom.S3:
-		for cacheKey := range s.s3Creds {
-			stor, user := cacheKeyToCreds(cacheKey)
-			if stor == storage {
-				users = append(users, user)
-			}
-		}
-	case dom.Swift:
-		for cacheKey := range s.swiftCreds {
-			stor, user := cacheKeyToCreds(cacheKey)
-			if stor == storage {
-				users = append(users, user)
-			}
-		}
-	default:
-		// should not happen due to prior validation of storage config
-		panic(fmt.Sprintf("unsupported storage type %q", storageConf.CommonConfig.Type))
-	}
-	return users
+	return slices.Sorted(maps.Keys(current.swift[storage]))
 }
 
 func (s *credsSvc) ListAllUsers() []string {
-	users := map[string]struct{}{}
-	for storage := range s.config.Storages {
-		for _, user := range s.ListUsers(storage) {
+	current := s.current.Load()
+	users := make(map[string]struct{})
+	for _, pairs := range current.s3 {
+		for user := range pairs {
+			users[user] = struct{}{}
+		}
+	}
+	for _, pairs := range current.swift {
+		for user := range pairs {
 			users[user] = struct{}{}
 		}
 	}
 	return slices.Sorted(maps.Keys(users))
 }
 
-func (s *credsSvc) MainStorage() string {
-	return s.config.Main
+// Snapshot pins the aliases and raw fields of one Redis revision. Provider
+// values remain on demand and follow their own cache lifetime.
+func (s *credsSvc) Snapshot() CredentialReader {
+	return s.current.Load()
+}
+
+func (s *credsSvc) ListCredentials(storage string) []CredentialInfo {
+	return s.current.Load().ListCredentials(storage)
+}
+
+func (snapshot *credentialSnapshot) ListCredentials(storage string) []CredentialInfo {
+	users := make([]CredentialInfo, 0, len(snapshot.s3[storage])+len(snapshot.swift[storage]))
+	for user, pair := range snapshot.s3[storage] {
+		users = append(users, credentialInfo(user, pair.AccessKeyID, pair.SecretAccessKey))
+	}
+	for user, pair := range snapshot.swift[storage] {
+		users = append(users, credentialInfo(user, pair.Username, pair.Password, pair.DomainName, pair.TenantName))
+	}
+	return users
+}
+
+func credentialInfo(alias, id string, fields ...string) CredentialInfo {
+	literal, ok := credentials.Literal(id)
+	info := CredentialInfo{
+		Alias:        alias,
+		AccessKey:    literal,
+		UsesProvider: !ok,
+	}
+	for _, field := range fields {
+		if _, ok := credentials.Literal(field); !ok {
+			info.UsesProvider = true
+			break
+		}
+	}
+	return info
 }
 
 func (s *credsSvc) ValidateReplicationID(id entity.UniversalReplicationID) error {
-	if err := s.config.sameStorType(id.FromStorage(), id.ToStorage()); err != nil {
-		// TODO: allow cross-type replication in the future?
+	from := id.FromStorage()
+	to := id.ToStorage()
+	if err := s.config.sameStorType(from, to); err != nil {
 		return err
 	}
-	fromStor, toStor := id.FromStorage(), id.ToStorage()
+
+	current := s.current.Load()
 	user := id.User()
-	if err := s.HasUser(fromStor, user); err != nil {
-		return fmt.Errorf("%w: from storage %q user %q", err, fromStor, user)
+	if err := s.validateUser(current, from, user); err != nil {
+		return fmt.Errorf("unable to validate user %q on source storage %q: %w", user, from, err)
 	}
-	if err := s.HasUser(toStor, user); err != nil {
-		return fmt.Errorf("%w: to storage %q user %q", err, toStor, user)
+	if err := s.validateUser(current, to, user); err != nil {
+		return fmt.Errorf("unable to validate user %q on destination storage %q: %w", user, to, err)
 	}
 	return id.Validate()
 }
 
-func (s *credsSvc) HasUser(storage string, user string) error {
-	err := s.config.Exists(storage, user)
+func (s *credsSvc) HasUser(storage, user string) error {
+	return s.validateUser(s.current.Load(), storage, user)
+}
+
+func (s *credsSvc) validateUser(snapshot *credentialSnapshot, storage, user string) error {
+	// Management clients distinguish invalid static configuration from an
+	// alias that may still arrive via dynamic credential distribution.
 	if !s.config.DynamicCredentials.Enabled {
-		// dynamic credentials disabled, return result from config
-		return err
+		return s.config.Exists(storage, user)
 	}
-	if err == nil {
-		// user exists in config, return true
+
+	if _, ok := snapshot.s3[storage][user]; ok {
 		return nil
 	}
-	// check in dynamic credentials cache
-	cacheKey := credsCacheKey(storage, user)
-	s.RLock()
-	defer s.RUnlock()
-	if _, ok := s.s3Creds[cacheKey]; ok {
-		return nil
-	}
-	if _, ok := s.swiftCreds[cacheKey]; ok {
+	if _, ok := snapshot.swift[storage][user]; ok {
 		return nil
 	}
 	return dom.ErrNotFound
 }
 
-func (s *credsSvc) sync(ctx context.Context) error {
-	if !s.config.DynamicCredentials.Enabled {
-		return nil
-	}
-	// read redis version of creds and update local cache
-	remoteVer, err := s.client.HGet(ctx, redisHashKey, redisHFieldVersion).Int64()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return fmt.Errorf("failed to get credentials version from redis: %w", err)
-	}
-	if s.version == remoteVer {
-		// no changes
-		return nil
-	}
-	allCreds, err := s.client.HGetAll(ctx, redisHashKey).Result()
-	if err != nil {
-		return fmt.Errorf("failed to get all credentials from redis: %w", err)
-	}
-	s3Creds := make(map[string]s3.CredentialsV4)
-	swiftCreds := make(map[string]swift.Credentials)
-	s3AccessKeyIdx := buildS3AccessKeyIdxFromConf(s.config)
-	for key, value := range allCreds {
-		if key == redisHFieldVersion {
-			// set remote version:
-			remoteVer, err = strconv.ParseInt(value, 10, 64)
-			if err != nil {
-				return fmt.Errorf("failed to parse remote version from redis: %w", err)
-			}
-			continue
-		}
-		if key == redisHFieldSalt {
-			// ignore salt field
-			continue
-		}
-		storType, cacheKey, err := credsFromRedisField(key)
-		if err != nil {
-			return fmt.Errorf("failed to parse redis field %s: %w", key, err)
-		}
-		plaintext, err := s.decrypt([]byte(value))
-		if err != nil {
-			return fmt.Errorf("failed to decrypt credentials for %s: %w", cacheKey, err)
-		}
-		switch storType {
-		case dom.S3:
-			var cred s3.CredentialsV4
-			if err := json.Unmarshal(plaintext, &cred); err != nil {
-				return fmt.Errorf("failed to unmarshal S3 credentials for %s: %w", cacheKey, err)
-			}
-			s3Creds[cacheKey] = cred
-
-			// update s3AccessKeyIdx
-			stor, user := cacheKeyToCreds(cacheKey)
-			s3AccessKeyIdxKey := s3accessKeyIdxKey(stor, cred.AccessKeyID)
-			s3AccessKeyIdx[s3AccessKeyIdxKey] = s3CredsByAccessKey{
-				user:        user,
-				credentials: cred,
-			}
-		case dom.Swift:
-			var cred swift.Credentials
-			if err := json.Unmarshal(plaintext, &cred); err != nil {
-				return fmt.Errorf("failed to unmarshal Swift credentials for %s: %w", cacheKey, err)
-			}
-			swiftCreds[cacheKey] = cred
-		default:
-			return fmt.Errorf("%w: unknown storage type %s", dom.ErrInvalidArg, storType)
-		}
-	}
-
-	s.Lock()
-	defer s.Unlock()
-	s.s3Creds = s3Creds
-	s.s3AccessKeyIdx = s3AccessKeyIdx
-	s.swiftCreds = swiftCreds
-	s.version = remoteVer
-
-	return nil
-
+func (s *credsSvc) GetS3Credentials(ctx context.Context, storage, user string) (s3.CredentialsV4, error) {
+	return s.current.Load().GetS3Credentials(ctx, storage, user)
 }
 
-func (s *credsSvc) GetS3Credentials(storage string, user string) (s3.CredentialsV4, error) {
-	creds, err := s.getS3FromConfig(storage, user)
-	if !s.config.DynamicCredentials.Enabled {
-		// dynamic credentials disabled, return result from config
-		return creds, err
-	}
-	if err == nil {
-		// user exists in config, return creds
-		return creds, nil
-	}
-	// check in dynamic credentials cache
-	cacheKey := credsCacheKey(storage, user)
-	s.RLock()
-	defer s.RUnlock()
-	cred, ok := s.s3Creds[cacheKey]
+func (snapshot *credentialSnapshot) GetS3Credentials(ctx context.Context, storage, user string) (s3.CredentialsV4, error) {
+	raw, ok := snapshot.s3[storage][user]
 	if !ok {
 		return s3.CredentialsV4{}, dom.ErrNotFound
 	}
-	return cred, nil
+
+	return resolveS3(ctx, snapshot.resolver.Lookup(), raw)
 }
 
-func (s *credsSvc) getS3FromConfig(storage string, user string) (s3.CredentialsV4, error) {
-	stor, ok := s.config.S3Storages()[storage]
-	if !ok {
-		return s3.CredentialsV4{}, dom.ErrNotFound
-	}
-	cred, ok := stor.Credentials[user]
-	if !ok {
-		return s3.CredentialsV4{}, dom.ErrNotFound
-	}
-	return cred, nil
+func (s *credsSvc) GetSwiftCredentials(ctx context.Context, storage, user string) (swift.Credentials, error) {
+	return s.current.Load().GetSwiftCredentials(ctx, storage, user)
 }
 
-func (s *credsSvc) GetSwiftCredentials(storage string, user string) (swift.Credentials, error) {
-	creds, err := s.getSwiftFromConfig(storage, user)
-	if !s.config.DynamicCredentials.Enabled {
-		// dynamic credentials disabled, return result from config
-		return creds, err
-	}
-	if err == nil {
-		// user exists in config, return creds
-		return creds, nil
-	}
-	// check in dynamic credentials cache
-	cacheKey := credsCacheKey(storage, user)
-	s.RLock()
-	defer s.RUnlock()
-	cred, ok := s.swiftCreds[cacheKey]
+func (snapshot *credentialSnapshot) GetSwiftCredentials(ctx context.Context, storage, user string) (swift.Credentials, error) {
+	raw, ok := snapshot.swift[storage][user]
 	if !ok {
 		return swift.Credentials{}, dom.ErrNotFound
 	}
-	return cred, nil
+
+	return resolveSwift(ctx, snapshot.resolver.Lookup(), raw)
 }
 
-func (s *credsSvc) getSwiftFromConfig(storage string, user string) (swift.Credentials, error) {
-	stor, ok := s.config.SwiftStorages()[storage]
-	if !ok {
-		return swift.Credentials{}, dom.ErrNotFound
+func (s *credsSvc) FindS3Credentials(ctx context.Context, storage, accessKey string) (string, s3.CredentialsV4, error) {
+	index := s.current.Load().indexes[storage]
+	if index == nil {
+		return "", s3.CredentialsV4{}, dom.ErrNotFound
 	}
-	cred, ok := stor.Credentials[user]
-	if !ok {
-		return swift.Credentials{}, dom.ErrNotFound
-	}
-	return cred, nil
+	return index.Find(ctx, accessKey)
 }
 
-func (s *credsSvc) SetS3Credentials(ctx context.Context, storage string, user string, cred s3.CredentialsV4) error {
-	if err := cred.Validate(); err != nil {
+func (s *credsSvc) SetS3Credentials(ctx context.Context, storage, user string, pair s3.CredentialsV4) error {
+	if err := pair.Validate(); err != nil {
 		return fmt.Errorf("%w: invalid S3 credentials: %w", dom.ErrInvalidArg, err)
 	}
-	return s.storeCred(ctx, dom.S3, storage, user, cred)
+	if err := s.providers.ValidateFields(pair.AccessKeyID, pair.SecretAccessKey); err != nil {
+		return err
+	}
+	return storeCredentials(ctx, s, dom.S3, storage, user, pair)
 }
 
-func (s *credsSvc) storeCred(ctx context.Context, storType dom.StorageType, storage, user string, value any) error {
-	if !s.config.DynamicCredentials.Enabled {
-		return fmt.Errorf("%w: dynamic credentials are disabled", dom.ErrInvalidArg)
-	}
-	// cannot overwrite existing user in config
-	if err := s.config.Exists(storage, user); err == nil {
-		return fmt.Errorf("%w: cannot overwrite existing user %q in config for storage %q", dom.ErrInvalidArg, user, storage)
-	}
-	// check if storage exists in config
-	switch storType {
-	case dom.S3:
-		if _, ok := s.config.S3Storages()[storage]; !ok {
-			return fmt.Errorf("%w: storage %q not found in config", dom.ErrInvalidArg, storage)
-		}
-	case dom.Swift:
-		if _, ok := s.config.SwiftStorages()[storage]; !ok {
-			return fmt.Errorf("%w: storage %q not found in config", dom.ErrInvalidArg, storage)
-		}
-	default:
-		return fmt.Errorf("%w: unknown storage type %q", dom.ErrInvalidArg, storType)
-	}
-
-	// encrypt credentials
-	value, err := s.encrypt(value)
-	if err != nil {
-		return fmt.Errorf("failed to encrypt S3 credentials: %w", err)
-	}
-	key := credsToRedisField(storType, storage, user)
-	// store in redis and increment version in a transaction
-	tx := s.client.TxPipeline()
-	tx.HSet(ctx, redisHashKey, key, value)
-	tx.HIncrBy(ctx, redisHashKey, redisHFieldVersion, 1)
-	if _, err := tx.Exec(ctx); err != nil {
-		return fmt.Errorf("failed to set S3 credentials in redis: %w", err)
-	}
-	// sync local cache immediately so subsequent reads see the new credential
-	if err := s.sync(ctx); err != nil {
-		return fmt.Errorf("failed to sync credentials cache after update: %w", err)
-	}
-	return nil
-}
-
-func (s *credsSvc) SetSwiftCredentials(ctx context.Context, storage string, user string, cred swift.Credentials) error {
-	if err := cred.Validate(); err != nil {
+func (s *credsSvc) SetSwiftCredentials(ctx context.Context, storage, user string, pair swift.Credentials) error {
+	if err := pair.Validate(); err != nil {
 		return fmt.Errorf("%w: invalid Swift credentials: %w", dom.ErrInvalidArg, err)
 	}
-	return s.storeCred(ctx, dom.Swift, storage, user, cred)
-}
-
-// getOrCreateSalt returns salt and Argon2 parallelism for encryption key derivation.
-func getOrCreateSalt(ctx context.Context, rc redis.UniversalClient) ([]byte, uint8, error) {
-	// generate crypto random 16byte salt:
-	salt := make([]byte, 16)
-	n, err := rand.Read(salt)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to generate salt: %w", err)
+	if err := validateSwiftFields(s.providers, pair); err != nil {
+		return err
 	}
-	if n != 16 {
-		return nil, 0, fmt.Errorf("failed to generate salt: insufficient bytes read")
-	}
-	// encode to base64 and prefix with parallelism, so they are stored atomically:
-	saltStr := strconv.Itoa(kdfParallelism) + ":" + base64.StdEncoding.EncodeToString(salt)
-	// try to set in redis if not exists:
-	set, err := rc.HSetNX(ctx, redisHashKey, redisHFieldSalt, saltStr).Result()
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to set salt in redis: %w", err)
-	}
-	if set {
-		// we set the salt, return generated one
-		return salt, kdfParallelism, nil
-	}
-	// salt already exists, get it
-	saltStr, err = rc.HGet(ctx, redisHashKey, redisHFieldSalt).Result()
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to get salt from redis: %w", err)
-	}
-	// base64 has no ':', so salt without prefix was created before parallelism was stored
-	parallelismStr, saltB64, found := strings.Cut(saltStr, ":")
-	var parallelism uint8
-	if found {
-		p, err := strconv.ParseUint(parallelismStr, 10, 8)
-		if err != nil || p == 0 {
-			return nil, 0, fmt.Errorf("%w: invalid kdf parallelism %q in redis salt", dom.ErrInternal, parallelismStr)
-		}
-		parallelism = uint8(p)
-	} else {
-		saltB64 = saltStr
-		parallelism = legacyKDFParallelism(runtime.NumCPU())
-		zerolog.Ctx(ctx).Warn().Uint8("kdf_parallelism", parallelism).
-			Msg("dynamic credentials encryption key is derived with host CPU count: hosts with different CPU count cannot decrypt each other's credentials")
-	}
-	// decode from base64
-	salt, err = base64.StdEncoding.DecodeString(saltB64)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to decode salt from base64: %w", err)
-	}
-	return salt, parallelism, nil
-}
-
-// legacyKDFParallelism returns Argon2 parallelism used before it was stored in Redis.
-// Key depends on host CPU count, so hosts with different CPU count derive different keys.
-// CPU count is truncated to uint8 to derive the same key as before. Truncation to 0 used to
-// panic in Argon2, so no credentials were encrypted with it and fixed parallelism is used instead.
-func legacyKDFParallelism(numCPU int) uint8 {
-	if p := uint8(numCPU); p != 0 {
-		return p
-	}
-	return kdfParallelism
-}
-
-func deriveKey(masterPassword string, salt []byte, parallelism uint8) []byte {
-	const (
-		// Argon2id parameters
-		memory     = 64 * 1024 // 64 MB
-		iterations = 3
-		keyLength  = 32 // 32 bytes = 256 bits
-	)
-	pwd := []byte(masterPassword)
-	return argon2.IDKey(pwd, salt, iterations, memory, parallelism, keyLength)
-}
-
-func credsCacheKey(storage, user string) string {
-	// cache key format: "<storage name>:<user name>"
-	// e.g. "my_storage:alice"
-	return storage + ":" + user
-}
-
-func cacheKeyToCreds(cacheKey string) (storage, user string) {
-	parts := strings.SplitN(cacheKey, ":", 2)
-	if len(parts) != 2 {
-		panic(fmt.Sprintf("invalid cache key format: %s", cacheKey))
-	}
-	return parts[0], parts[1]
-}
-
-func credsToRedisField(storType dom.StorageType, storage, user string) string {
-	// redis field format: "<storType S3|SWIFT>:<svc cache key: (<storage>:<user)>"
-	// e.g. "S3:my_storage:alice"
-	return fmt.Sprintf("%s:%s", storType, credsCacheKey(storage, user))
-}
-
-func credsFromRedisField(field string) (storType dom.StorageType, cacheKey string, err error) {
-	parts := strings.SplitN(field, ":", 2)
-	if len(parts) != 2 {
-		return "", "", fmt.Errorf("%w: invalid redis field format", dom.ErrInvalidArg)
-	}
-	storType, cacheKey = dom.StorageType(parts[0]), parts[1]
-	return storType, cacheKey, nil
-}
-
-func s3accessKeyIdxKey(storage, accessKey string) string {
-	return storage + ":" + accessKey
-}
-
-func (s *credsSvc) encrypt(credsStruct any) (string, error) {
-	// marshal to JSON
-	plaintext, err := json.Marshal(&credsStruct)
-	if err != nil {
-		return "", fmt.Errorf("failed to marshal credentials to JSON: %w", err)
-	}
-	if s.config.DynamicCredentials.DisableEncryption {
-		return string(plaintext), nil
-	}
-	// encrypt with AES-GCM
-	block, err := aes.NewCipher(s.key)
-	if err != nil {
-		return "", fmt.Errorf("failed to create cipher: %w", err)
-	}
-	aesgcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", fmt.Errorf("failed to create GCM: %w", err)
-	}
-	nonce := make([]byte, aesgcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return "", fmt.Errorf("failed to generate nonce: %w", err)
-	}
-	ciphertext := aesgcm.Seal(nonce, nonce, plaintext, nil)
-	// base64 encode
-	encoded := base64.StdEncoding.EncodeToString(ciphertext)
-	return encoded, nil
-}
-
-func (s *credsSvc) decrypt(ciphertext []byte) ([]byte, error) {
-	if s.config.DynamicCredentials.DisableEncryption {
-		return ciphertext, nil
-	}
-	// base64 decode
-	decoded, err := base64.StdEncoding.DecodeString(string(ciphertext))
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode base64 ciphertext: %w", err)
-	}
-	ciphertext = decoded
-	block, err := aes.NewCipher(s.key)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create cipher: %w", err)
-	}
-	aesgcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create GCM: %w", err)
-	}
-	nonceSize := aesgcm.NonceSize()
-	if len(ciphertext) < nonceSize {
-		return nil, fmt.Errorf("%w: ciphertext too short", dom.ErrInvalidArg)
-	}
-	nonce, ct := ciphertext[:nonceSize], ciphertext[nonceSize:]
-	plaintext, err := aesgcm.Open(nil, nonce, ct, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt ciphertext: %w", err)
-	}
-	return plaintext, nil
-}
-
-func buildS3AccessKeyIdxFromConf(conf *Config) map[string]s3CredsByAccessKey {
-	res := make(map[string]s3CredsByAccessKey)
-	for storage, storConf := range conf.S3Storages() {
-		for user, cred := range storConf.Credentials {
-			key := s3accessKeyIdxKey(storage, cred.AccessKeyID)
-			res[key] = s3CredsByAccessKey{
-				user:        user,
-				credentials: cred,
-			}
-		}
-	}
-	return res
+	return storeCredentials(ctx, s, dom.Swift, storage, user, pair)
 }

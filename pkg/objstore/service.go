@@ -26,6 +26,7 @@ import (
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/objects"
 	"github.com/minio/minio-go/v7"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/metrics"
@@ -184,152 +185,147 @@ func (c commonClient) ObjectVersions(ctx context.Context, bucket string, name st
 	}
 }
 
-// TODO:
-// TODO-DC: todos for dynamic credentials support:
-// - use DynamicCredeintilas Service everywhere instead of using Storage Config directly
-// - use this Clients registry everywhere instead of using providers directly
-// After done, make sure that:
-// - Storage config is used only in this package. Other packages use only DynamicCredentials Service
-// - Storage clients (S3|Swift) not instanitated outside of this package
-// Then:
-// - implement management API for dynamic credentials
-// - add e2e tests
 func NewRegistry(ctx context.Context, creds CredsService, metricsSvc metrics.Service) (*clients, error) {
-	res := &clients{
-		metricsSvc:   metricsSvc,
-		credsSvc:     creds,
-		s3Clients:    make(map[string]s3CacheVal),
-		swiftClients: make(map[string]swiftCacheVal),
+	registry := &clients{
+		metricsSvc: metricsSvc,
+		credsSvc:   creds,
 	}
-	// pre-populate clients cache with existing storages and users
-	storsages := creds.Storages()
-	for storageName, storageType := range storsages {
-		users := creds.ListUsers(storageName)
-		for _, user := range users {
-			switch storageType {
+
+	// Use a single revision for both the decision and the client probe.
+	// Redis can replace a literal with a reference while another client
+	// starts. Only a later task or request should fetch the new value.
+	startup := creds.Snapshot()
+	for storage, kind := range creds.Storages() {
+		for _, info := range startup.ListCredentials(storage) {
+			if info.UsesProvider {
+				continue
+			}
+
+			var err error
+			switch kind {
 			case dom.S3:
-				_, err := res.AsS3(ctx, storageName, user)
-				if err != nil {
-					return nil, fmt.Errorf("failed to init S3 client for storage %q user %q: %w", storageName, user, err)
-				}
+				_, err = registry.s3Client(ctx, startup, storage, info.Alias)
 			case dom.Swift:
-				_, err := res.AsSwift(ctx, storageName, user)
-				if err != nil {
-					return nil, fmt.Errorf("failed to init Swift client for storage %q user %q: %w", storageName, user, err)
-				}
+				_, err = registry.swiftClient(ctx, startup, storage, info.Alias)
 			default:
-				return nil, fmt.Errorf("%w: unsupported storage type %q for storage %q", dom.ErrInvalidStorageConfig, storageType, storageName)
+				return nil, fmt.Errorf("%w: unsupported storage type %q for storage %q", dom.ErrInvalidStorageConfig, kind, storage)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("unable to initialize %s client for storage %q user %q: %w", kind, storage, info.Alias, err)
 			}
 		}
 	}
-	return res, nil
+	return registry, nil
 }
 
 var _ Clients = (*clients)(nil)
 
 type clients struct {
-	metricsSvc metrics.Service
-
-	credsSvc CredsService
-
-	s3Clients    map[string]s3CacheVal
-	swiftClients map[string]swiftCacheVal
-	sync.RWMutex
+	metricsSvc   metrics.Service
+	credsSvc     CredsService
+	s3Clients    clientCache[s3.CredentialsV4, s3client.Client]
+	swiftClients clientCache[swift.Credentials, *gophercloud.ServiceClient]
 }
 
-type s3CacheVal struct {
-	client s3client.Client
-	cred   s3.CredentialsV4
+type clientKey struct {
+	storage string
+	user    string
 }
 
-type swiftCacheVal struct {
-	client *gophercloud.ServiceClient
-	cred   swift.Credentials
+type clientCache[Pair comparable, Client any] struct {
+	slots map[clientKey]*clientSlot[Pair, Client]
+	lock  sync.Mutex
+}
+
+type clientSlot[Pair comparable, Client any] struct {
+	gate   *semaphore.Weighted
+	pair   Pair
+	client Client
+	ready  bool
+}
+
+func (c *clientCache[Pair, Client]) slot(key clientKey) *clientSlot[Pair, Client] {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	if c.slots == nil {
+		c.slots = make(map[clientKey]*clientSlot[Pair, Client])
+	}
+	if c.slots[key] == nil {
+		c.slots[key] = &clientSlot[Pair, Client]{gate: semaphore.NewWeighted(1)}
+	}
+	return c.slots[key]
+}
+
+// Every caller resolves the pair before consulting the client cache. Only
+// callers for the same alias wait for its S3 probe or Keystone login.
+func (c *clientCache[Pair, Client]) get(ctx context.Context, key clientKey, pair Pair, create func() (Client, error)) (Client, error) {
+	slot := c.slot(key)
+	if err := slot.gate.Acquire(ctx, 1); err != nil {
+		var zero Client
+		return zero, err
+	}
+	defer slot.gate.Release(1)
+
+	if slot.ready && slot.pair == pair {
+		return slot.client, nil
+	}
+
+	client, err := create()
+	if err != nil {
+		return client, err
+	}
+
+	slot.pair = pair
+	slot.client = client
+	slot.ready = true
+	return client, nil
 }
 
 func (r *clients) AsS3(ctx context.Context, storage, user string) (s3client.Client, error) {
-	creds, err := r.credsSvc.GetS3Credentials(storage, user)
-	if err != nil {
-		return nil, err
-	}
-	key := credsCacheKey(storage, user)
-	// obtain read lock to check cache
-	r.RLock()
-	cacheVal, ok := r.s3Clients[key]
-	r.RUnlock()
-	if ok && cacheVal.cred == creds {
-		// return cached client
-		return cacheVal.client, nil
-	}
-	// not found in cache or creds changed - obtain write lock to create new client
-
-	s3Addr, err := r.credsSvc.GetS3Address(storage)
-	if err != nil {
-		return nil, err
-	}
-
-	r.Lock()
-	defer r.Unlock()
-	// re-check cache after acquiring write lock
-	cred, err := r.credsSvc.GetS3Credentials(storage, user)
-	if err != nil {
-		return nil, err
-	}
-	cacheVal, ok = r.s3Clients[key]
-	if ok && cacheVal.cred == cred {
-		return cacheVal.client, nil
-	}
-	// create new client
-	client, err := s3client.NewClient(ctx, r.metricsSvc, s3Addr, cred, storage, user)
-	if err != nil {
-		return nil, err
-	}
-	r.s3Clients[key] = s3CacheVal{
-		cred:   cred,
-		client: client,
-	}
-	return client, nil
+	return r.s3Client(ctx, r.credsSvc, storage, user)
 }
 
-func (r *clients) AsSwift(ctx context.Context, storage string, user string) (*gophercloud.ServiceClient, error) {
-	creds, err := r.credsSvc.GetSwiftCredentials(storage, user)
-	if err != nil {
-		return nil, err
-	}
-	key := credsCacheKey(storage, user)
-	r.RLock()
-	cacheVal, ok := r.swiftClients[key]
-	r.RUnlock()
-	if ok && cacheVal.cred == creds {
-		return cacheVal.client, nil
-	}
-
-	swiftAddr, err := r.credsSvc.GetSwiftAddress(storage)
+func (r *clients) s3Client(ctx context.Context, source CredentialReader, storage, user string) (s3client.Client, error) {
+	pair, err := source.GetS3Credentials(ctx, storage, user)
 	if err != nil {
 		return nil, err
 	}
 
-	r.Lock()
-	defer r.Unlock()
-	// re-check cache after acquiring write lock
-	cred, err := r.credsSvc.GetSwiftCredentials(storage, user)
+	key := clientKey{
+		storage: storage,
+		user:    user,
+	}
+	return r.s3Clients.get(ctx, key, pair, func() (s3client.Client, error) {
+		address, err := r.credsSvc.GetS3Address(storage)
+		if err != nil {
+			return nil, err
+		}
+		return s3client.NewClient(ctx, r.metricsSvc, address, pair, storage, user)
+	})
+}
+
+func (r *clients) AsSwift(ctx context.Context, storage, user string) (*gophercloud.ServiceClient, error) {
+	return r.swiftClient(ctx, r.credsSvc, storage, user)
+}
+
+func (r *clients) swiftClient(ctx context.Context, source CredentialReader, storage, user string) (*gophercloud.ServiceClient, error) {
+	pair, err := source.GetSwiftCredentials(ctx, storage, user)
 	if err != nil {
 		return nil, err
 	}
-	cacheVal, ok = r.swiftClients[key]
-	if ok && cacheVal.cred == cred {
-		return cacheVal.client, nil
+
+	key := clientKey{
+		storage: storage,
+		user:    user,
 	}
-	// create new client
-	client, err := swift.NewClient(ctx, swiftAddr, cred)
-	if err != nil {
-		return nil, err
-	}
-	r.swiftClients[key] = swiftCacheVal{
-		cred:   cred,
-		client: client,
-	}
-	return client, nil
+	return r.swiftClients.get(ctx, key, pair, func() (*gophercloud.ServiceClient, error) {
+		address, err := r.credsSvc.GetSwiftAddress(storage)
+		if err != nil {
+			return nil, err
+		}
+		return swift.NewClient(ctx, address, pair)
+	})
 }
 
 func (r *clients) AsCommon(ctx context.Context, storage string, user string) (Common, error) {

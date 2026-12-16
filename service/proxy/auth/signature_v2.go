@@ -86,7 +86,7 @@ func (m *middleware) doesSignatureV2Match(r *http.Request) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	credInfo, err := m.getCred(accessKey)
+	credInfo, err := m.getCred(r.Context(), accessKey)
 	if err != nil {
 		return "", err
 	}

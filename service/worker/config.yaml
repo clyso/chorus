@@ -26,7 +26,12 @@ storage:
     enabled: false # set true to enable to manage storage credentials via API
     disableEncryption: false
     masterPassword: "" # master password to encrypt/decrypt storage credentials.
-    pollInterval: 3s # poll interval to check for updated credentials by chorus replicas
+    # The first encrypted write creates the salt. Loading credentials at startup is read-only.
+    # Writers need WATCH and UNWATCH in addition to MULTI and EXEC.
+    pollInterval: 3s # Check the version and salt after this interval without notifications.
+    # Optional on standalone Redis. Enable keyspace events (Kghxe) and allow SUBSCRIBE
+    # on the credential hash channel. Polling still catches missed updates.
+    notifications: false
   storages:
   #   # example credentials for S3 compatible storage
   #   my_s3_storage: # uniq storage alias to refer in chorus API. Can be any lowercase string
