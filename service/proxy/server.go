@@ -125,7 +125,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 			credsConf.DynamicCredentials.Notifications = false
 		}
 
-		credsSvc, err = objstore.NewCredsSvcWithProviders(ctx, &credsConf, appRedis, conf.CredentialProviders)
+		credsSvc, err = objstore.NewProxyCredsSvc(ctx, &credsConf, appRedis, conf.CredentialProviders)
 		if err != nil {
 			return err
 		}
@@ -206,13 +206,8 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	}
 	logger.Info().Msg("proxy created")
 
-	credentials := []map[string]s3.CredentialsV4{conf.Auth.Custom}
-	if storage, ok := conf.Storage.S3Storages()[conf.Auth.UseStorage]; ok {
-		credentials = append(credentials, storage.Credentials)
-	}
-
 	err = server.Add("proxy_request_reply", func(ctx context.Context) error {
-		return rpc.ProxyServe(ctx, appRedis, requestReplyServer(conf.Address, credentials...))
+		return rpc.ProxyServe(ctx, appRedis, requestReplyServer(conf))
 	}, func(ctx context.Context) error { return nil })
 	if err != nil {
 		return err
@@ -230,18 +225,46 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	return server.Start(ctx)
 }
 
-func requestReplyServer(proxyUrl string, credentials ...map[string]s3.CredentialsV4) rpc.ProxyGetCredentials {
-	creds := make([]*pb.Credential, 0)
-	for _, pairs := range credentials {
-		for alias, raw := range pairs {
-			cred := objstore.LiteralS3Credentials(raw)
-			creds = append(creds, &pb.Credential{
-				Alias:     alias,
-				AccessKey: cred.AccessKeyID,
-				SecretKey: cred.SecretAccessKey,
-			})
+// DisplayCredentials lists configured signing keys without reading providers.
+// A grouped credential has both names in its display label.
+func (s *S3Storage) DisplayCredentials(pairs map[string]s3.CredentialsV4) []*pb.Credential {
+	labels := make(map[string]string, len(pairs))
+	for owner, members := range s.CredentialAliases {
+		for _, name := range members {
+			if owner != name {
+				labels[name] = owner + ":" + name
+			}
 		}
 	}
+
+	creds := make([]*pb.Credential, 0, len(pairs))
+	for name, raw := range pairs {
+		label := labels[name]
+		if label == "" {
+			label = name
+		}
+
+		cred := objstore.LiteralS3Credentials(raw)
+		creds = append(creds, &pb.Credential{
+			Alias:     label,
+			AccessKey: cred.AccessKeyID,
+			SecretKey: cred.SecretAccessKey,
+		})
+	}
+	return creds
+}
+
+func requestReplyServer(conf *Config) rpc.ProxyGetCredentials {
+	var creds []*pb.Credential
+	if conf.Auth != nil {
+		if main := conf.Storage.GetMain().S3; main != nil {
+			creds = main.DisplayCredentials(conf.Auth.Custom)
+		}
+		if storage := conf.Storage.Storages[conf.Auth.UseStorage].S3; storage != nil {
+			creds = append(creds, storage.DisplayCredentials(storage.Credentials)...)
+		}
+	}
+
 	slices.SortFunc(creds, func(a, b *pb.Credential) int {
 		if n := strings.Compare(a.Alias, b.Alias); n != 0 {
 			return n
@@ -249,7 +272,7 @@ func requestReplyServer(proxyUrl string, credentials ...map[string]s3.Credential
 		return strings.Compare(a.AccessKey, b.AccessKey)
 	})
 	res := &pb.GetProxyCredentialsResponse{
-		Address:     proxyUrl,
+		Address:     conf.Address,
 		Credentials: creds,
 	}
 	return func(ctx context.Context) (*pb.GetProxyCredentialsResponse, error) {

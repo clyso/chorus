@@ -18,10 +18,10 @@ storage:
       storageEndpointName: swift
       storageEndpointType: object-store
       region: RegionOne
-      # Proxy uses direct Swift endpoint (auto-filtered for proxy config)
-      storageURL: http://swift-proxy.openstack.example.com:8080/v1
+      # Use the Swift base URL. The client request already includes /v1.
+      storageURL: http://swift-proxy.openstack.example.com:8080
 
-    # S3 backup storage (replication destination)
+    # Separate S3 storage. Swift replication requires another Swift storage.
     s3-backup:
       type: S3
       address: s3.backup.example.com
@@ -48,10 +48,17 @@ credentials:
         tenantName: app-project
 
     # S3 backup credentials
-    s3-backup:
+    s3-backup: &backup
       swift-admin:
         accessKeyID: "AKIAIOSFODNN7EXAMPLE"
         secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
+# Only the S3 keys are needed at Proxy. Swift authorizes its own requests.
+# Since swift-main is the default, route the S3 user after installation.
+#   chorctl route add --user swift-admin --storage s3-backup
+proxyCredentials:
+  storages:
+    s3-backup: *backup
 
 # Proxy configuration
 proxy:
@@ -59,12 +66,7 @@ proxy:
   replicas: 2
   config:
     auth:
-      # For Swift, you typically use custom credentials or disable auth
-      # since Swift handles its own authentication
-      custom:
-        swift-admin:
-          accessKeyID: "custom-access-key"
-          secretAccessKey: "custom-secret-key"
+      useStorage: s3-backup
 
 # Worker configuration
 worker:

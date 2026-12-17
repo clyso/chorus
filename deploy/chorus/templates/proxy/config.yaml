@@ -1,6 +1,8 @@
 {{- if .Values.proxy.enabled }}
 apiVersion: v1
-kind: ConfigMap
+{{- /* Custom inbound keys are part of the Proxy configuration. */}}
+{{- $hasCredentials := not (empty (.Values.proxy.config.auth | default dict).custom) }}
+kind: {{ ternary "Secret" "ConfigMap" $hasCredentials }}
 metadata:
   name: {{ include "chorus.fullname" . }}-proxy
   labels:
@@ -10,7 +12,7 @@ metadata:
   annotations:
     {{- . | nindent 4 }}
   {{- end }}
-data:
+{{ ternary "stringData" "data" $hasCredentials }}:
   config.yaml: |
     {{- /* Proxy-specific config */}}
     {{- .Values.proxy.config | toYaml | nindent 4 }}

@@ -38,14 +38,26 @@ const (
 	redisHFieldVersion = "version"
 	redisHFieldSalt    = "salt"
 
+	// A separate field prefix keeps S3:storage:team:laptop unambiguously
+	// owned by the legacy user "team:laptop".
+	redisS3Alias = "S3Alias"
+
 	// Bound conflicts between replicas without retrying an uncertain EXEC.
 	maxCredentialWriteAttempts = 16
 )
 
 type redisCredential struct {
-	kind    dom.StorageType
-	storage string
-	alias   string
+	kind      dom.StorageType
+	storage   string
+	alias     string
+	proxyOnly bool
+}
+
+func (key redisCredential) field() string {
+	if key.proxyOnly {
+		return fmt.Sprintf("%s:%s:%s", redisS3Alias, key.storage, key.alias)
+	}
+	return credsToRedisField(key.kind, key.storage, key.alias)
 }
 
 func credsToRedisField(kind dom.StorageType, storage, alias string) string {
@@ -55,6 +67,9 @@ func credsToRedisField(kind dom.StorageType, storage, alias string) string {
 func parseRedisCredential(field string) (redisCredential, error) {
 	name, rest, found := strings.Cut(field, ":")
 	kind := dom.StorageType(name)
+	if name == redisS3Alias {
+		kind = dom.S3
+	}
 	if !found || kind != dom.S3 && kind != dom.Swift {
 		return redisCredential{}, fmt.Errorf("%w: invalid Redis credential type", dom.ErrInternal)
 	}
@@ -66,9 +81,10 @@ func parseRedisCredential(field string) (redisCredential, error) {
 		return redisCredential{}, fmt.Errorf("%w: invalid Redis credential field", dom.ErrInternal)
 	}
 	return redisCredential{
-		kind:    kind,
-		storage: storage,
-		alias:   alias,
+		kind:      kind,
+		storage:   storage,
+		alias:     alias,
+		proxyOnly: name == redisS3Alias,
 	}, nil
 }
 
@@ -185,6 +201,18 @@ func (s *credsSvc) decodeSnapshot(ctx context.Context, values map[string]string)
 // Verify every record before filtering by storage or inline alias. Otherwise
 // a replica serving a subset could write with a different master password.
 func (s *credsSvc) applyRedisCredential(next *credentialSnapshot, key redisCredential, plaintext []byte) error {
+	if key.proxyOnly {
+		var record s3AliasRecord
+		if err := json.Unmarshal(plaintext, &record); err != nil || !ValidProxyOwner(record.User) || record.Credentials.Validate() != nil {
+			return fmt.Errorf("%w: invalid Redis S3 alias record", dom.ErrInternal)
+		}
+		if current, ok := next.aliases[key]; ok && current.User != record.User {
+			return fmt.Errorf("%w: cannot change an existing credential's owner", dom.ErrInvalidArg)
+		}
+		next.aliases[key] = record
+		return nil
+	}
+
 	storage := s.config.Storages[key.storage]
 	switch key.kind {
 	case dom.S3:
@@ -209,25 +237,20 @@ func (s *credsSvc) applyRedisCredential(next *credentialSnapshot, key redisCrede
 	return nil
 }
 
-func storeCredentials[T s3.CredentialsV4 | swift.Credentials](ctx context.Context, s *credsSvc, kind dom.StorageType, storage, user string, pair T) error {
+func storeCredentials[T s3.CredentialsV4 | swift.Credentials | s3AliasRecord](ctx context.Context, s *credsSvc, key redisCredential, pair T) error {
 	if !s.config.DynamicCredentials.Enabled {
 		return fmt.Errorf("%w: dynamic credentials are disabled", dom.ErrInvalidArg)
 	}
-	if s.types[storage] != kind || storage == "" || strings.Contains(storage, ":") || user == "" {
+	if s.types[key.storage] != key.kind || key.storage == "" || strings.Contains(key.storage, ":") || key.alias == "" {
 		return fmt.Errorf("%w: invalid dynamic credential storage or alias", dom.ErrInvalidArg)
 	}
-	if s.config.Exists(storage, user) == nil {
-		return fmt.Errorf("%w: cannot overwrite existing user %q in config for storage %q", dom.ErrInvalidArg, user, storage)
+	if !key.proxyOnly && s.config.Exists(key.storage, key.alias) == nil {
+		return fmt.Errorf("%w: cannot overwrite existing user %q in config for storage %q", dom.ErrInvalidArg, key.alias, key.storage)
 	}
 
 	plaintext, err := json.Marshal(pair)
 	if err != nil {
 		return fmt.Errorf("%w: unable to encode a Redis credential", dom.ErrInternal)
-	}
-	key := redisCredential{
-		kind:    kind,
-		storage: storage,
-		alias:   user,
 	}
 	return s.store(ctx, key, plaintext)
 }
@@ -261,7 +284,7 @@ func (s *credsSvc) store(ctx context.Context, key redisCredential, plaintext []b
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if errors.Is(err, dom.ErrInternal) {
+			if errors.Is(err, dom.ErrInternal) || errors.Is(err, dom.ErrInvalidArg) {
 				return err
 			}
 			// Redis transport errors may include command arguments.
@@ -283,6 +306,12 @@ func (s *credsSvc) commit(ctx context.Context, tx *redis.Tx, next *credentialSna
 		return err
 	}
 
+	if key.kind == dom.S3 {
+		if err := next.validateOwnerChange(key); err != nil {
+			return err
+		}
+	}
+
 	// Startup is read-only. Initialize the salt in the same commit as the
 	// first encrypted value, including after a complete Redis reset.
 	initialize := !s.config.DynamicCredentials.DisableEncryption && next.encryption.cipher == nil
@@ -295,7 +324,7 @@ func (s *credsSvc) commit(ctx context.Context, tx *redis.Tx, next *credentialSna
 	}
 
 	next.version++
-	field := credsToRedisField(key.kind, key.storage, key.alias)
+	field := key.field()
 	encoded := next.encryption.encode(plaintext)
 	// EXEC does not roll back HSET if a separate HINCRBY fails. WATCH
 	// protects the checked revision, and a single HSET updates both fields.

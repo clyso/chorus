@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/clyso/chorus/pkg/config"
 	"github.com/clyso/chorus/pkg/dom"
@@ -71,6 +72,47 @@ const proxyCustomSecretOnly = `auth:
   custom:
     operator:
       secretAccessKey: '${mounted:/proxy:field}'`
+
+const (
+	proxyTeamSettings = `storage:
+  storages:
+    s3:
+      credentials:
+        laptop:
+          accessKeyID: second-key
+          secretAccessKey: second-secret
+      credentialAliases:
+        team: [operator, laptop]
+        auditors: [readonly]
+`
+
+	proxyReaders = `storage:
+  storages:
+    s3:
+      credentials:
+        readonly:
+          accessKeyID: readonly-id
+          secretAccessKey: readonly-secret
+      credentialAliases:
+        team: [operator]`
+
+	proxyGroupOverlay = `storage:
+  storages:
+    s3:
+      credentials:
+        user2:
+          accessKeyID: second-key
+          secretAccessKey: second-secret
+      credentialAliases: `
+
+	proxySwiftAuth = `storage:
+  storages:
+    archive:
+      type: SWIFT
+      storageURL: https://archive.example.org
+auth:
+  useStorage: archive`
+)
 
 func TestGetConfigDefaults(t *testing.T) {
 	r := require.New(t)
@@ -171,4 +213,160 @@ func TestProxyRequiresCompleteCustomCredentials(t *testing.T) {
 			r.NotContains(err.Error(), "mounted")
 		})
 	}
+}
+
+func TestProxyCredentialAliases(t *testing.T) {
+	r := require.New(t)
+
+	t.Log("Loading two groups and replacing one membership list in the last overlay")
+	conf, err := GetConfig(
+		config.Reader(strings.NewReader(proxyProviderSettings), "mounted provider"),
+		config.Reader(strings.NewReader(proxyCustomCredentials), "custom auth"),
+		config.Reader(strings.NewReader(proxyTeamSettings), "two groups"),
+		config.Reader(strings.NewReader(proxyReaders), "separate laptop policy"),
+	)
+	r.NoError(err)
+	r.NoError(conf.Validate())
+
+	main := conf.Storage.GetMain()
+	r.Equal([]string{
+		"auditors",
+		"laptop",
+		"team",
+	}, main.UserList())
+	r.True(main.S3.Storage.HasUser("operator"), "custom auth names a credential on main")
+	r.False(main.S3.Storage.HasUser("team"), "the policy owner needs no signing key")
+	r.True(main.S3.HasUser("team"))
+	r.False(main.S3.HasUser("operator"))
+	r.Equal("${mounted:/access}", main.S3.Credentials["operator"].AccessKeyID)
+
+	t.Log("Converting the merged groups into one lookup per S3 storage")
+	settings, err := ProxyToCredsConf(conf.Storage)
+	r.NoError(err)
+	r.Equal("team", settings.Owners["s3"]["operator"])
+	r.Equal("auditors", settings.Owners["s3"]["readonly"])
+	r.NotContains(settings.Owners["s3"], "laptop")
+
+	t.Log("Round-tripping flat credential names together with the membership lists")
+	encoded, err := yaml.Marshal(main.S3)
+	r.NoError(err)
+
+	var decoded S3Storage
+	r.NoError(yaml.Unmarshal(encoded, &decoded))
+	r.Equal(*main.S3, decoded)
+}
+
+type invalidAliasGroup struct {
+	name   string
+	groups string
+}
+
+func TestProxyRejectsInvalidCredentialAliases(t *testing.T) {
+	tests := []invalidAliasGroup{
+		{
+			name:   "empty owner",
+			groups: `{"": [user1]}`,
+		},
+		{
+			name:   "colon in policy owner",
+			groups: `{"tenant:owner": [user1]}`,
+		},
+		{
+			name:   "empty group",
+			groups: `{team: []}`,
+		},
+		{
+			name:   "missing name",
+			groups: `{team: [""]}`,
+		},
+		{
+			name:   "unknown credential",
+			groups: `{team: [missing]}`,
+		},
+		{
+			name:   "repeated member",
+			groups: `{team: [user1, user1]}`,
+		},
+		{
+			name:   "multiple owners",
+			groups: `{team: [user1], other: [user1]}`,
+		},
+		{
+			name:   "owner is another owner's member",
+			groups: `{team: [user1], user1: [user2]}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			overlay := proxyGroupOverlay + tc.groups
+			conf, err := GetConfig(
+				config.Reader(strings.NewReader(proxyStorageSettings), "main credentials"),
+				config.Reader(strings.NewReader(overlay), "alias groups"),
+			)
+			r.NoError(err)
+
+			err = conf.Validate()
+			r.ErrorIs(err, dom.ErrInvalidStorageConfig)
+			r.ErrorContains(err, "credentialAliases")
+		})
+	}
+}
+
+func TestProxyS3AuthRejectsSwiftStorage(t *testing.T) {
+	r := require.New(t)
+	conf, err := GetConfig(
+		config.Reader(strings.NewReader(proxyStorageSettings), "main credentials"),
+		config.Reader(strings.NewReader(proxySwiftAuth), "invalid auth storage"),
+	)
+	r.NoError(err)
+
+	err = conf.Validate()
+	r.ErrorIs(err, dom.ErrInvalidStorageConfig)
+	r.ErrorContains(err, "auth.useStorage")
+}
+
+func TestProxyCredentialNames(t *testing.T) {
+	r := require.New(t)
+	conf, err := GetConfig(config.Reader(strings.NewReader(proxyStorageSettings), "main credentials"))
+	r.NoError(err)
+	main := conf.Storage.GetMain().S3
+	pair := main.Credentials["user1"]
+
+	t.Log("Preserving colons in flat credential names and group members")
+	main.Credentials["operator:ci"] = pair
+	delete(main.Credentials, "user1")
+	r.NoError(conf.Validate())
+
+	main.CredentialAliases = map[string][]string{
+		"team": {"operator:ci"},
+	}
+	r.NoError(conf.Validate())
+
+	t.Log("Checking individual flat records before accepting an incoming key")
+	main.Credentials[""] = pair
+	r.ErrorIs(conf.Validate(), dom.ErrInvalidStorageConfig)
+	delete(main.Credentials, "")
+
+	pair.SecretAccessKey = ""
+	main.Credentials["operator:ci"] = pair
+	r.ErrorIs(conf.Validate(), dom.ErrInvalidStorageConfig)
+}
+
+func TestProxyAuthRequiresKnownCredential(t *testing.T) {
+	r := require.New(t)
+	conf, err := GetConfig(
+		config.Reader(strings.NewReader(proxyStorageSettings), "main credentials"),
+		config.Reader(strings.NewReader(proxyCustomCredentials), "unregistered operator"),
+	)
+	r.NoError(err)
+	r.ErrorContains(conf.Validate(), "auth.custom")
+
+	conf.Auth.Custom = nil
+	conf.Auth.UseStorage = "unknown"
+	r.ErrorContains(conf.Validate(), "auth.useStorage")
+
+	conf.Auth.UseStorage = ""
+	r.ErrorContains(conf.Validate(), "auth credentials")
 }

@@ -17,6 +17,9 @@
 package s3
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"slices"
@@ -32,6 +35,12 @@ const (
 	signV4Algorithm = "AWS4-HMAC-SHA256"
 	yyyymmdd        = "20060102"
 )
+
+// Identity separates the policy user from the credential used to sign S3 requests.
+type Identity struct {
+	User       string
+	Credential string
+}
 
 type SignValues struct {
 	Credential    CredentialHeader
@@ -240,4 +249,21 @@ func ExtractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 		}
 	}
 	return extractedSignedHeaders, nil
+}
+
+func SigningKeyV4(secretKey string, t time.Time, region string) []byte {
+	date := sumHMAC([]byte("AWS4"+secretKey), []byte(t.Format(yyyymmdd)))
+	regionBytes := sumHMAC(date, []byte(region))
+	service := sumHMAC(regionBytes, []byte("s3"))
+	return sumHMAC(service, []byte("aws4_request"))
+}
+
+func SignatureV4(signingKey []byte, stringToSign string) string {
+	return hex.EncodeToString(sumHMAC(signingKey, []byte(stringToSign)))
+}
+
+func sumHMAC(key []byte, data []byte) []byte {
+	hash := hmac.New(sha256.New, key)
+	hash.Write(data)
+	return hash.Sum(nil)
 }

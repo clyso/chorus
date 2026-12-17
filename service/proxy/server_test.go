@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/clyso/chorus/pkg/s3"
+	"github.com/clyso/chorus/service/proxy/auth"
 )
 
 const (
@@ -45,7 +46,18 @@ func TestProxyCredentialListing(t *testing.T) {
 	}
 
 	t.Log("Only completely literal demo credentials may include a secret in the reply")
-	response, err := requestReplyServer("http://proxy.example.org", pairs)(t.Context())
+	storage := &S3Storage{Storage: s3.Storage{Credentials: pairs}}
+	conf := &Config{
+		Address: "http://proxy.example.org",
+		Storage: Storages{
+			Main: "source",
+			Storages: map[string]Storage{
+				"source": {S3: storage},
+			},
+		},
+		Auth: &auth.Config{UseStorage: "source"},
+	}
+	response, err := requestReplyServer(conf)(t.Context())
 	r.NoError(err)
 	r.Len(response.Credentials, len(pairs))
 	r.NotContains(response.String(), proxyReference)
@@ -55,4 +67,23 @@ func TestProxyCredentialListing(t *testing.T) {
 	r.Equal("literal-id", response.Credentials[1].AccessKey)
 	r.Empty(response.Credentials[1].SecretKey)
 	r.Empty(response.Credentials[2].AccessKey)
+
+	t.Log("Custom and storage keys use the same policy label and redact references")
+	storage.CredentialAliases = map[string][]string{
+		"team": {proxyUser},
+	}
+	conf.Auth.Custom = map[string]s3.CredentialsV4{
+		proxyUser: {
+			AccessKeyID:     "custom-id",
+			SecretAccessKey: proxyReference,
+		},
+	}
+	grouped, err := requestReplyServer(conf)(t.Context())
+	r.NoError(err)
+	r.Len(grouped.Credentials, len(pairs)+1)
+	r.NotContains(grouped.String(), proxyReference)
+	r.Equal("team:operator", grouped.Credentials[2].Alias)
+	r.Equal("custom-id", grouped.Credentials[2].AccessKey)
+	r.Equal("team:operator", grouped.Credentials[3].Alias)
+	r.Equal("literal-id", grouped.Credentials[3].AccessKey)
 }

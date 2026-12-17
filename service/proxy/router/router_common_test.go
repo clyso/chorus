@@ -2,6 +2,8 @@ package router
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -61,4 +63,17 @@ func TestAdjustObjReadRouteDuringZeroDowntimeSwitch(t *testing.T) {
 		_, err := r.adjustObjReadRoute(ctx, "other")
 		require.ErrorIs(t, err, dom.ErrInternal)
 	})
+}
+
+func TestProxyRejectsSignedChunksForXMLRequests(t *testing.T) {
+	r := require.New(t)
+	ctx := xctx.SetMethod(t.Context(), s3.CreateBucket)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPut, "/bucket", nil)
+	req.Header.Set(s3.AmzContentSha256, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+
+	t.Log("Rejecting a streaming XML body before selecting a backend or decoding XML")
+	router := &s3Router{}
+	_, tasks, _, _, err := router.Route(req)
+	r.ErrorIs(err, dom.ErrNotImplemented)
+	r.Empty(tasks)
 }

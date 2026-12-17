@@ -7,7 +7,7 @@ Serves S3 proxy on port `:9669`. Routes S3 requests to storages from [config](./
 Set storage and Redis credentials in [config.yaml](./config.yaml) and run.
 
 > [!IMPORTANT]
-> Both Proxy and [Worker](../worker) should have the same Redis and storage configuration.
+> Point Proxy and [Worker](../worker) at the same Redis and use the same storage names. They can use different S3 keys.
 
 Manage replication policies with [CLI](../../tools/chorctl).
 
@@ -29,12 +29,19 @@ For Swift storage, Proxy configuration differs from Worker:
 - **Worker** needs `authURL` and full Keystone credentials
 - **Proxy** only needs `storageURL` (direct Swift endpoint)
 
-When using Helm, specify Swift storage separately in `proxy.config.storage` and `worker.config.storage`.
+When using [Helm](../../deploy/chorus/examples/values-swift.yaml), set both endpoints under `storage.storages`. The chart selects the endpoint for each service.
 
-### Auth
+### S3 authentication
 
-For S3, Proxy supports S3 signature v4, presigned (query string) v4 URLs, and v2 (v2 can be enabled). See `auth` section in [config.yaml](./config.yaml):
-- `auth.useStorage` - use credentials from a configured storage
-- `auth.custom` - use custom credentials for proxy endpoint
+Proxy accepts Signature V4 and presigned V4 URLs. Set `auth.allowV2Signature: true` to also accept Signature V2.
 
-For SWIFT, proxy does not perform authentication itself. It checks response status from forwarded requests to Swift storage.
+- `auth.useStorage` selects the S3 storage whose access IDs and signing keys Proxy uses to verify incoming requests. Routing still determines which storage receives a request.
+- `auth.custom` accepts additional inbound key pairs. Each name must match a credential configured on the main S3 storage. Proxy uses the matching storage credential to forward the request. If both options are set, Proxy checks the selected storage first and tries the custom keys only for an unknown access ID.
+
+Swift handles authentication itself. Proxy forwards Swift requests and checks the response status.
+
+### S3 credential aliases
+
+When several applications write to the same bucket, you can group their credentials under one replication user. Proxy uses the group's routing policy and signs each request with the application's credentials on the selected storage.
+
+See [S3 credential aliases](../../docs/credential-aliases.md) for Worker and Proxy configuration, adding an application at runtime and signing requests after a switch.

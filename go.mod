@@ -30,6 +30,7 @@ require (
 	github.com/johannesboyne/gofakes3 v1.4.0
 	github.com/minio/madmin-go/v4 v4.10.3
 	github.com/minio/minio-go/v7 v7.3.0
+	github.com/minio/pkg/v3 v3.11.0
 	github.com/moby/moby/api v1.57.0
 	github.com/openbao/openbao/api/v2 v2.7.1
 	github.com/prometheus/client_golang v1.25.0
@@ -267,7 +268,6 @@ require (
 	github.com/minio/crc64nvme v1.1.1 // indirect
 	github.com/minio/md5-simd v1.1.2 // indirect
 	github.com/minio/minlz v1.2.0 // indirect
-	github.com/minio/pkg/v3 v3.11.0 // indirect
 	github.com/mitchellh/go-homedir v1.1.0 // indirect
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
 	github.com/moby/docker-image-spec v1.3.1 // indirect

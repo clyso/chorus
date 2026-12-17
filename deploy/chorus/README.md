@@ -20,7 +20,7 @@ See the [examples/](./examples/) directory for ready-to-use configurations:
 
 | Example | Description |
 |---------|-------------|
-| [values-s3.yaml](./examples/values-s3.yaml) | S3 to S3 replication |
+| [values-s3.yaml](./examples/values-s3.yaml) | S3 replication with separate Proxy and Worker keys |
 | [values-swift.yaml](./examples/values-swift.yaml) | OpenStack Swift storage |
 | [values-webhook.yaml](./examples/values-webhook.yaml) | Webhook-based replication (without proxy) |
 | [values-worker-only.yaml](./examples/values-worker-only.yaml) | Replication without proxy and main storage |
@@ -48,7 +48,7 @@ storage:
 
 ### Credentials
 
-Stored in Kubernetes Secret, separate from storage config:
+By default Worker and Proxy mount the same Kubernetes Secret. Set `credentials.storages` to generate it, or `existingCredentialsSecret` to mount a Secret you manage.
 
 ```yaml
 credentials:
@@ -59,9 +59,19 @@ credentials:
         secretAccessKey: "..."
 ```
 
+To give Proxy its own signing keys, set `proxyCredentials.storages` or `existingProxyCredentialsSecret`. Provide the complete set of Proxy keys. When a separate Secret is selected, Proxy mounts only that credentials Secret. An existing Secret takes precedence over the corresponding inline values.
+
+The [S3 example](./examples/values-s3.yaml) gives Worker the `team` credential and Proxy the `laptop` and `ci` credentials. Set `storage.storages.<name>.credentialAliases` on each S3 storage to group the Proxy keys under `team`. The chart passes the groups only to Proxy. See [S3 credential aliases](../../docs/credential-aliases.md) for the routing and permission rules. Use Worker and Proxy images that support credential aliases.
+
+In Helm values, keep keys in the credentials sections shown above. The chart rejects keys under `storage.storages.<name>.credentials` because it copies storage settings to ConfigMaps. When `proxy.config.auth.custom` contains keys, the chart stores the Proxy configuration in a Secret.
+
+For an existing Secret, use the application's configuration layout inside its `config.yaml` entry. Put each storage's keys under `storage.storages.<name>.credentials` in that file.
+
+Changing generated credentials rolls out the deployments that use them. Restart the affected pods after updating an existing Secret in place. Kubernetes does not propagate updates to [Secret files mounted with subPath](https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-files-from-a-pod).
+
 ### Dynamic Credentials
 
-Manage credentials via API instead of config files:
+Enable the credentials API to register users and [Proxy callers](./examples/values-dynamic-credentials.yaml) at runtime. Upgrade all readers before registering the first alias.
 
 ```yaml
 dynamicCredentials:

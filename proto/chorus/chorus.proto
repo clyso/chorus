@@ -60,6 +60,8 @@ message SetUserCredentialsRequest {
   string user = 2;
   optional S3Credential s3_cred = 3;
   optional SwiftCredential swift_cred = 4;
+  // Set a Proxy signing key for this user. Omit s3_cred and swift_cred.
+  optional S3AliasCredential s3_alias_cred = 5;
 }
 
 message S3Credential {
@@ -72,4 +74,10 @@ message SwiftCredential {
   string password = 2;
   string domain_name = 3;
   string tenant_name = 4;
+}
+
+message S3AliasCredential {
+  // Credential name used for the same caller on each S3 storage.
+  string alias = 1;
+  S3Credential credentials = 2;
 }

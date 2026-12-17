@@ -28,7 +28,10 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/worker/config.yaml") . | sha256sum }}
         {{- if include "chorus.createCredentialsSecret" . }}
-        checksum/secret: {{ include (print $.Template.BasePath "/secrets/secret.yaml") . | sha256sum }}
+        checksum/secret: {{ .Values.credentials.storages | toYaml | sha256sum }}
+        {{- end }}
+        {{- if include "chorus.createDynamicCredentialsSecret" . }}
+        checksum/dynamic-credentials: {{ .Values.dynamicCredentials.masterPassword | toString | sha256sum }}
         {{- end }}
         {{- if .Values.metrics.enabled }}
         prometheus.io/scrape: "true"

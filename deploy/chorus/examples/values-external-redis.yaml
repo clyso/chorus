@@ -37,6 +37,8 @@ storage:
       address: s3.example.com
       provider: Ceph
       isSecure: true
+      credentialAliases:
+        user1: [uploader]
 
 credentials:
   storages:
@@ -44,6 +46,19 @@ credentials:
       user1:
         accessKeyID: "AKIAIOSFODNN7EXAMPLE"
         secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
+# Proxy authenticates uploads as uploader and uses user1's routing policy.
+proxyCredentials:
+  storages:
+    main:
+      uploader:
+        accessKeyID: "uploader"
+        secretAccessKey: "example-uploader-key"
+
+proxy:
+  config:
+    auth:
+      useStorage: main
 
 ---
 # Example with Redis Sentinel

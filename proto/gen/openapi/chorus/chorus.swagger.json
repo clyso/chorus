@@ -1803,6 +1803,18 @@
         }
       }
     },
+    "chorusS3AliasCredential": {
+      "type": "object",
+      "properties": {
+        "alias": {
+          "type": "string",
+          "description": "Credential name used for the same caller on each S3 storage."
+        },
+        "credentials": {
+          "$ref": "#/definitions/chorusS3Credential"
+        }
+      }
+    },
     "chorusS3BucketInfo": {
       "type": "object",
       "properties": {
@@ -1878,6 +1890,10 @@
         },
         "swiftCred": {
           "$ref": "#/definitions/chorusSwiftCredential"
+        },
+        "s3AliasCred": {
+          "$ref": "#/definitions/chorusS3AliasCredential",
+          "description": "Set a Proxy signing key for this user. Omit s3_cred and swift_cred."
         }
       }
     },

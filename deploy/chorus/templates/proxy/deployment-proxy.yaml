@@ -1,4 +1,5 @@
 {{- if .Values.proxy.enabled }}
+{{- $credentialsSecret := include "chorus.proxyCredentialsSecretName" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -26,8 +27,13 @@ spec:
         {{- end }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/proxy/config.yaml") . | sha256sum }}
-        {{- if include "chorus.createCredentialsSecret" . }}
-        checksum/secret: {{ include (print $.Template.BasePath "/secrets/secret.yaml") . | sha256sum }}
+        {{- if include "chorus.createProxyCredentialsSecret" . }}
+        checksum/secret: {{ .Values.proxyCredentials.storages | toYaml | sha256sum }}
+        {{- else if and (not .Values.existingProxyCredentialsSecret) (include "chorus.createCredentialsSecret" .) }}
+        checksum/secret: {{ .Values.credentials.storages | toYaml | sha256sum }}
+        {{- end }}
+        {{- if include "chorus.createDynamicCredentialsSecret" . }}
+        checksum/dynamic-credentials: {{ .Values.dynamicCredentials.masterPassword | toString | sha256sum }}
         {{- end }}
         {{- if .Values.metrics.enabled }}
         prometheus.io/scrape: "true"
@@ -108,19 +114,24 @@ spec:
             - name: config
               mountPath: /bin/config/config.yaml
               subPath: config.yaml
-            {{- if or .Values.existingCredentialsSecret (include "chorus.createCredentialsSecret" .) }}
+            {{- if $credentialsSecret }}
             - name: credentials
               mountPath: /bin/config/override.yaml
               subPath: config.yaml
             {{- end }}
       volumes:
         - name: config
+          {{- if (.Values.proxy.config.auth | default dict).custom }}
+          secret:
+            secretName: {{ include "chorus.fullname" . }}-proxy
+          {{- else }}
           configMap:
             name: {{ include "chorus.fullname" . }}-proxy
-        {{- if or .Values.existingCredentialsSecret (include "chorus.createCredentialsSecret" .) }}
+          {{- end }}
+        {{- if $credentialsSecret }}
         - name: credentials
           secret:
-            secretName: {{ include "chorus.credentialsSecretName" . }}
+            secretName: {{ $credentialsSecret }}
         {{- end }}
       {{- $nodeSelector := include "chorus.nodeSelector" (list .Values.proxy.nodeSelector .Values.global.nodeSelector) }}
       {{- if $nodeSelector }}

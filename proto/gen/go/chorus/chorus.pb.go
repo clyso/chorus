@@ -366,11 +366,13 @@ func (x *GetProxyCredentialsResponse) GetCredentials() []*Credential {
 }
 
 type SetUserCredentialsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Storage       string                 `protobuf:"bytes,1,opt,name=storage,proto3" json:"storage,omitempty"`
-	User          string                 `protobuf:"bytes,2,opt,name=user,proto3" json:"user,omitempty"`
-	S3Cred        *S3Credential          `protobuf:"bytes,3,opt,name=s3_cred,json=s3Cred,proto3,oneof" json:"s3_cred,omitempty"`
-	SwiftCred     *SwiftCredential       `protobuf:"bytes,4,opt,name=swift_cred,json=swiftCred,proto3,oneof" json:"swift_cred,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Storage   string                 `protobuf:"bytes,1,opt,name=storage,proto3" json:"storage,omitempty"`
+	User      string                 `protobuf:"bytes,2,opt,name=user,proto3" json:"user,omitempty"`
+	S3Cred    *S3Credential          `protobuf:"bytes,3,opt,name=s3_cred,json=s3Cred,proto3,oneof" json:"s3_cred,omitempty"`
+	SwiftCred *SwiftCredential       `protobuf:"bytes,4,opt,name=swift_cred,json=swiftCred,proto3,oneof" json:"swift_cred,omitempty"`
+	// Set a Proxy signing key for this user. Omit s3_cred and swift_cred.
+	S3AliasCred   *S3AliasCredential `protobuf:"bytes,5,opt,name=s3_alias_cred,json=s3AliasCred,proto3,oneof" json:"s3_alias_cred,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -429,6 +431,13 @@ func (x *SetUserCredentialsRequest) GetS3Cred() *S3Credential {
 func (x *SetUserCredentialsRequest) GetSwiftCred() *SwiftCredential {
 	if x != nil {
 		return x.SwiftCred
+	}
+	return nil
+}
+
+func (x *SetUserCredentialsRequest) GetS3AliasCred() *S3AliasCredential {
+	if x != nil {
+		return x.S3AliasCred
 	}
 	return nil
 }
@@ -553,6 +562,59 @@ func (x *SwiftCredential) GetTenantName() string {
 	return ""
 }
 
+type S3AliasCredential struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Credential name used for the same caller on each S3 storage.
+	Alias         string        `protobuf:"bytes,1,opt,name=alias,proto3" json:"alias,omitempty"`
+	Credentials   *S3Credential `protobuf:"bytes,2,opt,name=credentials,proto3" json:"credentials,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *S3AliasCredential) Reset() {
+	*x = S3AliasCredential{}
+	mi := &file_chorus_chorus_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *S3AliasCredential) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*S3AliasCredential) ProtoMessage() {}
+
+func (x *S3AliasCredential) ProtoReflect() protoreflect.Message {
+	mi := &file_chorus_chorus_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use S3AliasCredential.ProtoReflect.Descriptor instead.
+func (*S3AliasCredential) Descriptor() ([]byte, []int) {
+	return file_chorus_chorus_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *S3AliasCredential) GetAlias() string {
+	if x != nil {
+		return x.Alias
+	}
+	return ""
+}
+
+func (x *S3AliasCredential) GetCredentials() *S3Credential {
+	if x != nil {
+		return x.Credentials
+	}
+	return nil
+}
+
 var File_chorus_chorus_proto protoreflect.FileDescriptor
 
 const file_chorus_chorus_proto_rawDesc = "" +
@@ -582,16 +644,18 @@ const file_chorus_chorus_proto_rawDesc = "" +
 	"secret_key\x18\x03 \x01(\tR\tsecretKey\"m\n" +
 	"\x1bGetProxyCredentialsResponse\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x124\n" +
-	"\vcredentials\x18\x02 \x03(\v2\x12.chorus.CredentialR\vcredentials\"\xd5\x01\n" +
+	"\vcredentials\x18\x02 \x03(\v2\x12.chorus.CredentialR\vcredentials\"\xab\x02\n" +
 	"\x19SetUserCredentialsRequest\x12\x18\n" +
 	"\astorage\x18\x01 \x01(\tR\astorage\x12\x12\n" +
 	"\x04user\x18\x02 \x01(\tR\x04user\x122\n" +
 	"\as3_cred\x18\x03 \x01(\v2\x14.chorus.S3CredentialH\x00R\x06s3Cred\x88\x01\x01\x12;\n" +
 	"\n" +
-	"swift_cred\x18\x04 \x01(\v2\x17.chorus.SwiftCredentialH\x01R\tswiftCred\x88\x01\x01B\n" +
+	"swift_cred\x18\x04 \x01(\v2\x17.chorus.SwiftCredentialH\x01R\tswiftCred\x88\x01\x01\x12B\n" +
+	"\rs3_alias_cred\x18\x05 \x01(\v2\x19.chorus.S3AliasCredentialH\x02R\vs3AliasCred\x88\x01\x01B\n" +
 	"\n" +
 	"\b_s3_credB\r\n" +
-	"\v_swift_cred\"L\n" +
+	"\v_swift_credB\x10\n" +
+	"\x0e_s3_alias_cred\"L\n" +
 	"\fS3Credential\x12\x1d\n" +
 	"\n" +
 	"access_key\x18\x01 \x01(\tR\taccessKey\x12\x1d\n" +
@@ -603,7 +667,10 @@ const file_chorus_chorus_proto_rawDesc = "" +
 	"\vdomain_name\x18\x03 \x01(\tR\n" +
 	"domainName\x12\x1f\n" +
 	"\vtenant_name\x18\x04 \x01(\tR\n" +
-	"tenantName2\xb9\x02\n" +
+	"tenantName\"a\n" +
+	"\x11S3AliasCredential\x12\x14\n" +
+	"\x05alias\x18\x01 \x01(\tR\x05alias\x126\n" +
+	"\vcredentials\x18\x02 \x01(\v2\x14.chorus.S3CredentialR\vcredentials2\xb9\x02\n" +
 	"\x06Chorus\x12F\n" +
 	"\rGetAppVersion\x12\x16.google.protobuf.Empty\x1a\x1d.chorus.GetAppVersionResponse\x12B\n" +
 	"\vGetStorages\x12\x16.google.protobuf.Empty\x1a\x1b.chorus.GetStoragesResponse\x12R\n" +
@@ -623,7 +690,7 @@ func file_chorus_chorus_proto_rawDescGZIP() []byte {
 }
 
 var file_chorus_chorus_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_chorus_chorus_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_chorus_chorus_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_chorus_chorus_proto_goTypes = []any{
 	(Storage_Type)(0),                   // 0: chorus.Storage.Type
 	(*GetAppVersionResponse)(nil),       // 1: chorus.GetAppVersionResponse
@@ -634,7 +701,8 @@ var file_chorus_chorus_proto_goTypes = []any{
 	(*SetUserCredentialsRequest)(nil),   // 6: chorus.SetUserCredentialsRequest
 	(*S3Credential)(nil),                // 7: chorus.S3Credential
 	(*SwiftCredential)(nil),             // 8: chorus.SwiftCredential
-	(*emptypb.Empty)(nil),               // 9: google.protobuf.Empty
+	(*S3AliasCredential)(nil),           // 9: chorus.S3AliasCredential
+	(*emptypb.Empty)(nil),               // 10: google.protobuf.Empty
 }
 var file_chorus_chorus_proto_depIdxs = []int32{
 	3,  // 0: chorus.GetStoragesResponse.storages:type_name -> chorus.Storage
@@ -643,19 +711,21 @@ var file_chorus_chorus_proto_depIdxs = []int32{
 	4,  // 3: chorus.GetProxyCredentialsResponse.credentials:type_name -> chorus.Credential
 	7,  // 4: chorus.SetUserCredentialsRequest.s3_cred:type_name -> chorus.S3Credential
 	8,  // 5: chorus.SetUserCredentialsRequest.swift_cred:type_name -> chorus.SwiftCredential
-	9,  // 6: chorus.Chorus.GetAppVersion:input_type -> google.protobuf.Empty
-	9,  // 7: chorus.Chorus.GetStorages:input_type -> google.protobuf.Empty
-	9,  // 8: chorus.Chorus.GetProxyCredentials:input_type -> google.protobuf.Empty
-	6,  // 9: chorus.Chorus.SetUserCredentials:input_type -> chorus.SetUserCredentialsRequest
-	1,  // 10: chorus.Chorus.GetAppVersion:output_type -> chorus.GetAppVersionResponse
-	2,  // 11: chorus.Chorus.GetStorages:output_type -> chorus.GetStoragesResponse
-	5,  // 12: chorus.Chorus.GetProxyCredentials:output_type -> chorus.GetProxyCredentialsResponse
-	9,  // 13: chorus.Chorus.SetUserCredentials:output_type -> google.protobuf.Empty
-	10, // [10:14] is the sub-list for method output_type
-	6,  // [6:10] is the sub-list for method input_type
-	6,  // [6:6] is the sub-list for extension type_name
-	6,  // [6:6] is the sub-list for extension extendee
-	0,  // [0:6] is the sub-list for field type_name
+	9,  // 6: chorus.SetUserCredentialsRequest.s3_alias_cred:type_name -> chorus.S3AliasCredential
+	7,  // 7: chorus.S3AliasCredential.credentials:type_name -> chorus.S3Credential
+	10, // 8: chorus.Chorus.GetAppVersion:input_type -> google.protobuf.Empty
+	10, // 9: chorus.Chorus.GetStorages:input_type -> google.protobuf.Empty
+	10, // 10: chorus.Chorus.GetProxyCredentials:input_type -> google.protobuf.Empty
+	6,  // 11: chorus.Chorus.SetUserCredentials:input_type -> chorus.SetUserCredentialsRequest
+	1,  // 12: chorus.Chorus.GetAppVersion:output_type -> chorus.GetAppVersionResponse
+	2,  // 13: chorus.Chorus.GetStorages:output_type -> chorus.GetStoragesResponse
+	5,  // 14: chorus.Chorus.GetProxyCredentials:output_type -> chorus.GetProxyCredentialsResponse
+	10, // 15: chorus.Chorus.SetUserCredentials:output_type -> google.protobuf.Empty
+	12, // [12:16] is the sub-list for method output_type
+	8,  // [8:12] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_chorus_chorus_proto_init() }
@@ -670,7 +740,7 @@ func file_chorus_chorus_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chorus_chorus_proto_rawDesc), len(file_chorus_chorus_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   8,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -20,12 +20,14 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"maps"
+	"slices"
+	"strings"
 
 	"github.com/clyso/chorus/pkg/config"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/s3"
-	"github.com/clyso/chorus/pkg/swift"
 	"github.com/clyso/chorus/service/proxy/auth"
 	"github.com/clyso/chorus/service/proxy/cors"
 	"github.com/clyso/chorus/service/proxy/router"
@@ -42,8 +44,69 @@ func defaultConfig() fs.File {
 	return defaultFile
 }
 
-type Storages = objstore.StoragesConfig[*s3.Storage, *router.SwiftStorage]
-type Storage = objstore.GenericStorage[*s3.Storage, *router.SwiftStorage]
+type Storages = objstore.StoragesConfig[*S3Storage, *router.SwiftStorage]
+type Storage = objstore.GenericStorage[*S3Storage, *router.SwiftStorage]
+
+type S3Storage struct {
+	s3.Storage        `yaml:",inline" mapstructure:",squash"`
+	CredentialAliases map[string][]string `yaml:"credentialAliases,omitempty"`
+}
+
+// UserList returns policy owners, including owners that have no signing key of their own.
+func (s *S3Storage) UserList() []string {
+	users := make(map[string]struct{}, len(s.Credentials))
+	for name := range s.Credentials {
+		users[name] = struct{}{}
+	}
+
+	for owner, members := range s.CredentialAliases {
+		for _, name := range members {
+			delete(users, name)
+		}
+		users[owner] = struct{}{}
+	}
+	return slices.Collect(maps.Keys(users))
+}
+
+func (s *S3Storage) HasUser(user string) bool {
+	return slices.Contains(s.UserList(), user)
+}
+
+func (s *S3Storage) credentialOwners(dynamic bool) (map[string]string, error) {
+	for name := range s.Credentials {
+		if strings.TrimSpace(name) == "" {
+			return nil, fmt.Errorf("%w: S3 credential name cannot be empty", dom.ErrInvalidStorageConfig)
+		}
+	}
+
+	owners := make(map[string]string)
+	for owner, members := range s.CredentialAliases {
+		if !objstore.ValidProxyOwner(owner) {
+			return nil, fmt.Errorf("%w: credentialAliases owner must be nonempty and cannot contain a colon", dom.ErrInvalidStorageConfig)
+		}
+		if len(members) == 0 {
+			return nil, fmt.Errorf("%w: credentialAliases for %q has no members", dom.ErrInvalidStorageConfig, owner)
+		}
+
+		for _, name := range members {
+			if strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("%w: credentialAliases for %q contains an empty name", dom.ErrInvalidStorageConfig, owner)
+			}
+			if !dynamic && !s.Storage.HasUser(name) {
+				return nil, fmt.Errorf("%w: credentialAliases references unknown credential %q", dom.ErrInvalidStorageConfig, name)
+			}
+			if _, found := owners[name]; found {
+				return nil, fmt.Errorf("%w: credentialAliases repeats credential %q", dom.ErrInvalidStorageConfig, name)
+			}
+			if _, group := s.CredentialAliases[name]; group && name != owner {
+				return nil, fmt.Errorf("%w: credentialAliases assigns owner %q to %q", dom.ErrInvalidStorageConfig, name, owner)
+			}
+
+			owners[name] = owner
+		}
+	}
+	return owners, nil
+}
 
 type Config struct {
 	config.Common `yaml:",inline,omitempty" mapstructure:",squash"`
@@ -70,6 +133,9 @@ func (c *Config) Validate() error {
 	}
 
 	for name, storage := range c.Storage.S3Storages() {
+		if _, err := storage.credentialOwners(c.Storage.DynamicCredentials.Enabled); err != nil {
+			return fmt.Errorf("invalid credentials for storage %q: %w", name, err)
+		}
 		if err := objstore.ValidateS3References(storage.Credentials, c.CredentialProviders); err != nil {
 			return fmt.Errorf("invalid credentials for storage %q: %w", name, err)
 		}
@@ -89,13 +155,15 @@ func ValidateAuth(storage Storages, auth *auth.Config) error {
 		return fmt.Errorf("proxy config: empty Auth config")
 	}
 	if auth.UseStorage != "" {
-		if _, ok := storage.Storages[auth.UseStorage]; !ok {
-			return fmt.Errorf("proxy config: auth UseStorage points to unknown storage")
+		if storage.Storages[auth.UseStorage].S3 == nil {
+			return fmt.Errorf("%w: auth.useStorage must name an S3 storage", dom.ErrInvalidStorageConfig)
 		}
 	}
+
+	main := storage.GetMain().S3
 	for user, pair := range auth.Custom {
-		if err := storage.Exists(storage.Main, user); err != nil {
-			return fmt.Errorf("proxy config: auth custom credentials unknown user %q", user)
+		if main == nil || !main.Storage.HasUser(user) {
+			return fmt.Errorf("%w: auth.custom references unknown credential %q on main", dom.ErrInvalidStorageConfig, user)
 		}
 		if err := pair.Validate(); err != nil {
 			return fmt.Errorf("invalid custom Proxy credentials for user %q: %w", user, err)
@@ -121,25 +189,33 @@ func GetConfig(src ...config.Opt) (*Config, error) {
 	return &conf, err
 }
 
-func ProxyToCredsConf(in Storages) (objstore.Config, error) {
-	res := objstore.Config{
-		Storages:           map[string]objstore.GenericStorage[*s3.Storage, *swift.Storage]{},
-		Main:               in.Main,
-		DynamicCredentials: in.DynamicCredentials,
+func ProxyToCredsConf(in Storages) (objstore.ProxyConfig, error) {
+	res := objstore.ProxyConfig{
+		Config: objstore.Config{
+			Storages:           map[string]objstore.Storage{},
+			Main:               in.Main,
+			DynamicCredentials: in.DynamicCredentials,
+		},
+		Owners: make(map[string]map[string]string),
 	}
 
 	for name, val := range in.Storages {
 		switch val.Type {
 		case dom.S3:
-			c := *val.S3
+			owners, err := val.S3.credentialOwners(in.DynamicCredentials.Enabled)
+			if err != nil {
+				return objstore.ProxyConfig{}, fmt.Errorf("invalid credentials for storage %q: %w", name, err)
+			}
+
+			res.Owners[name] = owners
 			res.Storages[name] = objstore.Storage{
-				S3:           &c,
+				S3:           &val.S3.Storage,
 				CommonConfig: val.CommonConfig,
 			}
 		case dom.Swift:
-		// ignore - swift proxy conf does not contains credentials
+			// Swift Proxy settings contain no credentials.
 		default:
-			return objstore.Config{}, fmt.Errorf("unsupported storage type %q for storage %q", val.Type, name)
+			return objstore.ProxyConfig{}, fmt.Errorf("unsupported storage type %q for storage %q", val.Type, name)
 		}
 	}
 	return res, nil

@@ -108,6 +108,20 @@ Credentials secret name
 {{- end }}
 
 {{/*
+Proxy can use a separate Secret or share the Worker's storage credentials.
+An empty name leaves the credentials volume unmounted.
+*/}}
+{{- define "chorus.proxyCredentialsSecretName" -}}
+{{- if .Values.existingProxyCredentialsSecret -}}
+{{- .Values.existingProxyCredentialsSecret -}}
+{{- else if include "chorus.createProxyCredentialsSecret" . -}}
+{{- printf "%s-proxy-credentials" (include "chorus.fullname" .) -}}
+{{- else if or .Values.existingCredentialsSecret (include "chorus.createCredentialsSecret" .) -}}
+{{- include "chorus.credentialsSecretName" . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Redis secret name
 */}}
 {{- define "chorus.redisSecretName" -}}
@@ -154,6 +168,16 @@ Check if credentials secret should be created
 */}}
 {{- define "chorus.createCredentialsSecret" -}}
 {{- if and (not .Values.existingCredentialsSecret) .Values.credentials.storages }}
+true
+{{- end }}
+{{- end }}
+
+{{/*
+Create the separate Secret only for a deployed Proxy with inline credentials.
+*/}}
+{{- define "chorus.createProxyCredentialsSecret" -}}
+{{- $credentials := .Values.proxyCredentials | default dict -}}
+{{- if and .Values.proxy.enabled (not .Values.existingProxyCredentialsSecret) $credentials.storages }}
 true
 {{- end }}
 {{- end }}
@@ -215,9 +239,9 @@ storage:
   storages:
     {{- range $name, $storage := .Values.storage.storages }}
     {{ $name }}:
-      {{- /* Copy all fields except storageURL which is proxy-only */}}
+      {{- /* Swift endpoints and S3 credential groups are Proxy settings. */}}
       {{- range $key, $value := $storage }}
-      {{- if ne $key "storageURL" }}
+      {{- if not (has $key (list "storageURL" "credentialAliases")) }}
       {{ $key }}:{{ if or (kindIs "map" $value) (kindIs "slice" $value) }}{{ $value | toYaml | nindent 8 }}{{ else }} {{ $value | toYaml | nindent 8 | trim }}{{ end }}
       {{- end }}
       {{- end }}

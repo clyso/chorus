@@ -43,9 +43,16 @@ type CredentialReader interface {
 	GetS3Credentials(ctx context.Context, storage, user string) (s3.CredentialsV4, error)
 }
 
+// CredentialSnapshot keeps the access key lookup and its owner in one revision.
+type CredentialSnapshot interface {
+	CredentialReader
+	FindS3Credentials(ctx context.Context, storage, accessKey string) (string, s3.CredentialsV4, error)
+	S3Identity(storage, credential string) s3.Identity
+}
+
 type CredsService interface {
 	CredentialReader
-	Snapshot() CredentialReader
+	Snapshot() CredentialSnapshot
 	FindS3Credentials(ctx context.Context, storage, accessKey string) (user string, cred s3.CredentialsV4, err error)
 	IndexS3Credentials(pairs map[string]s3.CredentialsV4) *S3CredentialIndex
 	MainStorage() string
@@ -59,6 +66,7 @@ type CredsService interface {
 
 	SetSwiftCredentials(ctx context.Context, storage, user string, cred swift.Credentials) error
 	SetS3Credentials(ctx context.Context, storage, user string, cred s3.CredentialsV4) error
+	SetS3AliasCredentials(ctx context.Context, storage string, caller s3.Identity, pair s3.CredentialsV4) error
 }
 
 // CredentialInfo is safe to list without reading a provider. AccessKey is empty
@@ -96,11 +104,12 @@ func (c *DynamicCredentialsConfig) Validate() error {
 var _ CredsService = (*credsSvc)(nil)
 
 type credsSvc struct {
-	lifetime  context.Context
-	client    redis.UniversalClient
-	types     map[string]dom.StorageType
-	providers credentials.Providers
-	resolver  *credentials.Resolver
+	lifetime    context.Context
+	client      redis.UniversalClient
+	types       map[string]dom.StorageType
+	proxyOwners map[string]map[string]string
+	providers   credentials.Providers
+	resolver    *credentials.Resolver
 
 	current atomic.Pointer[credentialSnapshot]
 	writer  *semaphore.Weighted
@@ -115,6 +124,8 @@ type credentialSnapshot struct {
 	s3         map[string]map[string]s3.CredentialsV4
 	swift      map[string]map[string]swift.Credentials
 	indexes    map[string]*S3CredentialIndex
+	owners     map[string]map[string]string
+	aliases    map[redisCredential]s3AliasRecord
 	resolver   *credentials.Resolver
 	encryption credentialEncryption
 	version    int64
@@ -125,6 +136,10 @@ func NewCredsSvc(ctx context.Context, conf *Config, rc redis.UniversalClient) (*
 }
 
 func NewCredsSvcWithProviders(ctx context.Context, conf *Config, client redis.UniversalClient, providers credentials.Providers) (*credsSvc, error) {
+	return newCredsSvc(ctx, conf, client, providers, nil)
+}
+
+func newCredsSvc(ctx context.Context, conf *Config, client redis.UniversalClient, providers credentials.Providers, proxyOwners map[string]map[string]string) (*credsSvc, error) {
 	if err := conf.DynamicCredentials.Validate(); err != nil {
 		return nil, err
 	}
@@ -137,13 +152,14 @@ func NewCredsSvcWithProviders(ctx context.Context, conf *Config, client redis.Un
 	}
 
 	service := &credsSvc{
-		lifetime:  ctx,
-		config:    *conf,
-		types:     conf.Types(),
-		providers: providers,
-		resolver:  resolver,
-		client:    client,
-		writer:    semaphore.NewWeighted(1),
+		lifetime:    ctx,
+		config:      *conf,
+		types:       conf.Types(),
+		proxyOwners: proxyOwners,
+		providers:   providers,
+		resolver:    resolver,
+		client:      client,
+		writer:      semaphore.NewWeighted(1),
 	}
 	if !conf.DynamicCredentials.Enabled {
 		service.publish(service.configuredCredentials())
@@ -170,6 +186,7 @@ func (s *credsSvc) configuredCredentials() *credentialSnapshot {
 		swift:    make(map[string]map[string]swift.Credentials),
 		indexes:  make(map[string]*S3CredentialIndex),
 		resolver: s.resolver,
+		aliases:  make(map[redisCredential]s3AliasRecord),
 	}
 	for name, storage := range s.config.Storages {
 		switch storage.Type {
@@ -187,6 +204,11 @@ func (s *credsSvc) configuredCredentials() *credentialSnapshot {
 }
 
 func (s *credsSvc) publish(snapshot *credentialSnapshot) {
+	if s.proxyOwners != nil {
+		s.applyProxyAliases(snapshot)
+	}
+	snapshot.aliases = nil
+
 	for name, pairs := range snapshot.s3 {
 		snapshot.indexes[name] = s.IndexS3Credentials(pairs)
 	}
@@ -227,7 +249,9 @@ func (s *credsSvc) GetSwiftAddress(storage string) (swift.StorageAddress, error)
 
 func (s *credsSvc) ListUsers(storage string) []string {
 	current := s.current.Load()
-	if users, ok := current.s3[storage]; ok {
+	if _, ok := current.s3[storage]; ok {
+		users := make(map[string]struct{})
+		current.collectS3Users(storage, users)
 		return slices.Sorted(maps.Keys(users))
 	}
 	return slices.Sorted(maps.Keys(current.swift[storage]))
@@ -236,10 +260,8 @@ func (s *credsSvc) ListUsers(storage string) []string {
 func (s *credsSvc) ListAllUsers() []string {
 	current := s.current.Load()
 	users := make(map[string]struct{})
-	for _, pairs := range current.s3 {
-		for user := range pairs {
-			users[user] = struct{}{}
-		}
+	for storage := range current.s3 {
+		current.collectS3Users(storage, users)
 	}
 	for _, pairs := range current.swift {
 		for user := range pairs {
@@ -251,7 +273,7 @@ func (s *credsSvc) ListAllUsers() []string {
 
 // Snapshot pins the aliases and raw fields of one Redis revision. Provider
 // values remain on demand and follow their own cache lifetime.
-func (s *credsSvc) Snapshot() CredentialReader {
+func (s *credsSvc) Snapshot() CredentialSnapshot {
 	return s.current.Load()
 }
 
@@ -309,6 +331,15 @@ func (s *credsSvc) HasUser(storage, user string) error {
 }
 
 func (s *credsSvc) validateUser(snapshot *credentialSnapshot, storage, user string) error {
+	if s.proxyOwners != nil {
+		for credential := range snapshot.s3[storage] {
+			if snapshot.S3Identity(storage, credential).User == user {
+				return nil
+			}
+		}
+		return dom.ErrNotFound
+	}
+
 	// Management clients distinguish invalid static configuration from an
 	// alias that may still arrive via dynamic credential distribution.
 	if !s.config.DynamicCredentials.Enabled {
@@ -325,6 +356,9 @@ func (s *credsSvc) validateUser(snapshot *credentialSnapshot, storage, user stri
 }
 
 func (s *credsSvc) GetS3Credentials(ctx context.Context, storage, user string) (s3.CredentialsV4, error) {
+	if s.proxyOwners != nil {
+		return s3.CredentialsV4{}, fmt.Errorf("%w: Proxy requires a caller credential and policy owner", dom.ErrInvalidArg)
+	}
 	return s.current.Load().GetS3Credentials(ctx, storage, user)
 }
 
@@ -351,21 +385,35 @@ func (snapshot *credentialSnapshot) GetSwiftCredentials(ctx context.Context, sto
 }
 
 func (s *credsSvc) FindS3Credentials(ctx context.Context, storage, accessKey string) (string, s3.CredentialsV4, error) {
-	index := s.current.Load().indexes[storage]
+	return s.current.Load().FindS3Credentials(ctx, storage, accessKey)
+}
+
+func (snapshot *credentialSnapshot) FindS3Credentials(ctx context.Context, storage, accessKey string) (string, s3.CredentialsV4, error) {
+	index := snapshot.indexes[storage]
 	if index == nil {
 		return "", s3.CredentialsV4{}, dom.ErrNotFound
 	}
 	return index.Find(ctx, accessKey)
 }
 
-func (s *credsSvc) SetS3Credentials(ctx context.Context, storage, user string, pair s3.CredentialsV4) error {
+func (s *credsSvc) validateS3Pair(pair s3.CredentialsV4) error {
 	if err := pair.Validate(); err != nil {
 		return fmt.Errorf("%w: invalid S3 credentials: %w", dom.ErrInvalidArg, err)
 	}
-	if err := s.providers.ValidateFields(pair.AccessKeyID, pair.SecretAccessKey); err != nil {
+	return s.providers.ValidateFields(pair.AccessKeyID, pair.SecretAccessKey)
+}
+
+func (s *credsSvc) SetS3Credentials(ctx context.Context, storage, user string, pair s3.CredentialsV4) error {
+	if err := s.validateS3Pair(pair); err != nil {
 		return err
 	}
-	return storeCredentials(ctx, s, dom.S3, storage, user, pair)
+
+	key := redisCredential{
+		kind:    dom.S3,
+		storage: storage,
+		alias:   user,
+	}
+	return storeCredentials(ctx, s, key, pair)
 }
 
 func (s *credsSvc) SetSwiftCredentials(ctx context.Context, storage, user string, pair swift.Credentials) error {
@@ -375,5 +423,11 @@ func (s *credsSvc) SetSwiftCredentials(ctx context.Context, storage, user string
 	if err := validateSwiftFields(s.providers, pair); err != nil {
 		return err
 	}
-	return storeCredentials(ctx, s, dom.Swift, storage, user, pair)
+
+	key := redisCredential{
+		kind:    dom.Swift,
+		storage: storage,
+		alias:   user,
+	}
+	return storeCredentials(ctx, s, key, pair)
 }

@@ -18,6 +18,7 @@ package s3client
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	xctx "github.com/clyso/chorus/pkg/ctx"
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/s3"
 )
 
@@ -67,7 +69,11 @@ func (c *client) Do(req *http.Request) (resp *http.Response, isApiErr bool, err 
 		bucket, object = s3.ParseBucketAndObject(req)
 	}
 
-	var newReq *http.Request
+	stream, signed := req.Body.(*s3.SignedStream)
+	if s3.IsSignedStream(req.Header.Get(s3.AmzContentSha256)) != signed {
+		return nil, false, dom.ErrAuth
+	}
+
 	url := *req.URL
 	host := strings.TrimPrefix(c.conf.Address, "http://")
 	host = strings.TrimPrefix(host, "https://")
@@ -85,7 +91,7 @@ func (c *client) Do(req *http.Request) (resp *http.Response, isApiErr bool, err 
 	if req.ContentLength != 0 {
 		body = io.NopCloser(req.Body)
 	}
-	newReq, err = http.NewRequest(req.Method, url.String(), body)
+	newReq, err := http.NewRequestWithContext(ctx, req.Method, url.String(), body)
 	if err != nil {
 		copyReqSpan.End()
 		return nil, false, err
@@ -101,6 +107,11 @@ func (c *client) Do(req *http.Request) (resp *http.Response, isApiErr bool, err 
 	if err != nil {
 		return nil, false, err
 	}
+	if signed {
+		if err := stream.Resign(newReq.Header, c.cred.SecretAccessKey); err != nil {
+			return nil, false, err
+		}
+	}
 	for name, vals := range notToSign {
 		newReq.Header[name] = vals
 	}
@@ -108,6 +119,21 @@ func (c *client) Do(req *http.Request) (resp *http.Response, isApiErr bool, err 
 	_, doReqSpan := otel.Tracer("").Start(ctx, fmt.Sprintf("clientDo.%s.DoReq", xctx.GetMethod(req.Context()).String()))
 	resp, err = c.c.Do(newReq)
 	doReqSpan.End()
+
+	if signed {
+		// The transport wraps body read errors with the destination URL.
+		// Keep it out of the S3 response.
+		switch {
+		case errors.Is(err, dom.ErrAuth):
+			return nil, false, dom.ErrAuth
+		case errors.Is(err, dom.ErrInvalidArg):
+			return nil, false, fmt.Errorf("%w: malformed signed upload", dom.ErrInvalidArg)
+		case resp != nil && successStatus[resp.StatusCode] && !stream.Complete():
+			closeResponse(resp)
+			return nil, false, fmt.Errorf("%w: incomplete signed upload", dom.ErrInvalidArg)
+		}
+	}
+
 	if resp != nil && !successStatus[resp.StatusCode] {
 		isApiErr = true
 		// Read the body to be saved later.

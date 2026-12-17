@@ -19,6 +19,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -30,6 +31,7 @@ import (
 var (
 	suStorage       string
 	suUser          string
+	suAlias         string
 	suType          string
 	suAccessKey     string
 	suSecretKey     string
@@ -47,12 +49,24 @@ var setUserCmd = &cobra.Command{
 For S3 storage type:
   chorctl set-user --storage main --user admin --type s3 --access-key AKID --secret-key SECRET
 
+For an S3 caller using the admin replication policy
+  chorctl set-user --storage main --user admin --alias laptop --type s3 --access-key AKID --secret-key SECRET
+
 For Swift storage type:
   chorctl set-user --storage main --user admin --type swift --swift-username user --swift-password pass --swift-domain default --swift-tenant tenant`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		if suType != "s3" && suType != "swift" {
 			return fmt.Errorf("--type must be either 's3' or 'swift'")
 		}
+		if cmd.Flags().Changed("alias") {
+			if suType != "s3" {
+				return fmt.Errorf("--alias requires --type s3")
+			}
+			if strings.TrimSpace(suAlias) == "" {
+				return fmt.Errorf("--alias must name a credential")
+			}
+		}
+
 		if suType == "s3" {
 			if suAccessKey == "" || suSecretKey == "" {
 				return fmt.Errorf("--access-key and --secret-key are required for S3 credentials")
@@ -81,9 +95,18 @@ For Swift storage type:
 		}
 
 		if suType == "s3" {
-			req.S3Cred = &pb.S3Credential{
+			pair := &pb.S3Credential{
 				AccessKey: suAccessKey,
 				SecretKey: suSecretKey,
+			}
+			if suAlias == "" {
+				req.S3Cred = pair
+			} else {
+				// Older Workers must see no ordinary pair to write for this user.
+				req.S3AliasCred = &pb.S3AliasCredential{
+					Alias:       suAlias,
+					Credentials: pair,
+				}
 			}
 		} else {
 			req.SwiftCred = &pb.SwiftCredential{
@@ -98,6 +121,10 @@ For Swift storage type:
 		if err != nil {
 			api.PrintGrpcError(err)
 		}
+		if suAlias != "" {
+			fmt.Printf("Credentials set successfully for alias %q of user %q in storage %q\n", suAlias, suUser, suStorage)
+			return
+		}
 		fmt.Printf("Credentials set successfully for user %q in storage %q\n", suUser, suStorage)
 	},
 }
@@ -107,6 +134,7 @@ func init() {
 
 	setUserCmd.Flags().StringVarP(&suStorage, "storage", "s", "", "storage name")
 	setUserCmd.Flags().StringVarP(&suUser, "user", "u", "", "user name")
+	setUserCmd.Flags().StringVar(&suAlias, "alias", "", "S3 credential name for a Proxy caller sharing this user's policy")
 	setUserCmd.Flags().StringVarP(&suType, "type", "t", "", "credential type: 's3' or 'swift'")
 	setUserCmd.Flags().StringVar(&suAccessKey, "access-key", "", "S3 access key")
 	setUserCmd.Flags().StringVar(&suSecretKey, "secret-key", "", "S3 secret key")

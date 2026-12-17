@@ -31,7 +31,9 @@ import (
 
 func (r *s3Router) createMultipartUpload(req *http.Request) (resp *http.Response, storage string, isApiErr bool, err error) {
 	ctx := req.Context()
-	user, bucket, object := xctx.GetUser(ctx), xctx.GetBucket(ctx), xctx.GetObject(ctx)
+	user := xctx.GetUser(ctx)
+	bucket := xctx.GetBucket(ctx)
+	object := xctx.GetObject(ctx)
 
 	resp, storage, isApiErr, err = r.commonWrite(req)
 	if err != nil || isApiErr {
@@ -60,14 +62,16 @@ func (r *s3Router) createMultipartUpload(req *http.Request) (resp *http.Response
 
 func (r *s3Router) completeMultipartUpload(req *http.Request) (resp *http.Response, taskList []tasks.ReplicationTask, storage string, isApiErr bool, err error) {
 	ctx := req.Context()
-	user, bucket, object := xctx.GetUser(ctx), xctx.GetBucket(ctx), xctx.GetObject(ctx)
+	user := xctx.GetUser(ctx)
+	bucket := xctx.GetBucket(ctx)
+	object := xctx.GetObject(ctx)
 	var switchInProgress bool
 	storage, switchInProgress, err = r.routeMultipart(req)
 	if err != nil {
 		return
 	}
 
-	client, err := r.clients.AsS3(ctx, storage, user)
+	client, err := r.client(ctx, storage)
 	if err != nil {
 		return nil, nil, "", false, err
 	}
@@ -120,14 +124,16 @@ func (r *s3Router) completeMultipartUpload(req *http.Request) (resp *http.Respon
 
 func (r *s3Router) abortMultipartUpload(req *http.Request) (resp *http.Response, storage string, isApiErr bool, err error) {
 	ctx := req.Context()
-	user, bucket, object := xctx.GetUser(ctx), xctx.GetBucket(ctx), xctx.GetObject(ctx)
+	user := xctx.GetUser(ctx)
+	bucket := xctx.GetBucket(ctx)
+	object := xctx.GetObject(ctx)
 	var switchInProgress bool
 	storage, switchInProgress, err = r.routeMultipart(req)
 	if err != nil {
 		return
 	}
 
-	client, err := r.clients.AsS3(ctx, storage, user)
+	client, err := r.client(ctx, storage)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -146,12 +152,11 @@ func (r *s3Router) abortMultipartUpload(req *http.Request) (resp *http.Response,
 
 func (r *s3Router) listMultipartUploads(req *http.Request) (resp *http.Response, storage string, isApiErr bool, err error) {
 	ctx := req.Context()
-	user := xctx.GetUser(ctx)
 	storage, err = r.routeListMultipart(req)
 	if err != nil {
 		return
 	}
-	client, err := r.clients.AsS3(ctx, storage, user)
+	client, err := r.client(ctx, storage)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -161,13 +166,12 @@ func (r *s3Router) listMultipartUploads(req *http.Request) (resp *http.Response,
 
 func (r *s3Router) uploadPart(req *http.Request) (resp *http.Response, storage string, isApiErr bool, err error) {
 	ctx := req.Context()
-	user := xctx.GetUser(ctx)
 	storage, _, err = r.routeMultipart(req)
 	if err != nil {
 		return
 	}
 
-	client, err := r.clients.AsS3(ctx, storage, user)
+	client, err := r.client(ctx, storage)
 	if err != nil {
 		return nil, "", false, err
 	}

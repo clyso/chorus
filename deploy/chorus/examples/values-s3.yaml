@@ -13,6 +13,8 @@ storage:
       provider: Ceph  # Ceph, Minio, or Other
       isSecure: true
       defaultRegion: us-east-1
+      credentialAliases: &owners
+        team: [laptop, ci]
 
     # Follower storage - replication destination
     follower:
@@ -21,26 +23,35 @@ storage:
       provider: Ceph
       isSecure: true
       defaultRegion: eu-west-1
+      credentialAliases: *owners
 
-# Storage credentials (stored in Kubernetes Secret)
+# Worker reads and replicates as the policy owner.
 credentials:
   storages:
     main:
-      # User credentials for main storage
-      admin:
-        accessKeyID: "AKIAIOSFODNN7EXAMPLE"
-        secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-      backup-service:
-        accessKeyID: "AKIAI44QH8DHBEXAMPLE"
-        secretAccessKey: "je7MtGbClwBF/2Zp9Utk/h3yCo8nvbEXAMPLEKEY"
-
+      team:
+        accessKeyID: "source-owner"
+        secretAccessKey: "example-source-owner-key"
     follower:
-      admin:
-        accessKeyID: "BKIAIOSFODNN7EXAMPLE"
-        secretAccessKey: "xJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-      backup-service:
-        accessKeyID: "BKIAI44QH8DHBEXAMPLE"
-        secretAccessKey: "ke7MtGbClwBF/2Zp9Utk/h3yCo8nvbEXAMPLEKEY"
+      team:
+        accessKeyID: "target-owner"
+        secretAccessKey: "example-target-owner-key"
+
+# Proxy forwards each caller's requests using that caller's destination key.
+proxyCredentials:
+  storages:
+    main:
+      laptop:
+        accessKeyID: "source-laptop"
+        secretAccessKey: "example-source-laptop-key"
+      ci: &ci
+        accessKeyID: "build-service"
+        secretAccessKey: "example-build-key"
+    follower:
+      laptop:
+        accessKeyID: "target-laptop"
+        secretAccessKey: "example-target-laptop-key"
+      ci: *ci
 
 # Proxy configuration
 proxy:

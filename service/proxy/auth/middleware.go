@@ -18,11 +18,10 @@ package auth
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/xml"
 	"errors"
 	"net/http"
+	"time"
 
 	mclient "github.com/minio/minio-go/v7"
 
@@ -45,8 +44,23 @@ func Middleware(conf *Config, credsSvc objstore.CredsService, endpointAddress st
 }
 
 type credMeta struct {
-	cred s3.CredentialsV4
-	user string
+	cred     s3.CredentialsV4
+	identity s3.Identity
+}
+
+func (c credMeta) bindStream(req *http.Request, hash string, seed s3.SignValues, signedAt time.Time) error {
+	if !s3.IsSignedStream(hash) {
+		return nil
+	}
+
+	// A presigned request can declare the payload in its query string.
+	req.Header.Set(s3.AmzContentSha256, hash)
+	body, err := s3.NewSignedStream(req, seed, signedAt, c.cred.SecretAccessKey)
+	if err != nil {
+		return err
+	}
+	req.Body = body
+	return nil
 }
 
 type middleware struct {
@@ -59,7 +73,7 @@ type middleware struct {
 
 func (m *middleware) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, payloadHash, err := m.isReqAuthenticated(r)
+		caller, payloadHash, err := m.isReqAuthenticated(r)
 		if err != nil {
 			util.WriteError(r.Context(), w, err)
 			return
@@ -75,7 +89,8 @@ func (m *middleware) Wrap(next http.Handler) http.Handler {
 			// carries only the Authorization header computed by the proxy.
 			removePresignParams(r)
 		}
-		ctx := log.WithUser(r.Context(), user)
+		ctx := log.WithUser(r.Context(), caller.User)
+		ctx = xctx.SetS3Credential(ctx, caller.Credential)
 
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -89,12 +104,13 @@ var authDeniedErr = mclient.ErrorResponse{
 }
 
 func (m *middleware) getCred(ctx context.Context, accessKey string) (credMeta, error) {
+	snapshot := m.credsSvc.Snapshot()
 	if m.storageName != "" {
-		user, cred, err := m.credsSvc.FindS3Credentials(ctx, m.storageName, accessKey)
+		name, cred, err := snapshot.FindS3Credentials(ctx, m.storageName, accessKey)
 		if err == nil {
 			return credMeta{
-				cred: cred,
-				user: user,
+				cred:     cred,
+				identity: snapshot.S3Identity(m.storageName, name),
 			}, nil
 		}
 
@@ -105,36 +121,43 @@ func (m *middleware) getCred(ctx context.Context, accessKey string) (credMeta, e
 		}
 	}
 
-	user, cred, err := m.custom.Find(ctx, accessKey)
+	name, cred, err := m.custom.Find(ctx, accessKey)
 	if errors.Is(err, dom.ErrNotFound) {
 		return credMeta{}, authDeniedErr
 	}
 	if err != nil {
 		return credMeta{}, err
 	}
+
+	// Custom keys authenticate the credential of the same name on main.
+	// An ownership conflict can remove that credential during a refresh.
+	caller := snapshot.S3Identity(m.credsSvc.MainStorage(), name)
+	if caller.User == "" {
+		return credMeta{}, authDeniedErr
+	}
 	return credMeta{
-		cred: cred,
-		user: user,
+		cred:     cred,
+		identity: caller,
 	}, nil
 }
 
 // isReqAuthenticated verifies the request signature and returns the
-// authenticated user together with the payload hash the signature was
+// policy owner and signing credential together with the payload hash the signature was
 // verified against.
-func (m *middleware) isReqAuthenticated(r *http.Request) (string, string, error) {
+func (m *middleware) isReqAuthenticated(r *http.Request) (s3.Identity, string, error) {
 	switch {
 	case isRequestSignatureV4(r):
 		sha256sum := getContentSha256Cksum(r)
-		user, err := m.doesSignatureV4Match(sha256sum, r)
-		return user, sha256sum, err
+		caller, err := m.doesSignatureV4Match(sha256sum, r)
+		return caller, sha256sum, err
 	case isRequestPresignedSignatureV4(r):
 		return m.doesPresignedSignatureV4Match(r)
 	case m.allowV2 && isRequestSignatureV2(r):
 		// a V2 signature does not cover the payload
-		user, err := m.doesSignatureV2Match(r)
-		return user, unsignedPayload, err
+		caller, err := m.doesSignatureV2Match(r)
+		return caller, unsignedPayload, err
 	}
-	return "", unsignedPayload, mclient.ErrorResponse{
+	return s3.Identity{}, unsignedPayload, mclient.ErrorResponse{
 		XMLName:    xml.Name{},
 		Code:       "CredentialsNotSupported",
 		Message:    "This request does not support given credentials type.",
@@ -164,9 +187,3 @@ const (
 	unsignedPayload        = "UNSIGNED-PAYLOAD"
 	unsignedPayloadTrailer = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
 )
-
-func sumHMAC(key []byte, data []byte) []byte {
-	hash := hmac.New(sha256.New, key)
-	hash.Write(data)
-	return hash.Sum(nil)
-}

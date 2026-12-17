@@ -30,11 +30,10 @@ import (
 
 func (r *s3Router) createBucket(req *http.Request) (resp *http.Response, task *tasks.BucketCreatePayload, storage string, isApiErr bool, err error) {
 	ctx := req.Context()
-	user := xctx.GetUser(ctx)
 	bucket := xctx.GetBucket(ctx)
 	storage = xctx.GetRoutingPolicy(ctx)
 
-	client, err := r.clients.AsS3(ctx, storage, user)
+	client, err := r.client(ctx, storage)
 	if err != nil {
 		return nil, nil, "", false, err
 	}
@@ -61,11 +60,10 @@ func (r *s3Router) createBucket(req *http.Request) (resp *http.Response, task *t
 
 func (r *s3Router) deleteBucket(req *http.Request) (resp *http.Response, task *tasks.BucketDeletePayload, storage string, isApiErr bool, err error) {
 	ctx := req.Context()
-	user := xctx.GetUser(ctx)
 	bucket := xctx.GetBucket(ctx)
 	storage = xctx.GetRoutingPolicy(ctx)
 
-	client, err := r.clients.AsS3(ctx, storage, user)
+	client, err := r.client(ctx, storage)
 	if err != nil {
 		return nil, nil, "", false, err
 	}
@@ -83,9 +81,8 @@ func (r *s3Router) deleteBucket(req *http.Request) (resp *http.Response, task *t
 func (r *s3Router) listBuckets(req *http.Request) (resp *http.Response, storage string, isApiErr bool, err error) {
 	ctx := req.Context()
 
-	user := xctx.GetUser(ctx)
 	storage = xctx.GetRoutingPolicy(ctx)
-	client, err := r.clients.AsS3(ctx, storage, user)
+	client, err := r.client(ctx, storage)
 	if err != nil {
 		return nil, "", false, err
 	}

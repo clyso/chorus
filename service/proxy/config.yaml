@@ -6,8 +6,8 @@ cors:
   whitelist:
 auth:
   allowV2Signature: false
-  useStorage: # use credentials from one of configured storages <one|two>
-  custom: # OR use custom credentials for proxy s3 endpoint
+  useStorage: # verify S3 signatures with the credentials of this storage
+  custom: # optional inbound keys named after credentials on the main S3 storage
 #    user1:
 #      accessKeyID: <user1 v4 accessKey credential>
 #      secretAccessKey: <user1 v4 secretKey credential>
@@ -25,8 +25,10 @@ storage:
     # Optional on standalone Redis. Enable keyspace events (Kghxe) and allow SUBSCRIBE
     # on the credential hash channel. Polling still catches missed updates.
     notifications: false
+  # main: one
   storages:
 #    one: # yaml key with some handy storage name
+#      type: S3
 #      address: <s3.chorus.com>
 #      credentials:
 #        user1:
@@ -35,8 +37,9 @@ storage:
 #        user2:
 #          accessKeyID: <user2 v4 accessKey credential>
 #          secretAccessKey: <user2 v4 secretKey credential>
+#      credentialAliases: # optional policy owner and its signing credentials
+#        team: [user1, user2]
 #      provider: <Ceph|Minio|Other> # S3 provider name. Required to use provider-specific APIs, like keeping original versionID. Use 'Other' if your storage is S3 compatible but not listed.
-#      isMain: true # <true|false> one of the storages in should be main
 #      healthCheckInterval: 10s
 #      httpTimeout: 1m
 #      isSecure: true #set false for http address
@@ -44,6 +47,7 @@ storage:
 #        enable: true
 #        rpm: 60
 #    two: # yaml key with some handy storage name
+#      type: S3
 #      address: <news3.chorus.com>
 #      credentials:
 #        user1:
@@ -52,8 +56,9 @@ storage:
 #        user2:
 #          accessKeyID: <user2 v4 accessKey credential>
 #          secretAccessKey: <user2 v4 secretKey credential>
+#      credentialAliases: # optional policy owner and its signing credentials
+#        team: [user1, user2]
 #      provider: <Ceph|Minio|Other> # S3 provider name. Required to use provider-specific APIs, like keeping original versionID. Use 'Other' if your storage is S3 compatible but not listed.
-#      isMain: false # <true|false> one of the storages in should be main
 #      healthCheckInterval: 10s
 #      httpTimeout: 1m
 #      isSecure: true #set false for http address
