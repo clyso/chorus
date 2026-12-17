@@ -50,6 +50,7 @@ const (
 	standaloneStopLimit      = 2 * time.Second
 	noProxyConf              = `proxy:
   enabled: false
+  auth: null
 api:
   enabled: true
 storage:

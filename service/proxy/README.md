@@ -12,7 +12,7 @@ Set storage and Redis credentials in [config.yaml](./config.yaml) and run.
 Manage replication policies with [CLI](../../tools/chorctl).
 
 > [!NOTE]
-> [Worker](../worker) is required to use CLI. Deploy worker and provide worker gRPC API address to CLI.
+> Enable the [Worker](../worker) management API. Use `chorctl --address` with its REST URL. The default is `http://localhost:9671`.
 
 With [CLI](../../tools/chorctl):
 - Check current replication state: `chorctl dash`

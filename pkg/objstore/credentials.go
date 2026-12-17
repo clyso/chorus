@@ -204,6 +204,12 @@ func (s *credsSvc) configuredCredentials() *credentialSnapshot {
 }
 
 func (s *credsSvc) publish(snapshot *credentialSnapshot) {
+	for storage := range snapshot.s3 {
+		if s.types[storage] != dom.S3 {
+			delete(snapshot.s3, storage)
+		}
+	}
+
 	if s.proxyOwners != nil {
 		s.applyProxyAliases(snapshot)
 	}

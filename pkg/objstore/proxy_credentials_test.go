@@ -401,6 +401,38 @@ func TestProxyRejectsConflictingOwners(t *testing.T) {
 	r.Equal(secondOwner, proxy.Snapshot().S3Identity(referenceS3, name).User)
 }
 
+func TestProxyOwnerSurvivesStorageConfigChange(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	worker, err := NewCredsSvc(ctx, redisTestConfig(false), client)
+	r.NoError(err)
+
+	t.Log("Registering an ordinary user and a separate Proxy caller")
+	caller := s3.Identity{
+		User:       policyOwner,
+		Credential: referenceAlias,
+	}
+	r.NoError(worker.SetS3Credentials(ctx, referenceS3, redisTestAlias, ownerPair()))
+	r.NoError(worker.SetS3AliasCredentials(ctx, referenceS3, caller, redisTestPair()))
+
+	t.Log("Changing the configured storage leaves both names reserved in Redis")
+	config := redisTestConfig(false)
+	config.Storages[otherStorage] = config.Storages[referenceS3]
+	delete(config.Storages, referenceS3)
+	config.Main = otherStorage
+	restarted, err := NewCredsSvc(ctx, config, client)
+	r.NoError(err)
+	r.Empty(restarted.ListAllUsers())
+	r.Empty(restarted.ListCredentials(referenceS3))
+
+	r.ErrorIs(restarted.SetS3Credentials(ctx, otherStorage, referenceAlias, ownerPair()), dom.ErrInvalidArg)
+	conflict := caller
+	conflict.Credential = redisTestAlias
+	r.ErrorIs(restarted.SetS3AliasCredentials(ctx, otherStorage, conflict, redisTestPair()), dom.ErrInvalidArg)
+	r.NoError(restarted.SetS3AliasCredentials(ctx, otherStorage, caller, redisTestPair()))
+}
+
 func TestProxyAliasWriteValidation(t *testing.T) {
 	r := require.New(t)
 	ctx := t.Context()
@@ -487,17 +519,29 @@ func TestProxyOwnerConflictsAcrossSources(t *testing.T) {
 	t.Log("A runtime group cannot turn a configured member into a policy owner")
 	chain := s3.Identity{
 		User:       referenceAlias,
+		Credential: redisTestAlias,
+	}
+	child := redisTestPair()
+	child.AccessKeyID = rotatedAccessID
+	r.NoError(worker.SetS3AliasCredentials(ctx, referenceS3, chain, child))
+	r.NoError(proxy.sync(ctx))
+	_, _, err = proxy.FindS3Credentials(ctx, referenceS3, child.AccessKeyID)
+	r.ErrorIs(err, dom.ErrNotFound)
+	r.Zero(proxy.Snapshot().S3Identity(referenceS3, chain.Credential))
+
+	t.Log("A separate assignment conflicts with the configured flat credential")
+	conflict := s3.Identity{
+		User:       secondOwner,
 		Credential: dynamicAlias,
 	}
-	r.NoError(worker.SetS3AliasCredentials(ctx, referenceS3, chain, redisTestPair()))
+	r.NoError(worker.SetS3AliasCredentials(ctx, referenceS3, conflict, redisTestPair()))
 	r.NoError(proxy.sync(ctx))
 	_, _, err = proxy.FindS3Credentials(ctx, referenceS3, redisTestID)
 	r.ErrorIs(err, dom.ErrNotFound)
 
 	t.Log("A runtime credential cannot turn a configured owner into a member")
-	chain.User = secondOwner
-	chain.Credential = policyOwner
-	r.NoError(worker.SetS3AliasCredentials(ctx, referenceS3, chain, redisTestPair()))
+	conflict.Credential = policyOwner
+	r.NoError(worker.SetS3AliasCredentials(ctx, referenceS3, conflict, redisTestPair()))
 	r.NoError(proxy.sync(ctx))
 	r.Zero(proxy.Snapshot().S3Identity(referenceS3, policyOwner))
 	r.Equal([]string{policyOwner}, proxy.ListAllUsers())

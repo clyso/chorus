@@ -18,6 +18,7 @@ package ctx
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/rs/zerolog"
 
@@ -37,6 +38,7 @@ type flowKey struct{}
 type traceKey struct{}
 type userKey struct{}
 type s3CredentialKey struct{}
+type s3StreamKey struct{}
 type routingPolicyKey struct{}
 type replicationsKey struct{}
 type replicationGenerationsKey struct{}
@@ -189,6 +191,25 @@ func GetS3Identity(ctx context.Context) s3.Identity {
 		User:       GetUser(ctx),
 		Credential: name,
 	}
+}
+
+// S3StreamSigning lets the forwarder re-sign an upload and check its final
+// frame even when middleware wraps the body. Keep the keys with the reader.
+type S3StreamSigning struct {
+	Resign   func(http.Header, string) error
+	Complete func() bool
+}
+
+func SetS3StreamSigning(ctx context.Context, stream *s3.SignedStream) context.Context {
+	return context.WithValue(ctx, s3StreamKey{}, &S3StreamSigning{
+		Resign:   stream.Resign,
+		Complete: stream.Complete,
+	})
+}
+
+func GetS3StreamSigning(ctx context.Context) *S3StreamSigning {
+	signing, _ := ctx.Value(s3StreamKey{}).(*S3StreamSigning)
+	return signing
 }
 
 func GetRoutingPolicy(ctx context.Context) string {

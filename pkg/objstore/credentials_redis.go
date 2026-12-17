@@ -54,10 +54,11 @@ type redisCredential struct {
 }
 
 func (key redisCredential) field() string {
+	prefix := key.kind
 	if key.proxyOnly {
-		return fmt.Sprintf("%s:%s:%s", redisS3Alias, key.storage, key.alias)
+		prefix = redisS3Alias
 	}
-	return credsToRedisField(key.kind, key.storage, key.alias)
+	return credsToRedisField(prefix, key.storage, key.alias)
 }
 
 func credsToRedisField(kind dom.StorageType, storage, alias string) string {
@@ -220,9 +221,17 @@ func (s *credsSvc) applyRedisCredential(next *credentialSnapshot, key redisCrede
 		if err := json.Unmarshal(plaintext, &pair); err != nil || pair.Validate() != nil {
 			return fmt.Errorf("%w: invalid Redis S3 credential record", dom.ErrInternal)
 		}
-		if storage.Type == dom.S3 && !storage.S3.HasUser(key.alias) {
-			next.s3[key.storage][key.alias] = pair
+		if storage.Type == dom.S3 && storage.S3.HasUser(key.alias) {
+			return nil
 		}
+
+		// Ownership spans the Redis hash even when this replica serves
+		// only some storages. Filter the snapshot after validating writes.
+		if next.s3[key.storage] == nil {
+			next.s3[key.storage] = make(map[string]s3.CredentialsV4)
+		}
+		next.s3[key.storage][key.alias] = pair
+
 	case dom.Swift:
 		var pair swift.Credentials
 		if err := json.Unmarshal(plaintext, &pair); err != nil || pair.Validate() != nil {

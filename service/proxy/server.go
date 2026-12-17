@@ -116,7 +116,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	// aliases are available before the first provider read, just as on Worker.
 	var credsSvc objstore.CredsService
 	var users []string
-	if len(conf.Storage.S3Storages()) != 0 {
+	if storages := conf.Storage.S3Storages(); len(storages) != 0 {
 		credsConf, err := ProxyToCredsConf(conf.Storage)
 		if err != nil {
 			return err
@@ -130,6 +130,14 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 			return err
 		}
 		users = credsSvc.ListAllUsers()
+
+		// A declared group may receive its first credential after startup.
+		// Include its owner in the check for Worker-only bucket replications.
+		for _, storage := range storages {
+			for owner := range storage.CredentialAliases {
+				users = append(users, owner)
+			}
+		}
 	}
 
 	policySvc, err := policy.NewService(ctx, confRedis, queueSvc, conf.Storage.Main, conf.Storage.DisableProxy, users)

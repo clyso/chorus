@@ -28,14 +28,18 @@ import (
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace/noop"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/metrics"
 	"github.com/clyso/chorus/pkg/s3"
+	"github.com/clyso/chorus/pkg/trace"
 )
 
 const (
 	signedPayloadHash  = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+	uploadURL          = "http://proxy.example.org/bucket/file"
 	probeRegion        = "us-east-1"
 	probeFailure       = `<Error><Code>BadGateway</Code><Message>upstream unavailable</Message></Error>`
 	rejectedSignature  = `<Error><Code>SignatureDoesNotMatch</Code><Message>invalid signature</Message></Error>`
@@ -190,6 +194,48 @@ func TestS3ProbeInvalidResponse(t *testing.T) {
 	}
 }
 
+func TestProxyReceivesWriteResultAfterCallerDisconnects(t *testing.T) {
+	r := require.New(t)
+	ctx, disconnect := context.WithCancel(t.Context())
+	defer disconnect()
+
+	t.Log("Storage accepts the object before the caller disconnects")
+	content := "uploaded through Proxy"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		data, err := io.ReadAll(req.Body)
+		if err != nil || string(data) != content {
+			t.Errorf("storage received an incomplete upload, read error %v", err)
+			return
+		}
+
+		disconnect()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	target := client{
+		c:          server.Client(),
+		metricsSvc: metrics.NewS3Service(false),
+		conf: s3.StorageAddress{
+			Address:       server.URL,
+			DefaultRegion: probeRegion,
+		},
+	}
+
+	t.Log("Proxy needs the storage response to schedule replication")
+	req := httptest.NewRequestWithContext(ctx, http.MethodPut, uploadURL, strings.NewReader(content))
+	resp, apiError, err := target.Do(req)
+	r.NoError(err)
+	t.Cleanup(func() {
+		r.NoError(resp.Body.Close())
+	})
+
+	r.ErrorIs(ctx.Err(), context.Canceled)
+	r.NoError(resp.Request.Context().Err(), "Proxy must still be able to read the storage response")
+	r.False(apiError)
+	r.Equal(http.StatusOK, resp.StatusCode)
+}
+
 type earlyUploadResponse struct {
 	calls atomic.Int32
 }
@@ -220,7 +266,7 @@ func TestProxyRequiresCompleteSignedUpload(t *testing.T) {
 			DefaultRegion: probeRegion,
 		},
 	}
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "http://proxy.example.org/bucket/file", strings.NewReader("incomplete body"))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, uploadURL, strings.NewReader("incomplete body"))
 	req.Header.Set(s3.AmzContentSha256, signedPayloadHash)
 	req.Header.Set(s3.AmzDecodedContentLength, "0")
 	req = signer.SignV4(*req, "caller-id", "caller-secret", "", probeRegion)
@@ -235,10 +281,17 @@ func TestProxyRequiresCompleteSignedUpload(t *testing.T) {
 	r.NoError(err)
 	when, err := time.Parse("20060102T150405Z", req.Header.Get(s3.AmzDate))
 	r.NoError(err)
-	req.Body, err = s3.NewSignedStream(req, seed, when, "caller-secret")
+	stream, err := s3.NewSignedStream(req, seed, when, "caller-secret")
 	r.NoError(err)
+	req.Body = stream
+	req = req.WithContext(xctx.SetS3StreamSigning(req.Context(), stream))
 
-	_, _, err = target.Do(req)
-	r.ErrorIs(err, dom.ErrInvalidArg)
+	t.Log("Tracing wraps the body between authentication and forwarding")
+	tracing := trace.HttpMiddleware(noop.NewTracerProvider())
+	handler := tracing(http.HandlerFunc(func(_ http.ResponseWriter, traced *http.Request) {
+		_, _, err := target.Do(traced)
+		r.ErrorIs(err, dom.ErrInvalidArg)
+	}))
+	handler.ServeHTTP(httptest.NewRecorder(), req)
 	r.EqualValues(1, transport.calls.Load())
 }

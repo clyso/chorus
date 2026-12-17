@@ -156,6 +156,14 @@ func TestSetUserCredentialsForProxy(t *testing.T) {
 		})
 	}
 
+	t.Log("A fresh Proxy must see only the original user after the rejected requests")
+	settings := &objstore.ProxyConfig{Config: config}
+	reader, err := objstore.NewProxyCredsSvc(ctx, settings, client, nil)
+	r.NoError(err)
+	r.Len(reader.ListCredentials(apiStorage), 1)
+	_, _, err = reader.FindS3Credentials(ctx, apiStorage, apiCallerID)
+	r.ErrorIs(err, dom.ErrNotFound)
+
 	t.Log("Only the Proxy sees the caller after a successful alias write")
 	_, err = server.SetUserCredentials(ctx, &pb.SetUserCredentialsRequest{
 		Storage:     apiStorage,
@@ -170,7 +178,7 @@ func TestSetUserCredentialsForProxy(t *testing.T) {
 	r.Equal(admin.SecretKey, owner.SecretAccessKey)
 	r.Equal([]string{apiUser}, worker.ListAllUsers())
 
-	proxy, err := objstore.NewProxyCredsSvc(ctx, &objstore.ProxyConfig{Config: config}, client, nil)
+	proxy, err := objstore.NewProxyCredsSvc(ctx, settings, client, nil)
 	r.NoError(err)
 	credentials := proxy.Snapshot()
 	name, caller, err := credentials.FindS3Credentials(ctx, apiStorage, apiCallerID)
