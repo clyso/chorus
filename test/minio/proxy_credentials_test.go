@@ -51,6 +51,7 @@ const (
 	existingObjects       = 20
 	firstObject           = "existing-0"
 	duringCopy            = "during-initial-copy"
+	rejectedUpload        = "rejected-upload"
 	afterCopy             = "after-initial-copy"
 	objectRepetitions     = 128
 	accountCleanupTimeout = 10 * time.Second
@@ -213,6 +214,7 @@ func TestProxyRestrictedCallerDuringMigration(t *testing.T) {
 	replication, err := deployment.PolicyClient.GetReplication(ctx, id)
 	r.NoError(err)
 	r.False(replication.IsInitDone)
+	r.EqualValues(1, replication.Events, "the owner should already have the event from the second user")
 
 	release()
 	r.EventuallyWithT(func(c *assert.CollectT) {
@@ -222,18 +224,25 @@ func TestProxyRestrictedCallerDuringMigration(t *testing.T) {
 	}, deployment.WaitLong, deployment.RetryLong)
 
 	t.Log("A broken signed upload must create neither an object nor a replication event")
+	transport := newUploadTransport(t)
+	transport.damageSignature = true
 	broken, err := mclient.New(deployment.ProxyAddr, &mclient.Options{
 		Creds:      credentials.NewStaticV4(pair.AccessKeyID, pair.SecretAccessKey, ""),
 		Region:     "us-east-1",
 		MaxRetries: 1,
-		Transport:  &uploadTransport{damageSignature: true},
+		Transport:  transport,
 	})
 	r.NoError(err)
+
 	data := uploadBytes(t, smallUpload)
-	_, err = broken.PutObject(ctx, bucket, afterCopy, bytes.NewReader(data), int64(len(data)), mclient.PutObjectOptions{})
+	_, err = broken.PutObject(ctx, bucket, rejectedUpload, bytes.NewReader(data), int64(len(data)), mclient.PutObjectOptions{})
 	r.Equal(http.StatusForbidden, mclient.ToErrorResponse(err).StatusCode)
-	_, err = minioClient.StatObject(ctx, bucket, afterCopy, mclient.StatObjectOptions{})
+	_, err = minioClient.StatObject(ctx, bucket, rejectedUpload, mclient.StatObjectOptions{})
 	r.Equal("NoSuchKey", mclient.ToErrorResponse(err).Code)
+
+	replication, err = deployment.PolicyClient.GetReplication(ctx, id)
+	r.NoError(err)
+	r.EqualValues(1, replication.Events, "only the upload during initial copy should have generated an event")
 
 	t.Log("Uploading after the initial copy and checking both events under the owner")
 	upload(caller, afterCopy)

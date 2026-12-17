@@ -46,6 +46,7 @@ const (
 	streamObject      = "http://storage.example.org/bucket/object"
 	streamChecksum    = "sOO8/Q=="
 	sdkChunkSize      = 64 << 10
+	oversizedChunk    = (16 << 20) + 1
 	smallRead         = 7
 	terminalPrefix    = "0;chunk-signature="
 	checksumSignature = "x-amz-trailer-signature:"
@@ -218,13 +219,6 @@ func TestSignedStreamRejectsInvalidFrames(t *testing.T) {
 			want: dom.ErrInvalidArg,
 		},
 		{
-			name: "oversized chunk",
-			change: func(u *sdkUpload) {
-				u.body = append([]byte("1000001"), u.body[bytes.IndexByte(u.body, ';'):]...)
-			},
-			want: dom.ErrInvalidArg,
-		},
-		{
 			name: "missing delimiter",
 			change: func(u *sdkUpload) {
 				u.body[bytes.IndexByte(u.body, ';')] = ' '
@@ -264,6 +258,22 @@ func TestSignedStreamRejectsInvalidFrames(t *testing.T) {
 		})
 	}
 
+	t.Run("oversized chunk", func(t *testing.T) {
+		r := require.New(t)
+		in := signedUpload(t, data, sourceStreamKey, true)
+
+		t.Log("Only the per-chunk limit can reject this header before reading the payload")
+		in.request.ContentLength = -1
+		in.request.Header.Set(AmzDecodedContentLength, strconv.Itoa(oversizedChunk))
+		size := strconv.FormatInt(oversizedChunk, 16)
+		in.body = append([]byte(size), in.body[bytes.IndexByte(in.body, ';'):]...)
+
+		got, err := io.ReadAll(in.stream(t, out, sourceStreamKey))
+		r.ErrorIs(err, dom.ErrInvalidArg)
+		r.ErrorContains(err, "exceeds the allowed size")
+		r.Empty(got)
+	})
+
 	t.Run("wrong key", func(t *testing.T) {
 		r := require.New(t)
 		in := signedUpload(t, data, sourceStreamKey, false)
@@ -274,10 +284,12 @@ func TestSignedStreamRejectsInvalidFrames(t *testing.T) {
 }
 
 func TestSignedStreamWithholdsFinalChunk(t *testing.T) {
+	r := require.New(t)
 	data := []byte("verified payload")
 	out := signedUpload(t, data, targetStreamKey, true)
 	first := bytes.LastIndex(out.body, []byte(terminalPrefix))
-	require.Greater(t, first, len(data))
+	r.Greater(first, len(data))
+
 	tests := []streamFault{
 		{
 			name: "no terminal frame",
@@ -394,4 +406,24 @@ func TestSignedStreamCancellation(t *testing.T) {
 	_, err = body.Read(first)
 	r.ErrorIs(err, context.Canceled)
 	r.False(body.Complete())
+}
+
+func TestSignedStreamEOF(t *testing.T) {
+	r := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	in := signedUpload(t, nil, sourceStreamKey, false)
+	out := signedUpload(t, nil, targetStreamKey, false)
+	in.request = in.request.WithContext(ctx)
+	body := in.stream(t, out, sourceStreamKey)
+
+	t.Log("The transport checks EOF after it has sent the declared content length")
+	_, err := io.CopyN(io.Discard, body, in.request.ContentLength)
+	r.NoError(err)
+	r.True(body.Complete())
+
+	cancel()
+	_, err = body.Read(make([]byte, 1))
+	r.ErrorIs(err, io.EOF)
 }

@@ -142,8 +142,13 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	}
 
 	proxyURL := "\u001B[91m<disabled in config>\u001B[0m"
+	var proxyCredentials string
 	if conf.Proxy.Enabled {
 		proxyURL = httpLocalhost(conf.Proxy.Port)
+		if auth := conf.Proxy.Auth; auth != nil {
+			_, useFakeStorageCreds := fake[auth.UseStorage]
+			proxyCredentials = printCreds(conf, useFakeStorageCreds)
+		}
 	}
 
 	// Validation and process-wide initialization above cover both services.
@@ -171,8 +176,6 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		return err
 	}
 
-	_, useFakeStorageCreds := fake[conf.Proxy.Auth.UseStorage]
-
 	redisURL := conf.Redis.GetAddresses()[0]
 	if embededRedis {
 		redisURL += "  \u001B[33m(embedded)\u001B[0m"
@@ -180,7 +183,7 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	fmt.Printf(connectInfo,
 		uiURL,
 		proxyURL,
-		printCreds(conf, useFakeStorageCreds),
+		proxyCredentials,
 		localhost(conf.Api.GrpcPort),
 		httpLocalhost(conf.Api.HttpPort),
 		redisURL,
@@ -199,13 +202,10 @@ func localhost(port int) string {
 }
 
 func printCreds(conf *Config, printSecrets bool) string {
-	if !conf.Proxy.Enabled || conf.Proxy.Auth == nil {
-		return ""
-	}
-
+	auth := conf.Proxy.Auth
 	storage := conf.Proxy.Storage.GetMain().S3
-	pairs := conf.Proxy.Auth.Custom
-	if name := conf.Proxy.Auth.UseStorage; name != "" {
+	pairs := auth.Custom
+	if name := auth.UseStorage; name != "" {
 		storage = conf.Proxy.Storage.Storages[name].S3
 		if storage != nil {
 			pairs = storage.Credentials

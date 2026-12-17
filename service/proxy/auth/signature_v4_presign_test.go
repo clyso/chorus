@@ -19,10 +19,13 @@ package auth
 import (
 	"net/http"
 	"net/http/httptest"
-	"strings"
+	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/stretchr/testify/require"
@@ -62,55 +65,28 @@ func presignTestRequest(t *testing.T, location string, expires int64) *http.Requ
 	return signer.PreSignV4(*req, presignTestAccessKey, presignTestSecretKey, "", location, expires)
 }
 
-// presignWithQueryPayloadHash signs req as a presigned request whose payload
-// hash is carried by the X-Amz-Content-Sha256 query parameter. minio-go's
-// signer only ever takes the hash from the header, so this request is built
-// with the helpers the verification itself uses.
-func presignWithQueryPayloadHash(t *testing.T, req *http.Request, hashedPayload string) *http.Request {
+// MinIO takes the payload hash from the header. The AWS signer can sign
+// a query-only hash and the streaming headers together.
+func presignWithQueryPayloadHash(t *testing.T, req *http.Request, hash string) *http.Request {
 	t.Helper()
-
-	now := time.Now().UTC()
-	scope := strings.Join([]string{now.Format("20060102"), "us-east-1", "s3", "aws4_request"}, "/")
-
+	r := require.New(t)
 	query := req.URL.Query()
-	query.Set(s3.AmzAlgorithm, "AWS4-HMAC-SHA256")
-	query.Set(s3.AmzCredential, presignTestAccessKey+"/"+scope)
-	query.Set(s3.AmzDate, now.Format("20060102T150405Z"))
-	query.Set(s3.AmzExpires, "3600")
-	query.Set(s3.AmzSignedHeaders, "host")
+	query.Set(s3.AmzContentSha256, hash)
+	query.Set(s3.AmzExpires, strconv.Itoa(presignLifetimeSeconds))
 	req.URL.RawQuery = query.Encode()
 
-	signedHeaders := http.Header{}
-	signedHeaders.Set("Host", req.Host)
-	canonicalRequest := getCanonicalV4Request(signedHeaders, hashedPayload, req.URL.RawQuery, req.URL.Path, req.Method)
-	signingKey := s3.SigningKeyV4(presignTestSecretKey, now, "us-east-1")
-	signature := s3.SignatureV4(signingKey, getV4StringToSign(canonicalRequest, now, scope))
+	creds := aws.Credentials{
+		AccessKeyID:     presignTestAccessKey,
+		SecretAccessKey: presignTestSecretKey,
+	}
+	presigner := v4.NewSigner(func(options *v4.SignerOptions) {
+		options.DisableHeaderHoisting = true
+	})
+	signedURL, _, err := presigner.PresignHTTP(t.Context(), creds, req, hash, "s3", authRegion, time.Now())
+	r.NoError(err)
 
-	query.Set(s3.AmzSignature, signature)
-	req.URL.RawQuery = query.Encode()
-	return req
-}
-
-// signWithoutPayloadHash signs req with the Authorization header while
-// omitting X-Amz-Content-Sha256, hashing the payload as sha256("") - the value
-// the verification assumes for such a request. minio-go's signer instead signs
-// UNSIGNED-PAYLOAD in that case, so the fixture is hand-built.
-func signWithoutPayloadHash(t *testing.T, req *http.Request) *http.Request {
-	t.Helper()
-
-	now := time.Now().UTC()
-	scope := strings.Join([]string{now.Format("20060102"), "us-east-1", "s3", "aws4_request"}, "/")
-	req.Header.Set(s3.AmzDate, now.Format("20060102T150405Z"))
-
-	signedHeaders := http.Header{}
-	signedHeaders.Set("Host", req.Host)
-	signedHeaders.Set(s3.AmzDate, req.Header.Get(s3.AmzDate))
-	canonicalRequest := getCanonicalV4Request(signedHeaders, emptySHA256, req.URL.Query().Encode(), req.URL.Path, req.Method)
-	signingKey := s3.SigningKeyV4(presignTestSecretKey, now, "us-east-1")
-	signature := s3.SignatureV4(signingKey, getV4StringToSign(canonicalRequest, now, scope))
-
-	req.Header.Set(s3.Authorization, "AWS4-HMAC-SHA256 Credential="+presignTestAccessKey+"/"+scope+
-		",SignedHeaders=host;x-amz-date,Signature="+signature)
+	req.URL, err = url.Parse(signedURL)
+	r.NoError(err)
 	return req
 }
 
@@ -298,9 +274,6 @@ func TestWrapSetsVerifiedPayloadHash(t *testing.T) {
 			name: "presigned with payload checksum in query",
 			request: func(t *testing.T) *http.Request {
 				req := httptest.NewRequest(http.MethodPut, "/bucket-test/object.png", nil)
-				query := req.URL.Query()
-				query.Set(s3.AmzContentSha256, presignPayloadHash)
-				req.URL.RawQuery = query.Encode()
 				req.Host = "s3.example.com:9669"
 				return presignWithQueryPayloadHash(t, req, presignPayloadHash)
 			},
@@ -321,9 +294,18 @@ func TestWrapSetsVerifiedPayloadHash(t *testing.T) {
 			// verified, not against UNSIGNED-PAYLOAD.
 			name: "header signature without payload hash",
 			request: func(t *testing.T) *http.Request {
-				req := httptest.NewRequest(http.MethodGet, "/bucket-test/object.png", nil)
-				req.Host = "s3.example.com:9669"
-				return signWithoutPayloadHash(t, req)
+				r := require.New(t)
+				req := httptest.NewRequest(http.MethodGet, signatureObject, nil)
+				req.Host = signatureHost
+
+				// MinIO uses UNSIGNED-PAYLOAD when the header is absent.
+				creds := aws.Credentials{
+					AccessKeyID:     presignTestAccessKey,
+					SecretAccessKey: presignTestSecretKey,
+				}
+				err := v4.NewSigner().SignHTTP(t.Context(), creds, req, emptySHA256, "s3", authRegion, time.Now())
+				r.NoError(err)
+				return req
 			},
 			want: emptySHA256,
 		},

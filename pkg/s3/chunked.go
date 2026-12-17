@@ -178,6 +178,9 @@ func (s *SignedStream) Read(p []byte) (int, error) {
 	if s.err != nil {
 		return 0, s.err
 	}
+	if s.final && len(s.pending) == 0 {
+		return 0, io.EOF
+	}
 	if err := s.ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -189,9 +192,6 @@ func (s *SignedStream) Read(p []byte) (int, error) {
 	}
 
 	if len(s.pending) == 0 {
-		if s.final {
-			return 0, io.EOF
-		}
 		if err := s.nextFrame(); err != nil {
 			s.err = err
 			return 0, err

@@ -21,6 +21,7 @@ package credentials
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"io"
 	"maps"
@@ -39,9 +40,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/s3"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
+	"github.com/clyso/chorus/service/proxy"
 	"github.com/clyso/chorus/test/app"
 )
 
@@ -76,6 +79,55 @@ func laptopRegistration(storage string, pair s3.CredentialsV4) *pb.SetUserCreden
 			},
 		},
 	}
+}
+
+func TestProxyChecksOwnerBeforeFirstDynamicCredential(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	owner := signingPair()
+	settings := newMigration(t, nil, owner)
+
+	t.Log("Saving a bucket replication through a Worker running without Proxy")
+	settings.worker.Storage.DisableProxy = true
+	settings.worker.Storage.Main = ""
+	deployment := app.SetupChorus(t, settings.worker, nil)
+	storage := settings.worker.Storage.Storages[sourceStorage].S3
+	source, _ := app.CreateClient(t, storage.StorageAddress, owner)
+	r.NoError(source.MakeBucket(ctx, copyBucket, minio.MakeBucketOptions{}))
+
+	id := &pb.ReplicationID{
+		User:        ownerAlias,
+		FromStorage: sourceStorage,
+		ToStorage:   followerStorage,
+		FromBucket:  new(copyBucket),
+		ToBucket:    new(copyBucket),
+	}
+	_, err := deployment.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+	r.NoError(err)
+	deployment.StopServices()
+
+	t.Log("Restarting with only an alias declaration for the owner")
+	conf := settings.proxy
+	conf.Redis.Addresses = []string{deployment.RedisAddr}
+	conf.Port = 0
+	conf.Storage.DynamicCredentials = objstore.DynamicCredentialsConfig{
+		Enabled:           true,
+		DisableEncryption: true,
+		PollInterval:      dynamicInterval,
+	}
+	for _, storage := range conf.Storage.S3Storages() {
+		storage.Credentials = nil
+		storage.CredentialAliases = map[string][]string{ownerAlias: {laptop}}
+	}
+	r.NoError(conf.Validate())
+
+	t.Log("Proxy must detect the incompatible policy before the laptop key arrives")
+	start, cancel := context.WithTimeout(ctx, deployment.WaitShort)
+	defer cancel()
+	err = proxy.Start(start, dom.AppInfo{App: "proxy"}, conf)
+	r.ErrorIs(err, dom.ErrInvalidStorageConfig)
+	r.ErrorContains(err, "storage.disableProxy")
+	r.ErrorContains(err, copyBucket)
 }
 
 func TestProxyCredentialReplication(t *testing.T) {
@@ -230,6 +282,7 @@ func observeBucketSigner(t *testing.T, address *s3.StorageAddress) *atomic.Point
 	server := httptest.NewServer(&httputil.ReverseProxy{
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(target)
+			req.Out.Host = req.In.Host
 			if req.In.Method != http.MethodPut {
 				return
 			}
@@ -254,7 +307,8 @@ func TestProxyCredentialRouting(t *testing.T) {
 	directory := t.TempDir()
 	settings := fileSettings(t, directory)
 	owner := signingPair()
-	settings.worker.Storage.Storages[sourceStorage].S3.Credentials[ownerAlias] = owner
+	settings.worker.Storage.GetMain().S3.Credentials = map[string]s3.CredentialsV4{ownerAlias: owner}
+	settings.proxy.Storage.GetMain().S3.Credentials = nil
 
 	dynamic := objstore.DynamicCredentialsConfig{
 		Enabled:        true,
@@ -362,12 +416,16 @@ func TestProxyRoutedCredentialOwner(t *testing.T) {
 	})
 	r.NoError(err)
 
-	t.Log("Only the credential with a matching owner may follow the route")
+	t.Log("The laptop can sign at the source but belongs to a different owner at the destination")
 	denied := signedProxy(t, deployment, reassigned)
+	_, err = denied.ListBuckets(ctx)
+	r.NoError(err)
+
 	err = denied.MakeBucket(ctx, routedBucket, minio.MakeBucketOptions{})
 	r.Equal(http.StatusForbidden, minio.ToErrorResponse(err).StatusCode)
 	r.Nil(signer.Load())
 
+	t.Log("The uploader belongs to the same owner on both storages")
 	allowed := signedProxy(t, deployment, shared)
 	r.NoError(allowed.MakeBucket(ctx, routedBucket, minio.MakeBucketOptions{}))
 	r.NotNil(signer.Load())

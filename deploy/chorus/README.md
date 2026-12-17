@@ -61,7 +61,9 @@ credentials:
 
 To give Proxy its own signing keys, set `proxyCredentials.storages` or `existingProxyCredentialsSecret`. Provide the complete set of Proxy keys. When a separate Secret is selected, Proxy mounts only that credentials Secret. An existing Secret takes precedence over the corresponding inline values.
 
-The [S3 example](./examples/values-s3.yaml) gives Worker the `team` credential and Proxy the `laptop` and `ci` credentials. Set `storage.storages.<name>.credentialAliases` on each S3 storage to group the Proxy keys under `team`. The chart passes the groups only to Proxy. See [S3 credential aliases](../../docs/credential-aliases.md) for the routing and permission rules. Use Worker and Proxy images that support credential aliases.
+The [S3 example](./examples/values-s3.yaml) gives Worker the `team` credential and Proxy the `laptop` and `ci` credentials. Set `storage.storages.<name>.credentialAliases` on each S3 storage to group the Proxy keys under `team`. The chart passes the groups only to Proxy. See [S3 credential aliases](../../docs/credential-aliases.md) for the routing and permission rules.
+
+Before using aliases, set `worker.image.tag` and `proxy.image.tag` to versions that support them. Both tags default to the chart's `appVersion`.
 
 In Helm values, keep keys in the credentials sections shown above. The chart rejects keys under `storage.storages.<name>.credentials` because it copies storage settings to ConfigMaps. When `proxy.config.auth.custom` contains keys, the chart stores the Proxy configuration in a Secret.
 

@@ -46,9 +46,19 @@ const (
 
 // Keep the assertions independent of the SDK's choice of signing mode.
 type uploadTransport struct {
+	transport       *http.Transport
 	chunks          atomic.Int32
 	trailers        atomic.Int32
 	damageSignature bool
+}
+
+func newUploadTransport(t *testing.T) *uploadTransport {
+	t.Helper()
+	r := require.New(t)
+	transport, err := mclient.DefaultTransport(false)
+	r.NoError(err)
+	t.Cleanup(transport.CloseIdleConnections)
+	return &uploadTransport{transport: transport}
 }
 
 func (tr *uploadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -79,7 +89,7 @@ func (tr *uploadTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		req = req.Clone(req.Context())
 		req.Body = io.NopCloser(bytes.NewReader(body))
 	}
-	return http.DefaultTransport.RoundTrip(req)
+	return tr.transport.RoundTrip(req)
 }
 
 func uploadBytes(t *testing.T, size int) []byte {
@@ -102,7 +112,7 @@ func TestProxyStreamingSignature(t *testing.T) {
 	pc.Auth.Custom = map[string]s3.CredentialsV4{user: inbound}
 	e := app.SetupChorus(t, workerConf, pc)
 
-	transport := &uploadTransport{}
+	transport := newUploadTransport(t)
 	client, err := mclient.New(e.ProxyAddr, &mclient.Options{
 		Creds:      mcredentials.NewStaticV4(storageCreds.AccessKeyID, storageCreds.SecretAccessKey, ""),
 		MaxRetries: 1,
@@ -153,11 +163,11 @@ func TestProxyStreamingSignature(t *testing.T) {
 		id, err := core.NewMultipartUpload(ctx, bucket, object, mclient.PutObjectOptions{})
 		r.NoError(err)
 		var parts []mclient.CompletePart
-		for i, data := range [][]byte{
+		for i, partData := range [][]byte{
 			data[:minimumPartSize],
 			data[minimumPartSize:],
 		} {
-			part, err := core.PutObjectPart(ctx, bucket, object, id, i+1, bytes.NewReader(data), int64(len(data)), mclient.PutObjectPartOptions{})
+			part, err := core.PutObjectPart(ctx, bucket, object, id, i+1, bytes.NewReader(partData), int64(len(partData)), mclient.PutObjectPartOptions{})
 			r.NoError(err)
 			parts = append(parts, mclient.CompletePart{
 				PartNumber: part.PartNumber,
@@ -183,21 +193,24 @@ func TestProxyStreamingSignature(t *testing.T) {
 		t.Log("Verifying signed checksum trailers with separate client and destination keys")
 		object := "trailer"
 		data := uploadBytes(t, minimumPartSize+smallUpload)
+		before := transport.trailers.Load()
 		_, err = checked.PutObject(t.Context(), bucket, object, bytes.NewReader(data), int64(len(data)), mclient.PutObjectOptions{
 			PartSize: minimumPartSize,
 		})
 		r.NoError(err)
-		r.EqualValues(2, transport.trailers.Load())
+		r.EqualValues(2, transport.trailers.Load()-before)
 		r.Equal(data, readObject(t, checked, bucket, object))
 		r.Equal(data, readObject(t, minioClient, bucket, object))
 	})
 
 	t.Run("invalid terminal signature", func(t *testing.T) {
 		r := require.New(t)
+		transport := newUploadTransport(t)
+		transport.damageSignature = true
 		broken, err := mclient.New(e.ProxyAddr, &mclient.Options{
 			Creds:      mcredentials.NewStaticV4(storageCreds.AccessKeyID, storageCreds.SecretAccessKey, ""),
 			MaxRetries: 1,
-			Transport:  &uploadTransport{damageSignature: true},
+			Transport:  transport,
 		})
 		r.NoError(err)
 

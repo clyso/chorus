@@ -270,7 +270,8 @@ func Test_e2e_proxy_presigned_sigv4(t *testing.T) {
 
 		obj := "header-auth-obj.txt"
 		content := "header auth content"
-		_, err := proxyClient.PutObject(ctx, bucket, obj, strings.NewReader(content), int64(len(content)), mclient.PutObjectOptions{})
+		_, err := proxyClient.PutObject(ctx, bucket, obj, strings.NewReader(content), int64(len(content)),
+			mclient.PutObjectOptions{DisableContentSha256: true})
 		r.NoError(err)
 
 		r.Equal(content, string(readObject(t, proxyClient, bucket, obj)))

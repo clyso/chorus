@@ -127,9 +127,12 @@ When Proxy starts, it checks each storage key pair supplied directly in YAML or 
 
 Keep `--alias scanner` when rotating these keys. Without `--alias`, the command targets the ordinary credentials for `team`. In this example Worker rejects that update because `team` is already configured in YAML.
 
+Worker and Proxy both read ordinary dynamic credentials from Redis, even when they mount separate Kubernetes Secrets. Use `--alias` for a key that only Proxy should use.
+
 ## Choosing credential names
 
 - Use the same credential name and policy user on every storage the application can reach. Choose a policy user without colons. Credential names can contain colons.
+- The dashboard shows `laptop` in the `team` group as `team:laptop`. Avoid naming a separate credential `team:laptop`, since both would have the same label.
 - List each credential at most once per storage. Each group needs at least one member. Groups cannot be nested. When combining YAML files, supply the full list for each group you update.
 - A credential outside a group keeps its own policies. You can omit `credentialAliases` when every credential has its own policy.
 - With static credentials alone, Proxy rejects the configuration at startup if a group lists a name missing from that storage's `credentials`. With dynamic credentials enabled, you can register the missing credential later.

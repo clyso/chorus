@@ -36,6 +36,8 @@ import (
 const (
 	testSignedPayload      = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
 	signatureOwner         = "policy-owner"
+	mainOwner              = "main-owner"
+	signingStorage         = "signing-storage"
 	signatureObject        = "/bucket-test/object.png"
 	signatureHost          = "s3.example.com:9669"
 	authStorage            = "main"
@@ -172,18 +174,21 @@ func TestProxyPolicyIdentity(t *testing.T) {
 			SecretAccessKey: presignTestSecretKey,
 		},
 	}
+	storage := objstore.Storage{
+		CommonConfig: objstore.CommonConfig{Type: dom.S3},
+		S3:           &s3.Storage{Credentials: pairs},
+	}
 	settings := objstore.ProxyConfig{
 		Config: objstore.Config{
 			Main: authStorage,
 			Storages: map[string]objstore.Storage{
-				authStorage: {
-					CommonConfig: objstore.CommonConfig{Type: dom.S3},
-					S3:           &s3.Storage{Credentials: pairs},
-				},
+				authStorage:    storage,
+				signingStorage: storage,
 			},
 		},
 		Owners: map[string]map[string]string{
-			authStorage: {presignTestUser: signatureOwner},
+			authStorage:    {presignTestUser: mainOwner},
+			signingStorage: {presignTestUser: signatureOwner},
 		},
 	}
 	service, err := objstore.NewProxyCredsSvc(t.Context(), &settings, nil, nil)
@@ -192,8 +197,10 @@ func TestProxyPolicyIdentity(t *testing.T) {
 	v4 := httptest.NewRequest(http.MethodGet, signatureObject, nil)
 	v4.Host = signatureHost
 	v4.Header.Set(s3.AmzContentSha256, emptySHA256)
+
 	v2 := httptest.NewRequest(http.MethodGet, signatureObject, nil)
 	v2.Host = signatureHost
+
 	requests := []signedCallerCase{
 		{
 			name:    "V4",
@@ -220,7 +227,7 @@ func TestProxyPolicyIdentity(t *testing.T) {
 			t.Log("Authorizing the storage key for its policy owner")
 			auth := &Config{
 				AllowV2Signature: true,
-				UseStorage:       authStorage,
+				UseStorage:       signingStorage,
 			}
 			response := httptest.NewRecorder()
 			Middleware(auth, service, signatureEndpoint).Wrap(next).ServeHTTP(response, tc.request.Clone(t.Context()))
@@ -235,7 +242,7 @@ func TestProxyPolicyIdentity(t *testing.T) {
 			response = httptest.NewRecorder()
 			Middleware(auth, service, signatureEndpoint).Wrap(next).ServeHTTP(response, tc.request.Clone(t.Context()))
 			r.Equal(http.StatusOK, response.Code, response.Body.String())
-			r.Equal(signatureOwner, caller.User)
+			r.Equal(mainOwner, caller.User)
 			r.Equal(presignTestUser, caller.Credential)
 		})
 	}
@@ -244,38 +251,45 @@ func TestProxyPolicyIdentity(t *testing.T) {
 func TestStreamingSignatureSeed(t *testing.T) {
 	r := require.New(t)
 	handler := presignTestMiddleware(t).Wrap(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		r.IsType(&s3.SignedStream{}, req.Body, "a verified request must carry its signature chain to the router")
+		r.NotNil(xctx.GetS3StreamSigning(req.Context()), "routing needs both signing operations for this upload")
+		r.Equal(testSignedPayload, req.Header.Get(s3.AmzContentSha256))
+		r.False(req.URL.Query().Has(s3.AmzContentSha256))
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	t.Log("Header and presigned requests bind the same streaming payload declaration")
-	for _, presigned := range []bool{
-		false,
-		true,
-	} {
+	newUpload := func() *http.Request {
 		req := httptest.NewRequest(http.MethodPut, signatureObject, strings.NewReader("signed body"))
 		req.Host = signatureHost
-		req.Header.Set(s3.AmzContentSha256, testSignedPayload)
 		req.Header.Set(s3.AmzDecodedContentLength, "0")
 		req.Header.Set(s3.ContentEncoding, "aws-chunked")
-		if presigned {
-			req = signer.PreSignV4(*req, presignTestAccessKey, presignTestSecretKey, "", authRegion, presignLifetimeSeconds)
-		} else {
-			req = signer.SignV4(*req, presignTestAccessKey, presignTestSecretKey, "", authRegion)
-		}
-
-		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, req)
-		r.Equal(http.StatusNoContent, response.Code, response.Body.String())
+		return req
 	}
 
-	t.Log("Rejecting an invalid seed before reading the payload")
-	req := httptest.NewRequest(http.MethodPut, signatureObject, strings.NewReader("invalid"))
-	req.Host = signatureHost
+	checkResponse := func(req *http.Request, status int) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		r.Equal(status, response.Code, response.Body.String())
+	}
+
+	t.Log("Signing the streaming declaration in the header")
+	req := newUpload()
 	req.Header.Set(s3.AmzContentSha256, testSignedPayload)
-	req.Header.Set(s3.AmzDecodedContentLength, "0")
-	req = signer.SignV4(*req, presignTestAccessKey, "wrong-key", "", authRegion)
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, req)
-	r.Equal(http.StatusForbidden, response.Code)
+	signed := signer.SignV4(*req, presignTestAccessKey, presignTestSecretKey, "", authRegion)
+	checkResponse(signed, http.StatusNoContent)
+
+	t.Log("Presigning a request that carries the declaration in the header")
+	req = newUpload()
+	req.Header.Set(s3.AmzContentSha256, testSignedPayload)
+	presigned := signer.PreSignV4(*req, presignTestAccessKey, presignTestSecretKey, "", authRegion, presignLifetimeSeconds)
+	checkResponse(presigned, http.StatusNoContent)
+
+	t.Log("Presigning a request with the declaration only in the query")
+	checkResponse(presignWithQueryPayloadHash(t, newUpload(), testSignedPayload), http.StatusNoContent)
+
+	t.Log("Rejecting an invalid seed before reading the payload")
+	req = newUpload()
+	req.Header.Set(s3.AmzContentSha256, testSignedPayload)
+	invalid := signer.SignV4(*req, presignTestAccessKey, "wrong-key", "", authRegion)
+	checkResponse(invalid, http.StatusForbidden)
 }

@@ -69,8 +69,8 @@ func (c *client) Do(req *http.Request) (resp *http.Response, isApiErr bool, err 
 		bucket, object = s3.ParseBucketAndObject(req)
 	}
 
-	stream, signed := req.Body.(*s3.SignedStream)
-	if s3.IsSignedStream(req.Header.Get(s3.AmzContentSha256)) != signed {
+	stream := xctx.GetS3StreamSigning(ctx)
+	if s3.IsSignedStream(req.Header.Get(s3.AmzContentSha256)) != (stream != nil) {
 		return nil, false, dom.ErrAuth
 	}
 
@@ -91,7 +91,10 @@ func (c *client) Do(req *http.Request) (resp *http.Response, isApiErr bool, err 
 	if req.ContentLength != 0 {
 		body = io.NopCloser(req.Body)
 	}
-	newReq, err := http.NewRequestWithContext(ctx, req.Method, url.String(), body)
+
+	// Storage may already have committed a write when the caller disconnects.
+	// Proxy needs the result to decide whether to enqueue replication.
+	newReq, err := http.NewRequest(req.Method, url.String(), body)
 	if err != nil {
 		copyReqSpan.End()
 		return nil, false, err
@@ -107,7 +110,7 @@ func (c *client) Do(req *http.Request) (resp *http.Response, isApiErr bool, err 
 	if err != nil {
 		return nil, false, err
 	}
-	if signed {
+	if stream != nil {
 		if err := stream.Resign(newReq.Header, c.cred.SecretAccessKey); err != nil {
 			return nil, false, err
 		}
@@ -120,7 +123,7 @@ func (c *client) Do(req *http.Request) (resp *http.Response, isApiErr bool, err 
 	resp, err = c.c.Do(newReq)
 	doReqSpan.End()
 
-	if signed {
+	if stream != nil {
 		// The transport wraps body read errors with the destination URL.
 		// Keep it out of the S3 response.
 		switch {

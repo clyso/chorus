@@ -91,6 +91,9 @@ func (m *middleware) Wrap(next http.Handler) http.Handler {
 		}
 		ctx := log.WithUser(r.Context(), caller.User)
 		ctx = xctx.SetS3Credential(ctx, caller.Credential)
+		if stream, ok := r.Body.(*s3.SignedStream); ok {
+			ctx = xctx.SetS3StreamSigning(ctx, stream)
+		}
 
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
