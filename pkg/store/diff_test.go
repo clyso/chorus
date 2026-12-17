@@ -29,6 +29,7 @@ const (
 	diffSourceBucket      = "src-cb-test"
 	diffDestinationBucket = "dst-cb-test"
 	diffSharedBucket      = "restart1"
+	diffObjectETag        = "900150983cd24fb0d6963f7d28e17f72"
 )
 
 type diffStoreSuite struct {
@@ -107,6 +108,69 @@ func (s *diffStoreSuite) TestDiffSetRemovesMatchingRecords() {
 		r.NoError(err)
 		r.Len(keys, int(keyCount)-idx-1)
 	}
+}
+
+func (s *diffStoreSuite) TestDiffSetPreservesObjectNamesAndETags() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	source := entity.NewDiffLocation(diffMainStorage, diffSourceBucket)
+	target := entity.NewDiffLocation(diffSecondaryStorage, diffDestinationBucket)
+	diffID := entity.NewDiffID(source, target)
+	sets := NewDiffSetStore(s.client)
+
+	ids := []entity.DiffSetID{
+		entity.NewVersionedEtagDiffSetID(diffID, "sample:1", 2, 3, diffObjectETag),
+		entity.NewVersionedEtagDiffSetID(diffID, "sample", 2, 3, diffObjectETag),
+		entity.NewVersionedNameDiffSetID(diffID, ":photos/λ::", 0),
+	}
+
+	t.Log("saving differences found only on the source")
+	entry := entity.NewVersionedDiffSetEntry(source, "source-version")
+	for _, id := range ids {
+		r.NoError(sets.Add(ctx, id, entry, uint8(len(diffID.Locations))))
+	}
+
+	t.Log("looking up the members of each result returned by the report scan")
+	prefix, err := DiffIDToTokensConverter(diffID)
+	r.NoError(err)
+
+	stored, err := sets.GetAllIDs(ctx, prefix...)
+	r.NoError(err)
+	r.ElementsMatch(ids, stored)
+
+	for _, id := range stored {
+		members, err := sets.Get(ctx, id)
+		r.NoError(err)
+		r.Equal([]entity.DiffSetEntry{entry}, members)
+	}
+}
+
+func (s *diffStoreSuite) TestDiffSetKeyEncoding() {
+	r := s.Require()
+	diffID := entity.NewDiffID(
+		entity.NewDiffLocation(diffMainStorage, diffSourceBucket),
+		entity.NewDiffLocation(diffSecondaryStorage, diffDestinationBucket),
+	)
+	prefix, err := DiffIDToTokensConverter(diffID)
+	r.NoError(err)
+
+	id := entity.NewVersionedEtagDiffSetID(diffID, "sample:1", 2, 3, diffObjectETag)
+	tokens, err := DiffSetIDToTokensConverter(id)
+	r.NoError(err)
+
+	r.Equal([]string{
+		prefix[0],
+		"c2FtcGxlOjE=",
+		"2",
+		"3",
+		id.Etag,
+	}, tokens)
+
+	tokens[1] = "!"
+	_, err = TokensToDiffSetIDConverter(tokens)
+	r.Error(err, "invalid Base64 object name")
 }
 
 func (s *diffStoreSuite) TestDiffObjectIDRoundTripsWithDifferentBucketsOnSameStorage() {

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"path"
 	"slices"
 	"strconv"
@@ -99,6 +100,7 @@ const (
 
 	sourceOnlyKey          = "source-only"
 	sourceOnlyContents     = "a"
+	colonObjectKey         = "sample:1"
 	neighborBucketSuffix   = "-neighbor"
 	missingSettingsReason  = "diff settings are missing"
 	missingQueueReason     = "diff check queue is missing"
@@ -1464,6 +1466,55 @@ func (s *diffSuite) TestUnversionedMissingObject() {
 	r.False(check.IgnoreEtags)
 	r.False(check.IgnoreSizes)
 	r.False(check.Versioned)
+}
+
+func (s *diffSuite) TestRepairObjectWithColon() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.testLocations()
+	source := locations[0]
+	target := locations[1]
+	s.purgeOnCleanup(locations)
+
+	// A numeric suffix can be mistaken for a version index when reading the report.
+	t.Log("writing a source-only object with a colon in its name")
+	r.NoError(s.storeClient.CreateBucket(ctx, source.Bucket))
+	r.NoError(s.storeClient.CreateBucket(ctx, target.Bucket))
+
+	contents := strings.NewReader(sourceOnlyContents)
+	r.NoError(s.storeClient.PutObject(ctx, source.Bucket, colonObjectKey, contents, uint64(contents.Len())))
+	s.waitForObject(colonObjectKey, true, source.Bucket)
+
+	t.Log("checking the exact object name and location in the saved report")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+
+	entries := s.reportEntries(locations, smallReportPageSize)
+	r.Len(entries, 1)
+	r.Equal(colonObjectKey, entries[0].Object)
+
+	r.Len(entries[0].StorageEntries, 1)
+	r.Equal(source.Storage, entries[0].StorageEntries[0].Storage)
+	r.Equal(source.Bucket, entries[0].StorageEntries[0].Bucket)
+
+	t.Log("repairing the missing object and reading its contents from the destination")
+	s.fixFromSource(locations)
+	s.waitForObject(colonObjectKey, true, target.Bucket)
+
+	body, err := s.storeClient.GetObject(ctx, target.Bucket, colonObjectKey)
+	r.NoError(err)
+	if closer, ok := body.(io.Closer); ok {
+		defer func() { r.NoError(closer.Close()) }()
+	}
+
+	data, err := io.ReadAll(body)
+	r.NoError(err)
+	r.Equal(sourceOnlyContents, string(data))
+
+	t.Log("rechecking the repaired buckets for consistency")
+	r.True(s.recheck(locations).Consistent)
 }
 
 func (s *diffSuite) TestUnversionedMissingDirectory() {

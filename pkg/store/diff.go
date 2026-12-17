@@ -174,17 +174,25 @@ func TokensToDiffSetIDConverter(tokens []string) (entity.DiffSetID, error) {
 	if err != nil {
 		return entity.DiffSetID{}, fmt.Errorf("unable to parse diff id: %w", err)
 	}
+
+	object, err := base64.StdEncoding.DecodeString(tokens[1])
+	if err != nil {
+		return entity.DiffSetID{}, fmt.Errorf("unable to decode object name: %w", err)
+	}
+
 	versionIdx, err := strconv.ParseUint(tokens[2], 10, 64)
 	if err != nil {
 		return entity.DiffSetID{}, fmt.Errorf("unable to parse version index: %w", err)
 	}
+
 	size, err := strconv.ParseUint(tokens[3], 10, 64)
 	if err != nil {
 		return entity.DiffSetID{}, fmt.Errorf("unable to parse size: %w", err)
 	}
+
 	return entity.DiffSetID{
 		DiffID:       diffID,
-		Object:       tokens[1],
+		Object:       string(object),
 		VersionIndex: versionIdx,
 		Size:         size,
 		Etag:         tokens[4],
@@ -196,7 +204,14 @@ func DiffSetIDToTokensConverter(id entity.DiffSetID) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("unable to get diff id tokens: %w", err)
 	}
-	return []string{tokens[0], id.Object, strconv.FormatUint(id.VersionIndex, 10), strconv.FormatUint(id.Size, 10), id.Etag}, nil
+
+	return []string{
+		tokens[0],
+		base64.StdEncoding.EncodeToString([]byte(id.Object)),
+		strconv.FormatUint(id.VersionIndex, 10),
+		strconv.FormatUint(id.Size, 10),
+		id.Etag,
+	}, nil
 }
 
 func DiffSetEntryToStringConverter(value entity.DiffSetEntry) (string, error) {
