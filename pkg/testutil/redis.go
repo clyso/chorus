@@ -40,17 +40,23 @@ func init() {
 
 func SetupRedisAddr(t testing.TB) string {
 	t.Helper()
+	addr, _ := SetupRedisServer(t)
+	return addr
+}
+
+// SetupRedisServer returns nil miniredis when tests run against external Redis.
+func SetupRedisServer(t testing.TB) (string, *miniredis.Miniredis) {
+	t.Helper()
 	if useExtRedis {
 		client := redis.NewClient(&redis.Options{Addr: extRedisAddr})
 		err := client.FlushAll(context.Background()).Err()
 		if err != nil {
 			t.Fatalf("setup: failed to redis.FlushAll %s: %v", extRedisAddr, err)
 		}
-		return extRedisAddr
-	} else {
-		db := miniredis.RunT(t)
-		return db.Addr()
+		return extRedisAddr, nil
 	}
+	db := miniredis.RunT(t)
+	return db.Addr(), db
 }
 
 func SetupRedis(t testing.TB) (client redis.UniversalClient) {

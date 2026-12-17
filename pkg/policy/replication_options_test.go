@@ -140,9 +140,9 @@ func Test_GetReplicationGenerationAndStatus(t *testing.T) {
 func deleteTestReplication(t *testing.T, svc *policySvc, id entity.UniversalReplicationID) {
 	t.Helper()
 	if bucketID, ok := id.AsBucketID(); ok {
-		require.NoError(t, svc.DeleteBucketReplication(t.Context(), bucketID))
+		require.NoError(t, deleteBucketReplication(t.Context(), svc, bucketID))
 	} else if userID, ok := id.AsUserID(); ok {
-		require.NoError(t, svc.DeleteUserReplication(t.Context(), userID))
+		require.NoError(t, deleteUserReplication(t.Context(), svc, userID))
 	}
 }
 

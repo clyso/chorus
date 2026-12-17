@@ -997,7 +997,7 @@ func Test_ContextReplicationGenerations(t *testing.T) {
 				return err
 			},
 			delete: func(svc *policySvc) error {
-				return svc.DeleteUserReplication(t.Context(), userPolicy)
+				return deleteUserReplication(t.Context(), svc, userPolicy)
 			},
 			visibleWithoutBucket:  true,
 			visibleInOtherBuckets: true,
@@ -1010,7 +1010,7 @@ func Test_ContextReplicationGenerations(t *testing.T) {
 				return err
 			},
 			delete: func(svc *policySvc) error {
-				return svc.DeleteBucketReplication(t.Context(), bucketPolicy)
+				return deleteBucketReplication(t.Context(), svc, bucketPolicy)
 			},
 		},
 	}
