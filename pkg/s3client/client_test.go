@@ -20,10 +20,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	mclient "github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/stretchr/testify/require"
 
 	"github.com/clyso/chorus/pkg/dom"
@@ -32,6 +35,7 @@ import (
 )
 
 const (
+	signedPayloadHash  = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
 	probeRegion        = "us-east-1"
 	probeFailure       = `<Error><Code>BadGateway</Code><Message>upstream unavailable</Message></Error>`
 	rejectedSignature  = `<Error><Code>SignatureDoesNotMatch</Code><Message>invalid signature</Message></Error>`
@@ -184,4 +188,57 @@ func TestS3ProbeInvalidResponse(t *testing.T) {
 			r.NoError(isOnline(t.Context(), client))
 		})
 	}
+}
+
+type earlyUploadResponse struct {
+	calls atomic.Int32
+}
+
+func (tr *earlyUploadResponse) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.calls.Add(1)
+	if err := req.Body.Close(); err != nil {
+		return nil, err
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       http.NoBody,
+	}, nil
+}
+
+func TestProxyRequiresCompleteSignedUpload(t *testing.T) {
+	r := require.New(t)
+	transport := &earlyUploadResponse{}
+	target := client{
+		c:          &http.Client{Transport: transport},
+		metricsSvc: metrics.NewS3Service(false),
+		cred: s3.CredentialsV4{
+			AccessKeyID:     "target-id",
+			SecretAccessKey: "target-secret",
+		},
+		conf: s3.StorageAddress{
+			Address:       "http://target.example.org",
+			DefaultRegion: probeRegion,
+		},
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "http://proxy.example.org/bucket/file", strings.NewReader("incomplete body"))
+	req.Header.Set(s3.AmzContentSha256, signedPayloadHash)
+	req.Header.Set(s3.AmzDecodedContentLength, "0")
+	req = signer.SignV4(*req, "caller-id", "caller-secret", "", probeRegion)
+
+	t.Log("A streaming header alone cannot authorize a destination signature")
+	_, _, err := target.Do(req)
+	r.ErrorIs(err, dom.ErrAuth)
+	r.Zero(transport.calls.Load())
+
+	t.Log("A success response before the final frame must not create a replication event")
+	seed, err := s3.ParseSignV4(req.Header.Get(s3.Authorization))
+	r.NoError(err)
+	when, err := time.Parse("20060102T150405Z", req.Header.Get(s3.AmzDate))
+	r.NoError(err)
+	req.Body, err = s3.NewSignedStream(req, seed, when, "caller-secret")
+	r.NoError(err)
+
+	_, _, err = target.Do(req)
+	r.ErrorIs(err, dom.ErrInvalidArg)
+	r.EqualValues(1, transport.calls.Load())
 }

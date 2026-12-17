@@ -36,6 +36,7 @@ type storageKey struct{}
 type flowKey struct{}
 type traceKey struct{}
 type userKey struct{}
+type s3CredentialKey struct{}
 type routingPolicyKey struct{}
 type replicationsKey struct{}
 type replicationGenerationsKey struct{}
@@ -176,6 +177,18 @@ func SetUser(ctx context.Context, u string) context.Context {
 func GetUser(ctx context.Context) string {
 	k, _ := ctx.Value(userKey{}).(string)
 	return k
+}
+
+func SetS3Credential(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, s3CredentialKey{}, name)
+}
+
+func GetS3Identity(ctx context.Context) s3.Identity {
+	name, _ := ctx.Value(s3CredentialKey{}).(string)
+	return s3.Identity{
+		User:       GetUser(ctx),
+		Credential: name,
+	}
 }
 
 func GetRoutingPolicy(ctx context.Context) string {

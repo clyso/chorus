@@ -17,6 +17,7 @@
 package router
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/rs/zerolog"
@@ -24,9 +25,9 @@ import (
 	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/meta"
-	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/ratelimit"
 	"github.com/clyso/chorus/pkg/s3"
+	"github.com/clyso/chorus/pkg/s3client"
 	"github.com/clyso/chorus/pkg/storage"
 	"github.com/clyso/chorus/pkg/tasks"
 )
@@ -35,8 +36,12 @@ type Router interface {
 	Route(r *http.Request) (resp *http.Response, task []tasks.ReplicationTask, storage string, isApiErr bool, err error)
 }
 
+type proxyClients interface {
+	AsProxyS3(ctx context.Context, storage string, caller s3.Identity) (s3client.Client, error)
+}
+
 func NewS3Router(
-	clients objstore.Clients,
+	clients proxyClients,
 	versionSvc meta.VersionService,
 	uploadSvc *storage.UploadSvc,
 	limit ratelimit.RPM) Router {
@@ -49,10 +54,14 @@ func NewS3Router(
 }
 
 type s3Router struct {
-	clients    objstore.Clients
+	clients    proxyClients
 	versionSvc meta.VersionService
 	uploadSvc  *storage.UploadSvc
 	limit      ratelimit.RPM
+}
+
+func (r *s3Router) client(ctx context.Context, storage string) (s3client.Client, error) {
+	return r.clients.AsProxyS3(ctx, storage, xctx.GetS3Identity(ctx))
 }
 
 func (r *s3Router) Route(req *http.Request) (resp *http.Response, taskList []tasks.ReplicationTask, storage string, isApiErr bool, err error) {
@@ -64,6 +73,11 @@ func (r *s3Router) Route(req *http.Request) (resp *http.Response, taskList []tas
 		objVer = xctx.GetObjectVer(ctx)
 		task   tasks.ReplicationTask
 	)
+
+	// Other operations may consume XML before the destination is known.
+	if s3.IsSignedStream(req.Header.Get(s3.AmzContentSha256)) && method != s3.PutObject && method != s3.UploadPart {
+		return nil, nil, "", false, dom.ErrNotImplemented
+	}
 
 	switch method {
 	case s3.CreateBucket:

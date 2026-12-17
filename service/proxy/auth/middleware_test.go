@@ -19,9 +19,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/stretchr/testify/require"
 
 	"github.com/clyso/chorus/pkg/credentials"
@@ -32,6 +34,10 @@ import (
 )
 
 const (
+	testSignedPayload      = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+	signatureOwner         = "policy-owner"
+	signatureObject        = "/bucket-test/object.png"
+	signatureHost          = "s3.example.com:9669"
 	authStorage            = "main"
 	storageAlias           = "storage-user"
 	customAlias            = "custom-user"
@@ -49,7 +55,16 @@ const (
 func signatureTestMiddleware(t *testing.T, config *Config, endpoint string) *middleware {
 	t.Helper()
 	r := require.New(t)
-	svc, err := objstore.NewCredsSvc(t.Context(), &objstore.Config{}, nil)
+	storage := objstore.Config{
+		Main: authStorage,
+		Storages: map[string]objstore.Storage{
+			authStorage: {
+				CommonConfig: objstore.CommonConfig{Type: dom.S3},
+				S3:           &s3.Storage{Credentials: config.Custom},
+			},
+		},
+	}
+	svc, err := objstore.NewCredsSvc(t.Context(), &storage, nil)
 	r.NoError(err)
 	return Middleware(config, svc, endpoint)
 }
@@ -68,6 +83,10 @@ func TestProxyCredentialPrecedence(t *testing.T) {
 
 	storage := &s3.Storage{
 		Credentials: map[string]s3.CredentialsV4{
+			customAlias: {
+				AccessKeyID:     "backend-id",
+				SecretAccessKey: "backend-secret",
+			},
 			storageAlias: {
 				AccessKeyID:     presignTestAccessKey,
 				SecretAccessKey: signingReference,
@@ -75,6 +94,7 @@ func TestProxyCredentialPrecedence(t *testing.T) {
 		},
 	}
 	config := &objstore.Config{
+		Main: authStorage,
 		Storages: map[string]objstore.Storage{
 			authStorage: {
 				CommonConfig: objstore.CommonConfig{Type: dom.S3},
@@ -123,7 +143,7 @@ func TestProxyCredentialPrecedence(t *testing.T) {
 	custom := Middleware(&Config{Custom: auth.Custom}, service, signatureEndpoint)
 	match, err := custom.getCred(t.Context(), presignTestAccessKey)
 	r.NoError(err)
-	r.Equal(customAlias, match.user)
+	r.Equal(customAlias, match.identity.User)
 
 	t.Log("The same custom index must see the rotation immediately with caching disabled")
 	r.NoError(os.WriteFile(identityPath, []byte(rotatedCustomID), testCredentialMode))
@@ -131,10 +151,131 @@ func TestProxyCredentialPrecedence(t *testing.T) {
 	r.ErrorIs(err, authDeniedErr)
 	match, err = custom.getCred(t.Context(), rotatedCustomID)
 	r.NoError(err)
-	r.Equal(customAlias, match.user)
+	r.Equal(customAlias, match.identity.User)
 
 	t.Log("A genuine storage miss permits the rotated custom identity")
 	match, err = both.getCred(t.Context(), rotatedCustomID)
 	r.NoError(err)
-	r.Equal(customAlias, match.user)
+	r.Equal(customAlias, match.identity.User)
+}
+
+type signedCallerCase struct {
+	name    string
+	request *http.Request
+}
+
+func TestProxyPolicyIdentity(t *testing.T) {
+	r := require.New(t)
+	pairs := map[string]s3.CredentialsV4{
+		presignTestUser: {
+			AccessKeyID:     presignTestAccessKey,
+			SecretAccessKey: presignTestSecretKey,
+		},
+	}
+	settings := objstore.ProxyConfig{
+		Config: objstore.Config{
+			Main: authStorage,
+			Storages: map[string]objstore.Storage{
+				authStorage: {
+					CommonConfig: objstore.CommonConfig{Type: dom.S3},
+					S3:           &s3.Storage{Credentials: pairs},
+				},
+			},
+		},
+		Owners: map[string]map[string]string{
+			authStorage: {presignTestUser: signatureOwner},
+		},
+	}
+	service, err := objstore.NewProxyCredsSvc(t.Context(), &settings, nil, nil)
+	r.NoError(err)
+
+	v4 := httptest.NewRequest(http.MethodGet, signatureObject, nil)
+	v4.Host = signatureHost
+	v4.Header.Set(s3.AmzContentSha256, emptySHA256)
+	v2 := httptest.NewRequest(http.MethodGet, signatureObject, nil)
+	v2.Host = signatureHost
+	requests := []signedCallerCase{
+		{
+			name:    "V4",
+			request: signer.SignV4(*v4, presignTestAccessKey, presignTestSecretKey, "", authRegion),
+		},
+		{
+			name:    "V2",
+			request: signer.SignV2(*v2, presignTestAccessKey, presignTestSecretKey, false),
+		},
+		{
+			name:    "presigned V4",
+			request: presignTestRequest(t, authRegion, presignLifetimeSeconds),
+		},
+	}
+
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			var caller s3.Identity
+			next := http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+				caller = xctx.GetS3Identity(req.Context())
+			})
+
+			t.Log("Authorizing the storage key for its policy owner")
+			auth := &Config{
+				AllowV2Signature: true,
+				UseStorage:       authStorage,
+			}
+			response := httptest.NewRecorder()
+			Middleware(auth, service, signatureEndpoint).Wrap(next).ServeHTTP(response, tc.request.Clone(t.Context()))
+			r.Equal(http.StatusOK, response.Code, response.Body.String())
+			r.Equal(signatureOwner, caller.User)
+			r.Equal(presignTestUser, caller.Credential)
+
+			t.Log("Custom credentials use the membership on the main storage")
+			caller = s3.Identity{}
+			auth.UseStorage = ""
+			auth.Custom = pairs
+			response = httptest.NewRecorder()
+			Middleware(auth, service, signatureEndpoint).Wrap(next).ServeHTTP(response, tc.request.Clone(t.Context()))
+			r.Equal(http.StatusOK, response.Code, response.Body.String())
+			r.Equal(signatureOwner, caller.User)
+			r.Equal(presignTestUser, caller.Credential)
+		})
+	}
+}
+
+func TestStreamingSignatureSeed(t *testing.T) {
+	r := require.New(t)
+	handler := presignTestMiddleware(t).Wrap(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.IsType(&s3.SignedStream{}, req.Body, "a verified request must carry its signature chain to the router")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	t.Log("Header and presigned requests bind the same streaming payload declaration")
+	for _, presigned := range []bool{
+		false,
+		true,
+	} {
+		req := httptest.NewRequest(http.MethodPut, signatureObject, strings.NewReader("signed body"))
+		req.Host = signatureHost
+		req.Header.Set(s3.AmzContentSha256, testSignedPayload)
+		req.Header.Set(s3.AmzDecodedContentLength, "0")
+		req.Header.Set(s3.ContentEncoding, "aws-chunked")
+		if presigned {
+			req = signer.PreSignV4(*req, presignTestAccessKey, presignTestSecretKey, "", authRegion, presignLifetimeSeconds)
+		} else {
+			req = signer.SignV4(*req, presignTestAccessKey, presignTestSecretKey, "", authRegion)
+		}
+
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		r.Equal(http.StatusNoContent, response.Code, response.Body.String())
+	}
+
+	t.Log("Rejecting an invalid seed before reading the payload")
+	req := httptest.NewRequest(http.MethodPut, signatureObject, strings.NewReader("invalid"))
+	req.Host = signatureHost
+	req.Header.Set(s3.AmzContentSha256, testSignedPayload)
+	req.Header.Set(s3.AmzDecodedContentLength, "0")
+	req = signer.SignV4(*req, presignTestAccessKey, "wrong-key", "", authRegion)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	r.Equal(http.StatusForbidden, response.Code)
 }

@@ -204,7 +204,7 @@ func NewRegistry(ctx context.Context, creds CredsService, metricsSvc metrics.Ser
 			var err error
 			switch kind {
 			case dom.S3:
-				_, err = registry.s3Client(ctx, startup, storage, info.Alias)
+				_, err = registry.s3Client(ctx, startup, storage, startup.S3Identity(storage, info.Alias))
 			case dom.Swift:
 				_, err = registry.swiftClient(ctx, startup, storage, info.Alias)
 			default:
@@ -228,8 +228,9 @@ type clients struct {
 }
 
 type clientKey struct {
-	storage string
-	user    string
+	storage    string
+	user       string
+	credential string
 }
 
 type clientCache[Pair comparable, Client any] struct {
@@ -283,25 +284,39 @@ func (c *clientCache[Pair, Client]) get(ctx context.Context, key clientKey, pair
 }
 
 func (r *clients) AsS3(ctx context.Context, storage, user string) (s3client.Client, error) {
-	return r.s3Client(ctx, r.credsSvc, storage, user)
+	return r.s3Client(ctx, r.credsSvc, storage, s3.Identity{
+		User:       user,
+		Credential: user,
+	})
 }
 
-func (r *clients) s3Client(ctx context.Context, source CredentialReader, storage, user string) (s3client.Client, error) {
-	pair, err := source.GetS3Credentials(ctx, storage, user)
+// AsProxyS3 checks the caller on the final destination before consulting the
+// cache. A route change must never give a caller the policy owner's client.
+func (r *clients) AsProxyS3(ctx context.Context, storage string, caller s3.Identity) (s3client.Client, error) {
+	snapshot := r.credsSvc.Snapshot()
+	if caller.User == "" || snapshot.S3Identity(storage, caller.Credential) != caller {
+		return nil, dom.ErrAuth
+	}
+	return r.s3Client(ctx, snapshot, storage, caller)
+}
+
+func (r *clients) s3Client(ctx context.Context, source CredentialReader, storage string, caller s3.Identity) (s3client.Client, error) {
+	pair, err := source.GetS3Credentials(ctx, storage, caller.Credential)
 	if err != nil {
 		return nil, err
 	}
 
 	key := clientKey{
-		storage: storage,
-		user:    user,
+		storage:    storage,
+		user:       caller.User,
+		credential: caller.Credential,
 	}
 	return r.s3Clients.get(ctx, key, pair, func() (s3client.Client, error) {
 		address, err := r.credsSvc.GetS3Address(storage)
 		if err != nil {
 			return nil, err
 		}
-		return s3client.NewClient(ctx, r.metricsSvc, address, pair, storage, user)
+		return s3client.NewClient(ctx, r.metricsSvc, address, pair, storage, caller.User)
 	})
 }
 

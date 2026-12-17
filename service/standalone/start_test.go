@@ -33,6 +33,16 @@ import (
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 )
 
+const groupedProxyUsers = `proxy:
+  storage:
+    storages:
+      one:
+        credentialAliases:
+          user1: [user1, user2]
+      two:
+        credentialAliases:
+          user1: [user1, user2]`
+
 const (
 	standaloneStartupTimeout = 5 * time.Second
 	defaultShutdownTimeout   = 5 * time.Second
@@ -173,4 +183,35 @@ func TestStandaloneCredentialReferences(t *testing.T) {
 
 	r.NoError(conf.Config.Validate())
 	r.ErrorIs(conf.Validate(), dom.ErrInvalidStorageConfig)
+}
+
+func TestStandaloneMatchesProxyOwnersToWorkerUsers(t *testing.T) {
+	r := require.New(t)
+	settings := testConfig()
+	t.Cleanup(func() {
+		r.NoError(settings.Close())
+	})
+
+	conf, err := GetConfig(
+		config.Reader(settings, "standalone storages"),
+		config.Reader(strings.NewReader(groupedProxyUsers), "two callers share one policy"),
+	)
+	r.NoError(err)
+
+	t.Log("Worker needs only the account used for the replication")
+	for _, storage := range conf.Storage.S3Storages() {
+		delete(storage.Credentials, "user2")
+	}
+	r.NoError(conf.Validate())
+
+	t.Log("The connection banner identifies both callers without exposing backend secrets")
+	banner := printCreds(conf, false)
+	r.Contains(banner, "user1: [testKey1|<hidden>]")
+	r.Contains(banner, "user1:user2: [testKey2|<hidden>]")
+	r.NotContains(banner, "testSecret")
+
+	t.Log("An independent Worker account still needs a matching Proxy owner")
+	worker := conf.Storage.GetMain().S3
+	worker.Credentials["unrelated"] = worker.Credentials["user1"]
+	r.ErrorContains(conf.Validate(), "do not match")
 }

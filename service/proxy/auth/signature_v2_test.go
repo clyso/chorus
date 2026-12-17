@@ -75,5 +75,6 @@ func TestDoesSignatureV2MatchAcceptsSignedVirtualHostRequest(t *testing.T) {
 
 	got, err := m.doesSignatureV2Match(req)
 	r.NoError(err)
-	r.Equal(presignTestUser, got)
+	r.Equal(presignTestUser, got.User)
+	r.Equal(presignTestUser, got.Credential)
 }

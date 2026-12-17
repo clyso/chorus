@@ -50,7 +50,7 @@ dynamicCredentials:
 # STORAGE CONFIGURATION
 # =============================================================================
 # Storage definitions (non-secret parts go to ConfigMap)
-# Credentials are specified separately in 'credentials' section below
+# Supply keys under credentials and optionally proxyCredentials below
 storage:
   # Name of the main storage (must match a key in storages below)
   # Not required with proxy.enabled: false
@@ -67,6 +67,9 @@ storage:
     #   provider: Ceph  # Ceph, Minio, or Other
     #   isSecure: true
     #   defaultRegion: "us-east-1"
+    #   # Group Proxy signing credentials under one policy owner.
+    #   credentialAliases:
+    #     user1: [laptop, ci]
     #   healthCheckInterval: 10s
     #   httpTimeout: 1m
     #   rateLimit:
@@ -82,12 +85,12 @@ storage:
     #   storageEndpointType: object-store
     #   region: RegionOne
     #   # Proxy config - direct Swift endpoint (proxy cannot use Keystone)
-    #   storageURL: http://swift:8080/v1
+    #   storageURL: http://swift:8080
 
 # =============================================================================
 # CREDENTIALS (Secret)
 # =============================================================================
-# Storage credentials - stored in Kubernetes Secret
+# Worker credentials. Proxy also uses these unless it has its own Secret.
 credentials:
   # Per-storage credentials
   storages: {}
@@ -105,9 +108,22 @@ credentials:
     #     domainName: Default
     #     tenantName: admin
 
-# Use existing secret instead of creating one
-# Secret must have 'config' key with YAML content matching override.yaml format
+# Existing Secrets take precedence over inline credentials.
+# The config.yaml key contains the service's override.yaml configuration.
 existingCredentialsSecret: ""
+
+# Optional separate S3 credentials for Proxy. Supply all its storage keys here.
+proxyCredentials:
+  storages: {}
+    # main:
+    #   laptop:
+    #     accessKeyID: "..."
+    #     secretAccessKey: "..."
+    #   ci:
+    #     accessKeyID: "..."
+    #     secretAccessKey: "..."
+
+existingProxyCredentialsSecret: ""
 
 # =============================================================================
 # FEATURES
@@ -246,7 +262,7 @@ proxy:
     auth:
       allowV2Signature: false
       useStorage: "" # Use credentials from this storage
-      custom: {} # Or define custom credentials
+      custom: {} # Inbound keys. A nonempty map puts the Proxy config in a Secret.
         # user1:
         #   accessKeyID: xxx
         #   secretAccessKey: xxx

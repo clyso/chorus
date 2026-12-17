@@ -78,6 +78,32 @@ func (h *chorusHandlers) SetUserCredentials(ctx context.Context, req *pb.SetUser
 	if !ok {
 		return nil, fmt.Errorf("%w: storage %s not found", dom.ErrNotFound, req.Storage)
 	}
+
+	if alias := req.S3AliasCred; alias != nil {
+		if storType != dom.S3 {
+			return nil, fmt.Errorf("%w: credential aliases require an S3 storage", dom.ErrInvalidArg)
+		}
+		if req.S3Cred != nil || req.SwiftCred != nil {
+			return nil, fmt.Errorf("%w: provide either a Proxy alias or user credentials", dom.ErrInvalidArg)
+		}
+		if alias.Credentials == nil {
+			return nil, fmt.Errorf("%w: missing S3 credentials for Proxy alias", dom.ErrInvalidArg)
+		}
+
+		caller := s3.Identity{
+			User:       req.User,
+			Credential: alias.Alias,
+		}
+		pair := s3.CredentialsV4{
+			AccessKeyID:     alias.Credentials.AccessKey,
+			SecretAccessKey: alias.Credentials.SecretKey,
+		}
+		if err := h.credsSvc.SetS3AliasCredentials(ctx, req.Storage, caller, pair); err != nil {
+			return nil, err
+		}
+		return &emptypb.Empty{}, nil
+	}
+
 	switch storType {
 	case dom.S3:
 		if req.S3Cred == nil {

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +33,6 @@ import (
 	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/objstore"
-	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/service/proxy"
 	"github.com/clyso/chorus/service/worker"
 )
@@ -199,37 +199,37 @@ func localhost(port int) string {
 }
 
 func printCreds(conf *Config, printSecrets bool) string {
-	if !conf.Proxy.Enabled {
+	if !conf.Proxy.Enabled || conf.Proxy.Auth == nil {
 		return ""
 	}
 
-	var creds map[string]s3.CredentialsV4
-	if conf.Proxy.Auth.UseStorage != "" {
-		if storage, ok := conf.Proxy.Storage.S3Storages()[conf.Proxy.Auth.UseStorage]; ok {
-			creds = storage.Credentials
+	storage := conf.Proxy.Storage.GetMain().S3
+	pairs := conf.Proxy.Auth.Custom
+	if name := conf.Proxy.Auth.UseStorage; name != "" {
+		storage = conf.Proxy.Storage.Storages[name].S3
+		if storage != nil {
+			pairs = storage.Credentials
 		}
-	} else {
-		creds = conf.Proxy.Auth.Custom
 	}
-	if len(creds) == 0 {
+	if storage == nil || len(pairs) == 0 {
 		return "<no credentials provided in config>"
 	}
 
-	res := make([]string, 0, len(creds))
-	for alias, raw := range creds {
-		pair := objstore.LiteralS3Credentials(raw)
-		id := pair.AccessKeyID
+	res := make([]string, 0, len(pairs))
+	for _, pair := range storage.DisplayCredentials(pairs) {
+		id := pair.AccessKey
 		if id == "" {
 			id = "<hidden>"
 		}
 
 		secret := "<hidden>"
-		if printSecrets && pair.SecretAccessKey != "" {
-			secret = pair.SecretAccessKey
+		if printSecrets && pair.SecretKey != "" {
+			secret = pair.SecretKey
 		}
-		res = append(res, fmt.Sprintf(" - %s: [%s|%s]", alias, id, secret))
+		res = append(res, fmt.Sprintf(" - %s: [%s|%s]", pair.Alias, id, secret))
 	}
 
+	slices.Sort(res)
 	return strings.Join(res, "\n")
 }
 

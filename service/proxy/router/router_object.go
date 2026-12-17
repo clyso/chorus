@@ -30,13 +30,14 @@ import (
 
 func (r *s3Router) putObject(req *http.Request) (resp *http.Response, taskList []tasks.ReplicationTask, storage string, isApiErr bool, err error) {
 	ctx := req.Context()
-	user, bucket, object := xctx.GetUser(ctx), xctx.GetBucket(ctx), xctx.GetObject(ctx)
+	bucket := xctx.GetBucket(ctx)
+	object := xctx.GetObject(ctx)
 
 	storage = xctx.GetRoutingPolicy(ctx)
 	ctx = xctx.SetStorage(ctx, storage)
 	req = req.WithContext(ctx)
 
-	client, err := r.clients.AsS3(ctx, storage, user)
+	client, err := r.client(ctx, storage)
 	if err != nil {
 		return nil, nil, "", false, err
 	}
@@ -79,14 +80,13 @@ func (r *s3Router) putObject(req *http.Request) (resp *http.Response, taskList [
 
 func (r *s3Router) deleteObjects(req *http.Request) (resp *http.Response, taskList []tasks.ReplicationTask, storage string, isApiErr bool, err error) {
 	ctx := req.Context()
-	user := xctx.GetUser(ctx)
 	bucket := xctx.GetBucket(ctx)
 
 	storage = xctx.GetRoutingPolicy(ctx)
 	ctx = xctx.SetStorage(ctx, storage)
 	req = req.WithContext(ctx)
 
-	client, err := r.clients.AsS3(ctx, storage, user)
+	client, err := r.client(ctx, storage)
 	if err != nil {
 		return nil, nil, "", false, err
 	}

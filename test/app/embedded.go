@@ -42,7 +42,6 @@ import (
 	"github.com/clyso/chorus/pkg/util"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/service/proxy"
-	"github.com/clyso/chorus/service/proxy/router"
 	"github.com/clyso/chorus/service/worker"
 )
 
@@ -301,12 +300,11 @@ func WorkerS3Config(main string, storages map[string]s3.Storage) objstore.Config
 func ProxyS3Config(main string, storages map[string]s3.Storage) proxy.Storages {
 	res := proxy.Storages{
 		Main:     main,
-		Storages: map[string]objstore.GenericStorage[*s3.Storage, *router.SwiftStorage]{},
+		Storages: map[string]proxy.Storage{},
 	}
 	for name, stor := range storages {
-		s := stor
-		res.Storages[name] = objstore.GenericStorage[*s3.Storage, *router.SwiftStorage]{
-			S3: &s,
+		res.Storages[name] = proxy.Storage{
+			S3: &proxy.S3Storage{Storage: stor},
 			CommonConfig: objstore.CommonConfig{
 				Type: dom.S3,
 			},
