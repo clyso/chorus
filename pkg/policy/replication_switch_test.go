@@ -1746,9 +1746,9 @@ func Test_ZeroDowntimeSwitch_E2E(t *testing.T) {
 
 			// remove replication
 			if bucketID, ok := replID.AsBucketID(); ok {
-				r.NoError(svc.DeleteBucketReplication(ctx, bucketID))
+				r.NoError(deleteBucketReplication(ctx, svc, bucketID))
 			} else if userID, ok := replID.AsUserID(); ok {
-				r.NoError(svc.DeleteUserReplication(ctx, userID))
+				r.NoError(deleteUserReplication(ctx, svc, userID))
 			} else {
 				t.Fatal("invalid replication ID type")
 			}
@@ -1972,9 +1972,9 @@ func Test_DowntimeSwitch_E2E(t *testing.T) {
 
 			// delete replication
 			if bucketID, ok := replID.AsBucketID(); ok {
-				r.NoError(svc.DeleteBucketReplication(ctx, bucketID))
+				r.NoError(deleteBucketReplication(ctx, svc, bucketID))
 			} else if userID, ok := replID.AsUserID(); ok {
-				r.NoError(svc.DeleteUserReplication(ctx, userID))
+				r.NoError(deleteUserReplication(ctx, svc, userID))
 			}
 
 			replicationPolicyExists(t, svc, replID, false)
@@ -2043,9 +2043,9 @@ func Test_DowntimeSwitch_E2E(t *testing.T) {
 
 			// delete replication
 			if bucketID, ok := replID.AsBucketID(); ok {
-				r.NoError(svc.DeleteBucketReplication(ctx, bucketID))
+				r.NoError(deleteBucketReplication(ctx, svc, bucketID))
 			} else if userID, ok := replID.AsUserID(); ok {
-				r.NoError(svc.DeleteUserReplication(ctx, userID))
+				r.NoError(deleteUserReplication(ctx, svc, userID))
 			}
 
 			replicationPolicyExists(t, svc, replID, false)
@@ -2110,16 +2110,16 @@ func Test_DowntimeSwitch_E2E(t *testing.T) {
 
 			// cleanup
 			if bucketID, ok := backward.AsBucketID(); ok {
-				r.NoError(svc.DeleteBucketReplication(ctx, bucketID))
+				r.NoError(deleteBucketReplication(ctx, svc, bucketID))
 
 			} else if userID, ok := backward.AsUserID(); ok {
-				r.NoError(svc.DeleteUserReplication(ctx, userID))
+				r.NoError(deleteUserReplication(ctx, svc, userID))
 			}
 			// delete replication
 			if bucketID, ok := replID.AsBucketID(); ok {
-				r.NoError(svc.DeleteBucketReplication(ctx, bucketID))
+				r.NoError(deleteBucketReplication(ctx, svc, bucketID))
 			} else if userID, ok := replID.AsUserID(); ok {
-				r.NoError(svc.DeleteUserReplication(ctx, userID))
+				r.NoError(deleteUserReplication(ctx, svc, userID))
 			}
 
 			// routing remains
@@ -2178,9 +2178,9 @@ func Test_DowntimeSwitch_E2E(t *testing.T) {
 
 			// delete replication
 			if bucketID, ok := replID.AsBucketID(); ok {
-				r.NoError(svc.DeleteBucketReplication(ctx, bucketID))
+				r.NoError(deleteBucketReplication(ctx, svc, bucketID))
 			} else if userID, ok := replID.AsUserID(); ok {
-				r.NoError(svc.DeleteUserReplication(ctx, userID))
+				r.NoError(deleteUserReplication(ctx, svc, userID))
 			}
 
 			// check that can recreate switch after deletion

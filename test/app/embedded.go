@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/hibiken/asynq"
 	"github.com/johannesboyne/gofakes3"
@@ -88,6 +89,8 @@ type EmbeddedEnv struct {
 	MpProxyClient  *mclient.Core
 
 	TaskClient *asynq.Client
+	// Redis is nil when tests run against external Redis.
+	Redis *miniredis.Miniredis
 
 	PolicyClient pb.PolicyClient
 	ChorusClient pb.ChorusClient
@@ -160,7 +163,8 @@ func SetupEmbedded(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Con
 
 	workerConf.Worker = &WorkerRetryConf
 
-	redisAddr := testutil.SetupRedisAddr(t)
+	redisAddr, mr := testutil.SetupRedisServer(t)
+	e.Redis = mr
 	proxyConf.Redis.Addresses = []string{redisAddr}
 	workerConf.Redis.Addresses = []string{redisAddr}
 

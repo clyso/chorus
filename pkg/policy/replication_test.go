@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -957,7 +958,7 @@ func Test_DeleteBucketReplicationPolicy(t *testing.T) {
 					qs.Queues[q] = 1
 				}
 			}
-			err := svc.DeleteBucketReplication(ctx, tt.policy)
+			err := deleteBucketReplication(ctx, svc, tt.policy)
 			if tt.wantErr != nil {
 				r.ErrorIs(err, tt.wantErr)
 				return
@@ -1152,7 +1153,7 @@ func Test_DeleteUserReplicationPolicy(t *testing.T) {
 					qs.Queues[q] = 1
 				}
 			}
-			err := svc.DeleteUserReplication(ctx, tt.policy)
+			err := deleteUserReplication(ctx, svc, tt.policy)
 			if tt.wantErr != nil {
 				r.ErrorIs(err, tt.wantErr)
 				return
@@ -1216,7 +1217,7 @@ func Test_ReplicationGeneration(t *testing.T) {
 				return svc.AddUserReplicationPolicy(t.Context(), userPolicy, entity.ReplicationOptions{})
 			},
 			delete: func(svc *policySvc) error {
-				return svc.DeleteUserReplication(t.Context(), userPolicy)
+				return deleteUserReplication(t.Context(), svc, userPolicy)
 			},
 			id:      entity.UniversalFromUserReplication(userPolicy),
 			otherID: entity.UniversalFromBucketReplication(bucketPolicy),
@@ -1227,7 +1228,7 @@ func Test_ReplicationGeneration(t *testing.T) {
 				return svc.AddBucketReplicationPolicy(t.Context(), bucketPolicy, entity.ReplicationOptions{})
 			},
 			delete: func(svc *policySvc) error {
-				return svc.DeleteBucketReplication(t.Context(), bucketPolicy)
+				return deleteBucketReplication(t.Context(), svc, bucketPolicy)
 			},
 			id:      entity.UniversalFromBucketReplication(bucketPolicy),
 			otherID: entity.UniversalFromUserReplication(userPolicy),
@@ -1314,7 +1315,7 @@ func Test_DeleteReplication_ZeroDowntimeSwitchInProgress(t *testing.T) {
 				return err
 			},
 			delete: func(svc *policySvc) error {
-				return svc.DeleteUserReplication(t.Context(), userPolicy)
+				return deleteUserReplication(t.Context(), svc, userPolicy)
 			},
 		},
 		{
@@ -1325,7 +1326,7 @@ func Test_DeleteReplication_ZeroDowntimeSwitchInProgress(t *testing.T) {
 				return err
 			},
 			delete: func(svc *policySvc) error {
-				return svc.DeleteBucketReplication(t.Context(), bucketPolicy)
+				return deleteBucketReplication(t.Context(), svc, bucketPolicy)
 			},
 		},
 	}
@@ -1350,6 +1351,100 @@ func Test_DeleteReplication_ZeroDowntimeSwitchInProgress(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_DeleteReplication_KeepsStatusUntilDeleted(t *testing.T) {
+	userPolicy := entity.UserReplicationPolicy{User: "user", FromStorage: "main", ToStorage: "follower"}
+	bucketPolicy := entity.BucketReplicationPolicy{User: "user", FromStorage: "main", ToStorage: "follower", FromBucket: "bucket", ToBucket: "bucket"}
+	tests := []struct {
+		add               func(svc *policySvc) error
+		delete            func(svc *policySvc) error
+		hasPolicy         func(svc *policySvc) (bool, error)
+		validateOtherKind func(svc *policySvc) error
+		name              string
+		id                entity.UniversalReplicationID
+	}{
+		{
+			name: "user replication",
+			id:   entity.UniversalFromUserReplication(userPolicy),
+			add: func(svc *policySvc) error {
+				_, err := svc.AddUserReplicationPolicy(t.Context(), userPolicy, entity.ReplicationOptions{})
+				return err
+			},
+			delete: func(svc *policySvc) error {
+				return svc.DeleteUserReplication(t.Context(), userPolicy)
+			},
+			hasPolicy: func(svc *policySvc) (bool, error) {
+				return svc.hasUserReplication(t.Context(), userPolicy.User)
+			},
+			validateOtherKind: func(svc *policySvc) error {
+				return svc.ValidateBucketReplicationCreation(t.Context(), bucketPolicy)
+			},
+		},
+		{
+			name: "bucket replication",
+			id:   entity.UniversalFromBucketReplication(bucketPolicy),
+			add: func(svc *policySvc) error {
+				_, err := svc.AddBucketReplicationPolicy(t.Context(), bucketPolicy, entity.ReplicationOptions{})
+				return err
+			},
+			delete: func(svc *policySvc) error {
+				return svc.DeleteBucketReplication(t.Context(), bucketPolicy)
+			},
+			hasPolicy: func(svc *policySvc) (bool, error) {
+				return svc.hasBucketReplication(t.Context(), bucketPolicy.LookupID())
+			},
+			validateOtherKind: func(svc *policySvc) error {
+				return svc.ValidateUserReplicationCreation(t.Context(), userPolicy)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := require.New(t)
+			c := testutil.SetupRedis(t)
+			qs := &tasks.QueueServiceMock{
+				Queues: map[string]int{},
+				Paused: map[string]bool{},
+			}
+			svc := newTestService(t, c, qs, "main", false)
+			r.NoError(tt.add(svc))
+
+			r.NoError(tt.delete(svc))
+			_, err := svc.GetReplicationPolicyInfoExtended(t.Context(), tt.id)
+			r.NoError(err, "replication must stay listed until its status is deleted")
+			hasPolicy, err := tt.hasPolicy(svc)
+			r.NoError(err)
+			r.False(hasPolicy)
+			r.ErrorIs(tt.validateOtherKind(svc), dom.ErrInvalidArg, "replication of other kind must not be created before delete is complete")
+			r.NoError(tt.delete(svc), "delete must be retryable")
+
+			r.NoError(svc.DeleteReplicationStatus(t.Context(), tt.id))
+			_, err = svc.GetReplicationPolicyInfoExtended(t.Context(), tt.id)
+			r.ErrorIs(err, dom.ErrNotFound)
+			r.NoError(tt.validateOtherKind(svc))
+		})
+	}
+}
+
+func Test_DeleteBucketReplication_DestinationReusedAfterStatusDeleted(t *testing.T) {
+	r := require.New(t)
+	c := testutil.SetupRedis(t)
+	qs := &tasks.QueueServiceMock{
+		Queues: map[string]int{},
+		Paused: map[string]bool{},
+	}
+	svc := newTestService(t, c, qs, "main", false)
+	deleted := entity.NewBucketReplicationPolicy("user", "main", "b1", "follower", "b2")
+	reusing := entity.NewBucketReplicationPolicy("user", "main", "b3", "follower", "b2")
+	_, err := svc.AddBucketReplicationPolicy(t.Context(), deleted, entity.ReplicationOptions{})
+	r.NoError(err)
+
+	r.NoError(svc.DeleteBucketReplication(t.Context(), deleted))
+	r.ErrorIs(svc.ValidateBucketReplicationCreation(t.Context(), reusing), dom.ErrInvalidArg, "destination must not be reused before delete is complete")
+
+	r.NoError(svc.DeleteReplicationStatus(t.Context(), entity.UniversalFromBucketReplication(deleted)))
+	r.NoError(svc.ValidateBucketReplicationCreation(t.Context(), reusing))
 }
 
 func Test_ReplicationWithoutProxy(t *testing.T) {
@@ -1387,9 +1482,9 @@ func Test_ReplicationWithoutProxy(t *testing.T) {
 	chained := entity.NewBucketReplicationPolicy("other", "one", "custom", "two", "next")
 	r.ErrorIs(svc.ValidateBucketReplicationCreation(ctx, chained), dom.ErrInvalidArg, "destination bucket cannot be a source")
 
-	r.NoError(svc.DeleteBucketReplication(ctx, bucketPolicy))
-	r.NoError(svc.DeleteUserReplication(ctx, userPolicy))
-	r.NoError(svc.DeleteUserReplication(ctx, entity.NewUserReplicationPolicy("user", "two", "three")))
+	r.NoError(deleteBucketReplication(ctx, svc, bucketPolicy))
+	r.NoError(deleteUserReplication(ctx, svc, userPolicy))
+	r.NoError(deleteUserReplication(ctx, svc, entity.NewUserReplicationPolicy("user", "two", "three")))
 	_, err = svc.bucketReplicationStatusStore.GetOp(ctx, bucketPolicy).Get()
 	r.ErrorIs(err, dom.ErrNotFound, "bucket replication is deleted")
 	_, err = svc.userReplicationStatusStore.GetOp(ctx, userPolicy).Get()
@@ -1425,4 +1520,18 @@ func Test_ReplicationSingleSource(t *testing.T) {
 			r.ErrorContains(err, wantErr)
 		})
 	}
+}
+
+func deleteUserReplication(ctx context.Context, svc *policySvc, policy entity.UserReplicationPolicy) error {
+	if err := svc.DeleteUserReplication(ctx, policy); err != nil {
+		return err
+	}
+	return svc.DeleteReplicationStatus(ctx, entity.UniversalFromUserReplication(policy))
+}
+
+func deleteBucketReplication(ctx context.Context, svc *policySvc, policy entity.BucketReplicationPolicy) error {
+	if err := svc.DeleteBucketReplication(ctx, policy); err != nil {
+		return err
+	}
+	return svc.DeleteReplicationStatus(ctx, entity.UniversalFromBucketReplication(policy))
 }

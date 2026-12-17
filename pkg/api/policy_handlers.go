@@ -142,7 +142,7 @@ func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID e
 		if err == nil {
 			return
 		}
-		cleanupErr := h.policySvc.DeleteUserReplication(ctx, replicationID)
+		cleanupErr := h.deleteReplication(ctx, entity.UniversalFromUserReplication(replicationID))
 		if cleanupErr != nil {
 			zerolog.Ctx(ctx).Err(cleanupErr).Msgf("unable to cleanup user replication policy for user %s", replicationID.User)
 		}
@@ -345,7 +345,7 @@ func (h *policyHandlers) deleteReplication(ctx context.Context, uid entity.Unive
 		}
 	} else if bucketRepl, ok := uid.AsBucketID(); ok {
 		if err := h.policySvc.DeleteBucketReplication(ctx, bucketRepl); err != nil {
-			return fmt.Errorf("%w: unable to delete replication policy", err)
+			return err
 		}
 		if exists && existing.AgentURL != "" {
 			err := h.notificationSvc.DeleteBucketNotification(ctx, bucketRepl.FromStorage, bucketRepl.User, bucketRepl.FromBucket)
@@ -359,7 +359,11 @@ func (h *policyHandlers) deleteReplication(ctx context.Context, uid entity.Unive
 	if !exists {
 		return nil
 	}
-	return h.deleteReplicationMetadata(ctx, uid)
+	// queues are stopped, so canceled tasks cannot write metadata after it is deleted
+	if err := h.deleteReplicationMetadata(ctx, uid); err != nil {
+		return err
+	}
+	return h.policySvc.DeleteReplicationStatus(ctx, uid)
 }
 
 // removeLeftoversOfDeletedReplication must be called only after creation is validated:
@@ -743,7 +747,7 @@ func (h *policyHandlers) createAgentBucketNotification(ctx context.Context, repl
 	// create a topic and bucket notification for agent event source.
 	err := h.notificationSvc.SubscribeToBucketNotifications(ctx, replicationID.FromStorage, replicationID.User, replicationID.FromBucket, agentURL)
 	if err != nil {
-		cleanupErr := h.policySvc.DeleteBucketReplication(context.Background(), replicationID)
+		cleanupErr := h.deleteReplication(context.Background(), entity.UniversalFromBucketReplication(replicationID))
 		if cleanupErr != nil {
 			zerolog.Ctx(ctx).Err(cleanupErr).Msgf("unable to cleanup replication policy for bucket %s", replicationID.FromBucket)
 		}

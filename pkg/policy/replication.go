@@ -20,7 +20,6 @@ import (
 	"fmt"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/rs/zerolog"
 
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
@@ -43,6 +42,7 @@ type ReplicationSvc interface {
 	// user replication policies
 	ValidateUserReplicationCreation(ctx context.Context, policy entity.UserReplicationPolicy) error
 	AddUserReplicationPolicy(ctx context.Context, policy entity.UserReplicationPolicy, opts entity.ReplicationOptions) (int64, error)
+	// DeleteUserReplication removes the policy and queues but keeps the status: call DeleteReplicationStatus after.
 	DeleteUserReplication(ctx context.Context, policy entity.UserReplicationPolicy) error
 	ListUserReplicationsInfo(ctx context.Context) (map[entity.UserReplicationPolicy]entity.ReplicationStatusExtended, error)
 	IsUserReplicationExists(ctx context.Context, user string) (bool, error)
@@ -51,7 +51,10 @@ type ReplicationSvc interface {
 	ValidateBucketReplicationCreation(ctx context.Context, policy entity.BucketReplicationPolicy) error
 	AddBucketReplicationPolicy(ctx context.Context, id entity.BucketReplicationPolicy, opts entity.ReplicationOptions) (int64, error)
 	ListBucketReplicationsInfo(ctx context.Context, user string) (map[entity.BucketReplicationPolicy]entity.ReplicationStatusExtended, error)
+	// DeleteBucketReplication removes the policy and queues but keeps the status: call DeleteReplicationStatus after.
 	DeleteBucketReplication(ctx context.Context, id entity.BucketReplicationPolicy) error
+	// DeleteReplicationStatus completes the delete; until then the status keeps the replication listed so delete can be retried.
+	DeleteReplicationStatus(ctx context.Context, id entity.UniversalReplicationID) error
 }
 
 var _ ReplicationSvc = (*policySvc)(nil)
@@ -279,6 +282,16 @@ func (r *policySvc) ValidateUserReplicationCreation(ctx context.Context, policy 
 	if bucketPolicyExists {
 		return fmt.Errorf("%w: unable to create user replication when there are existing bucket replications", dom.ErrInvalidArg)
 	}
+	// status outlives the policy until delete completes; a retried delete would wipe the new replication's metadata
+	bucketStatuses, err := r.bucketReplicationStatusStore.List(ctx, policy.User)
+	if err != nil && !errors.Is(err, dom.ErrNotFound) {
+		return fmt.Errorf("unable to list bucket replications: %w", err)
+	}
+	for id, status := range bucketStatuses {
+		if !status.IsArchived {
+			return fmt.Errorf("%w: unable to create user replication: delete of bucket %s replication is not complete, retry it", dom.ErrInvalidArg, id.FromBucket)
+		}
+	}
 	if !r.disableProxy {
 		// bucket routing overrides user routing: writes to bucket routed elsewhere would bypass replication
 		bucketRoutings, err := r.bucketRoutingStore.ListRoutesOp(ctx, policy.User).Get()
@@ -363,19 +376,33 @@ func (r *policySvc) DeleteUserReplication(ctx context.Context, policy entity.Use
 	tx := r.userReplicationPolicyStore.TxExecutor()
 	// 1. delete replication policy
 	_ = r.userReplicationPolicyStore.WithExecutor(tx).RemoveOp(ctx, policy)
-	// 2. delete replication status
-	_ = r.userReplicationStatusStore.WithExecutor(tx).DeleteOp(ctx, policy)
 	// we do NOT delete user-level routing.
 	// user may be deleting replication after successful switch.
 	// or in case if routing was set manually.
-	// 3. start new replication generation to drop already created tasks
+	// 2. start new replication generation to drop already created tasks
 	_ = r.replicationGenerationStore.WithExecutor(tx).IncrementOp(ctx, uid)
 
 	if err := tx.Exec(ctx); err != nil {
 		return fmt.Errorf("unable to execute transaction: %w", err)
 	}
 	if err := tasks.StopAndPurgeReplicationQueues(ctx, r.queueSvc, uid); err != nil {
-		zerolog.Ctx(ctx).Warn().Err(err).Msg("unable to remove queues of deleted replication, retry delete to remove them")
+		return fmt.Errorf("unable to delete replication queues, retry delete: %w", err)
+	}
+	return nil
+}
+
+func (r *policySvc) DeleteReplicationStatus(ctx context.Context, id entity.UniversalReplicationID) error {
+	if err := id.Validate(); err != nil {
+		return fmt.Errorf("delete replication status: unable to validate replication id: %w", err)
+	}
+	tx := r.bucketReplicationStatusStore.TxExecutor()
+	if bucketPolicy, ok := id.AsBucketID(); ok {
+		_ = r.bucketReplicationStatusStore.WithExecutor(tx).DeleteOp(ctx, bucketPolicy)
+	} else if userPolicy, ok := id.AsUserID(); ok {
+		_ = r.userReplicationStatusStore.WithExecutor(tx).DeleteOp(ctx, userPolicy)
+	}
+	if err := tx.Exec(ctx); err != nil {
+		return fmt.Errorf("unable to delete replication status: %w", err)
 	}
 	return nil
 }
@@ -422,6 +449,16 @@ func (r *policySvc) ValidateBucketReplicationCreation(ctx context.Context, polic
 	if userReplicationExists {
 		return fmt.Errorf("%w: unable to create bucket replication when there are existing user replications", dom.ErrInvalidArg)
 	}
+	// status outlives the policy until delete completes; a retried delete would wipe the new replication's metadata
+	userStatuses, err := r.userReplicationStatusStore.List(ctx)
+	if err != nil && !errors.Is(err, dom.ErrNotFound) {
+		return fmt.Errorf("unable to list user replications: %w", err)
+	}
+	for id, status := range userStatuses {
+		if id.User == policy.User && !status.IsArchived {
+			return fmt.Errorf("%w: unable to create bucket replication: delete of user replication to %s is not complete, retry it", dom.ErrInvalidArg, id.ToStorage)
+		}
+	}
 
 	// check if replication switch already exists
 	userSwitch, err := r.bucketReplicationSwitchStore.Get(ctx, policy.LookupID())
@@ -442,6 +479,16 @@ func (r *policySvc) ValidateBucketReplicationCreation(ctx context.Context, polic
 	}
 	if inUse {
 		return fmt.Errorf("%w: cannot use bucket %s as destination because it is already used in another replication", dom.ErrInvalidArg, policy.ToBucket)
+	}
+	// status outlives the policy until delete completes; a retried delete would unblock this destination
+	bucketStatuses, err := r.bucketReplicationStatusStore.List(ctx, policy.User)
+	if err != nil && !errors.Is(err, dom.ErrNotFound) {
+		return fmt.Errorf("unable to list bucket replications: %w", err)
+	}
+	for id, status := range bucketStatuses {
+		if !status.IsArchived && id.Destination() == policy.Destination() {
+			return fmt.Errorf("%w: cannot use bucket %s as destination: delete of bucket %s replication is not complete, retry it", dom.ErrInvalidArg, policy.ToBucket, id.FromBucket)
+		}
 	}
 	reverse := entity.NewBucketReplicationPolicy(policy.User, policy.ToStorage, policy.ToBucket, policy.FromStorage, policy.FromBucket)
 	sourceIsDestination, err := r.bucketReplicationPolicyStore.IsDestinationInUse(ctx, reverse)
@@ -515,21 +562,19 @@ func (r *policySvc) DeleteBucketReplication(ctx context.Context, policy entity.B
 	tx := r.bucketReplicationPolicyStore.TxExecutor()
 	// 1. delete replication policy
 	_ = r.bucketReplicationPolicyStore.WithExecutor(tx).RemoveOp(ctx, policy)
-	// 2. delete replication status
-	_ = r.bucketReplicationStatusStore.WithExecutor(tx).DeleteOp(ctx, policy)
-	// 3. unbock routing for custom destination bucket
+	// 2. unblock routing for custom destination bucket
 	// also without proxy: replication may have been created with proxy, no-op otherwise
 	if policy.ToBucket != policy.FromBucket {
 		_ = r.bucketRoutingStore.WithExecutor(tx).UnblockOp(ctx, entity.NewBucketRoutingPolicyID(policy.User, policy.ToBucket))
 	}
-	// 4. start new replication generation to drop already created tasks
+	// 3. start new replication generation to drop already created tasks
 	_ = r.replicationGenerationStore.WithExecutor(tx).IncrementOp(ctx, uid)
 
 	if err := tx.Exec(ctx); err != nil {
 		return fmt.Errorf("unable to execute transaction: %w", err)
 	}
 	if err := tasks.StopAndPurgeReplicationQueues(ctx, r.queueSvc, uid); err != nil {
-		zerolog.Ctx(ctx).Warn().Err(err).Msg("unable to remove queues of deleted replication, retry delete to remove them")
+		return fmt.Errorf("unable to delete replication queues, retry delete: %w", err)
 	}
 	return nil
 }
