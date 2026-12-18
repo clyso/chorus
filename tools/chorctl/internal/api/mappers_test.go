@@ -126,3 +126,30 @@ func TestReplOptions_CoverAllOptionalBoolFields(t *testing.T) {
 	}
 	r.Equal(want, got, "ReplOptions must list all optional bool fields of ReplicationOpts in proto field order")
 }
+
+func TestToProgress(t *testing.T) {
+	tests := []struct {
+		name string
+		in   *pb.Replication
+		want float64
+	}{
+		{name: "empty and init not done", in: &pb.Replication{}, want: 0},
+		{name: "empty and init done", in: &pb.Replication{IsInitDone: true}, want: 1},
+		{name: "half done", in: &pb.Replication{InitObjListed: 4, InitObjDone: 2}, want: 0.5},
+		{name: "all counted done and init done", in: &pb.Replication{InitObjListed: 4, InitObjDone: 4, IsInitDone: true}, want: 1},
+		{name: "all counted done but init not done", in: &pb.Replication{InitObjListed: 4, InitObjDone: 4}, want: 0.99},
+		{name: "events pending after init done", in: &pb.Replication{InitObjListed: 2, InitObjDone: 2, Events: 2, EventsDone: 1, IsInitDone: true}, want: 0.75},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := require.New(t)
+			r.Equal(tt.want, ToProgress(tt.in))
+		})
+	}
+}
+
+func TestReplRow_NotDoneUntilInitDone(t *testing.T) {
+	r := require.New(t)
+	row := ReplRow(&pb.Replication{Id: &pb.ReplicationID{User: "u", FromStorage: "a", ToStorage: "b"}, InitObjListed: 6000, InitObjDone: 6000})
+	r.Contains(row, "[######### ]  99.0 %", "restarted replication with old counters is not shown as done")
+}
