@@ -32,7 +32,14 @@ var histories = map[string]string{
 	"history/a-b":            "ppp",
 	"history/ab":             "ppp",
 	"history/delete-markers": "pdpdp",
+	multipartHistory:         "pp",
 }
+
+// minio-go uploads objects over 16 MiB in parts.
+const (
+	multipartHistory = "history/multipart"
+	multipartSize    = 17 << 20
+)
 
 type objectVersion struct {
 	id           string
@@ -54,6 +61,9 @@ func fillHistories(t *testing.T, client *minio.Client, bucket string) {
 			}
 
 			data := fmt.Appendf(nil, "%s version %d", name, i)
+			if name == multipartHistory {
+				data = bytes.Repeat(data, multipartSize/len(data)+1)
+			}
 			_, err := client.PutObject(ctx, bucket, name, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{})
 			r.NoError(err, "writing version %d for %q", i, name)
 		}
