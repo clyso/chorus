@@ -51,16 +51,16 @@ func NewBucketLockID(storage string, bucket string) BucketLockID {
 }
 
 type VersionedObjectID struct {
-	Storage string
-	Bucket  string
-	Name    string
+	ReplicationID UniversalReplicationID
+	Bucket        string
+	Name          string
 }
 
-func NewVersionedObjectID(storage string, bucket string, name string) VersionedObjectID {
+func NewVersionedObjectID(replicationID UniversalReplicationID, bucket string, name string) VersionedObjectID {
 	return VersionedObjectID{
-		Storage: storage,
-		Bucket:  bucket,
-		Name:    name,
+		ReplicationID: replicationID,
+		Bucket:        bucket,
+		Name:          name,
 	}
 }
 

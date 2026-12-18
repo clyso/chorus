@@ -160,15 +160,21 @@ type ObjectVersionInfoStore struct {
 }
 
 func TokensToObjectVersionIDConverter(tokens []string) (entity.VersionedObjectID, error) {
-	return entity.VersionedObjectID{
-		Storage: tokens[0],
-		Bucket:  tokens[1],
-		Name:    tokens[2],
-	}, nil
+	replicationID, err := entity.UniversalIDFromString(tokens[0])
+	if err != nil {
+		return entity.VersionedObjectID{}, err
+	}
+
+	return entity.NewVersionedObjectID(replicationID, tokens[1], tokens[2]), nil
 }
 
 func ObjectVersionIDToTokensConverter(id entity.VersionedObjectID) ([]string, error) {
-	return []string{id.Storage, id.Bucket, id.Name}, nil
+	replicationID, err := UniversalReplicationIDToStringConverter(id.ReplicationID)
+	if err != nil {
+		return nil, err
+	}
+
+	return []string{replicationID, id.Bucket, id.Name}, nil
 }
 
 func ObjectVersionInfoToStringConverter(value entity.ObjectVersionInfo) (string, error) {
