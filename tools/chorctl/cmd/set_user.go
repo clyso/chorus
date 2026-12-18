@@ -50,7 +50,7 @@ For S3 storage type:
   chorctl set-user --storage main --user admin --type s3 --access-key AKID --secret-key SECRET
 
 For an S3 caller using the admin replication policy
-  chorctl set-user --storage main --user admin --alias laptop --type s3 --access-key AKID --secret-key SECRET
+  chorctl set-user --storage main --user admin --alias replication --type s3 --access-key AKID --secret-key SECRET
 
 For Swift storage type:
   chorctl set-user --storage main --user admin --type swift --swift-username user --swift-password pass --swift-domain default --swift-tenant tenant`,

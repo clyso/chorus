@@ -69,7 +69,7 @@ storage:
     #   defaultRegion: "us-east-1"
     #   # Group Proxy signing credentials under one policy owner.
     #   credentialAliases:
-    #     user1: [laptop, ci]
+    #     replication: [user1]
     #   healthCheckInterval: 10s
     #   httpTimeout: 1m
     #   rateLimit:
@@ -116,10 +116,7 @@ existingCredentialsSecret: ""
 proxyCredentials:
   storages: {}
     # main:
-    #   laptop:
-    #     accessKeyID: "..."
-    #     secretAccessKey: "..."
-    #   ci:
+    #   user1:
     #     accessKeyID: "..."
     #     secretAccessKey: "..."
 
