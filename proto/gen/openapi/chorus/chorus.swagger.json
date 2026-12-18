@@ -476,7 +476,7 @@
     },
     "/replication/options": {
       "put": {
-        "summary": "Replaces all options of an existing replication.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is archived.",
+        "summary": "Replaces all options of an existing replication, also those not set in\nopts. To change only some options, read the current ones with\nGetReplication and send them with your changes.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is archived.",
         "operationId": "Policy_UpdateReplicationOptions",
         "responses": {
           "200": {

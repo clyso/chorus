@@ -24,6 +24,7 @@ import (
 
 	"github.com/minio/minio-go/v7"
 
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/s3client"
 )
 
@@ -59,6 +60,9 @@ func (s *s3CommonClient) ListBuckets(ctx context.Context) ([]string, error) {
 
 func (s *s3CommonClient) IsBucketVersioned(ctx context.Context, bucket string) (bool, error) {
 	versioningConfig, err := s.client.S3().GetBucketVersioning(ctx, bucket)
+	if minioErr := (minio.ErrorResponse{}); errors.As(err, &minioErr) && minioErr.Code == minio.NoSuchBucket {
+		return false, fmt.Errorf("%w: bucket %q not found", dom.ErrNotFound, bucket)
+	}
 	if err != nil {
 		return false, fmt.Errorf("unable to get storage versioning config: %w", err)
 	}

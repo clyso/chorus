@@ -23,6 +23,8 @@ import (
 	"sort"
 	"time"
 
+	"github.com/aws/smithy-go"
+	"github.com/minio/minio-go/v7"
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
@@ -36,6 +38,7 @@ import (
 	"github.com/clyso/chorus/pkg/notifications"
 	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/policy"
+	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/tasks"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
@@ -216,6 +219,11 @@ func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID
 	fromClient, err := h.clients.AsCommon(ctx, replicationID.FromStorage, replicationID.User)
 	if err != nil {
 		return err
+	}
+	if storageType == dom.S3 {
+		if err := s3.ValidateBucketName(replicationID.FromBucket); err != nil {
+			return err
+		}
 	}
 	// check if bucket exists in source
 	ok, err := fromClient.BucketExists(ctx, replicationID.FromBucket)
@@ -825,9 +833,34 @@ func (h *policyHandlers) createAgentBucketNotification(ctx context.Context, repl
 		if cleanupErr != nil {
 			zerolog.Ctx(ctx).Err(cleanupErr).Msgf("unable to cleanup replication policy for bucket %s", replicationID.FromBucket)
 		}
-		return err
+		code := storageErrorCode(err)
+		if code == "" {
+			return err
+		}
+		zerolog.Ctx(ctx).Err(err).Msg("storage rejected bucket notification setup")
+		return fmt.Errorf("%w: unable to set up bucket notifications for bucket %q on storage %q: the storage returned error code %s: check that it supports SNS topics and bucket notifications and that the user may use them",
+			dom.ErrInvalidArg, replicationID.FromBucket, replicationID.FromStorage, code)
 	}
 	return nil
+}
+
+// storageErrorCode returns the code of a 4xx storage error response, "" for any other error.
+func storageErrorCode(err error) string {
+	// aws-sdk-go-v2 wraps *smithyhttp.ResponseError in its own type that also has HTTPStatusCode
+	var respErr interface{ HTTPStatusCode() int }
+	var apiErr smithy.APIError
+	if errors.As(err, &respErr) && errors.As(err, &apiErr) && isClientErrorStatus(respErr.HTTPStatusCode()) {
+		return apiErr.ErrorCode()
+	}
+	var minioErr minio.ErrorResponse
+	if errors.As(err, &minioErr) && isClientErrorStatus(minioErr.StatusCode) {
+		return minioErr.Code
+	}
+	return ""
+}
+
+func isClientErrorStatus(status int) bool {
+	return status >= 400 && status < 500
 }
 
 func (h *policyHandlers) inUserLock(ctx context.Context, user string, fn func() error) error {

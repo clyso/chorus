@@ -26,6 +26,8 @@ import (
 	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/containers"
 	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/objects"
 	"github.com/gophercloud/gophercloud/v2/pagination"
+
+	"github.com/clyso/chorus/pkg/dom"
 )
 
 // https://docs.openstack.org/swift/latest/middleware.html#module-swift.common.middleware.versioned_writes.object_versioning
@@ -75,6 +77,9 @@ func (s *swiftCommonClient) ListBuckets(ctx context.Context) ([]string, error) {
 
 func (s *swiftCommonClient) IsBucketVersioned(ctx context.Context, bucket string) (bool, error) {
 	getResult, err := containers.Get(ctx, s.client, bucket, containers.GetOpts{}).Extract()
+	if gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
+		return false, fmt.Errorf("%w: bucket %q not found", dom.ErrNotFound, bucket)
+	}
 	if err != nil {
 		return false, fmt.Errorf("unable to get container: %w", err)
 	}

@@ -72,6 +72,9 @@ func (r *policySvc) PauseReplication(ctx context.Context, id entity.UniversalRep
 	if err := id.Validate(); err != nil {
 		return fmt.Errorf("pause replication: unable to validate replication status id: %w", err)
 	}
+	if _, err := r.getReplicationStatus(ctx, id); err != nil {
+		return err
+	}
 	for _, queue := range tasks.AllReplicationQueues(id) {
 		err := r.queueSvc.Pause(ctx, queue)
 		if err != nil {
@@ -89,6 +92,9 @@ func (r *policySvc) PauseReplication(ctx context.Context, id entity.UniversalRep
 func (r *policySvc) ResumeReplication(ctx context.Context, id entity.UniversalReplicationID) error {
 	if err := id.Validate(); err != nil {
 		return fmt.Errorf("resume replication: unable to validate replication status id: %w", err)
+	}
+	if _, err := r.getReplicationStatus(ctx, id); err != nil {
+		return err
 	}
 	for _, queue := range tasks.AllReplicationQueues(id) {
 		err := r.queueSvc.Resume(ctx, queue)

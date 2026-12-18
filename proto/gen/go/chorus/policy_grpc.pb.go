@@ -76,7 +76,9 @@ type PolicyClient interface {
 	RestartReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Deletes given replication
 	DeleteReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// Replaces all options of an existing replication.
+	// Replaces all options of an existing replication, also those not set in
+	// opts. To change only some options, read the current ones with
+	// GetReplication and send them with your changes.
 	// Errors:
 	//   - NOT_FOUND: the replication does not exist.
 	//   - INVALID_ARGUMENT: the replication is archived.
@@ -397,7 +399,9 @@ type PolicyServer interface {
 	RestartReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
 	// Deletes given replication
 	DeleteReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
-	// Replaces all options of an existing replication.
+	// Replaces all options of an existing replication, also those not set in
+	// opts. To change only some options, read the current ones with
+	// GetReplication and send them with your changes.
 	// Errors:
 	//   - NOT_FOUND: the replication does not exist.
 	//   - INVALID_ARGUMENT: the replication is archived.

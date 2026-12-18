@@ -63,7 +63,7 @@ func (r *UniversalReplicationID) Validate() error {
 	if ok {
 		return userID.Validate()
 	}
-	return fmt.Errorf("%w: unknown replication ID: %#v", dom.ErrInvalidArg, *r)
+	return fmt.Errorf("%w: from bucket is required when to bucket is set", dom.ErrInvalidArg)
 }
 
 func (r *UniversalReplicationID) FromStorage() string {

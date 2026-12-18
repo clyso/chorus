@@ -300,7 +300,8 @@ func checkCredentialWriteRestrictions(t *testing.T, service CredsService, pair s
 	r := require.New(t)
 	ctx := t.Context()
 
-	r.ErrorIs(service.HasUser(unknownStorage, validUser), dom.ErrNotFound)
+	r.EqualError(service.HasUser(unknownStorage, validUser), fmt.Sprintf("NotFound: unknown storage %q", unknownStorage))
+	r.EqualError(service.HasUser(s3Stor, "unknownuser"), fmt.Sprintf("NotFound: unknown user %q for storage %q", "unknownuser", s3Stor))
 	r.ErrorIs(service.SetS3Credentials(ctx, unknownStorage, dynamicAlias, pair), dom.ErrInvalidArg)
 	r.ErrorIs(service.SetSwiftCredentials(ctx, unknownStorage, dynamicAlias, account), dom.ErrInvalidArg)
 
