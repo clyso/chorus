@@ -1535,3 +1535,103 @@ func deleteBucketReplication(ctx context.Context, svc *policySvc, policy entity.
 	}
 	return svc.DeleteReplicationStatus(ctx, entity.UniversalFromBucketReplication(policy))
 }
+
+func Test_IncrementReplicationFailed(t *testing.T) {
+	userPolicy := entity.UserReplicationPolicy{User: "user", FromStorage: "main", ToStorage: "follower"}
+	bucketPolicy := entity.BucketReplicationPolicy{User: "user", FromStorage: "main", ToStorage: "follower", FromBucket: "bucket", ToBucket: "bucket"}
+	tests := []struct {
+		add  func(svc *policySvc) error
+		name string
+		id   entity.UniversalReplicationID
+	}{
+		{
+			name: "user replication",
+			id:   entity.UniversalFromUserReplication(userPolicy),
+			add: func(svc *policySvc) error {
+				_, err := svc.AddUserReplicationPolicy(t.Context(), userPolicy, entity.ReplicationOptions{})
+				return err
+			},
+		},
+		{
+			name: "bucket replication",
+			id:   entity.UniversalFromBucketReplication(bucketPolicy),
+			add: func(svc *policySvc) error {
+				_, err := svc.AddBucketReplicationPolicy(t.Context(), bucketPolicy, entity.ReplicationOptions{})
+				return err
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := require.New(t)
+			ctx := t.Context()
+			c := testutil.SetupRedis(t)
+			qs := &tasks.QueueServiceMock{
+				Queues: map[string]int{},
+				Paused: map[string]bool{},
+			}
+			svc := newTestService(t, c, qs, "main", false)
+
+			r.ErrorIs(svc.IncrementReplicationFailed(ctx, tt.id, tasks.QueueEventsPrefix), dom.ErrNotFound)
+			keys, err := c.Keys(ctx, "p:repl_status_*").Result()
+			r.NoError(err)
+			r.Empty(keys, "status of missing replication must not be created")
+
+			r.NoError(tt.add(svc))
+			r.NoError(svc.IncrementReplicationFailed(ctx, tt.id, tasks.QueueMigrateListObjectsPrefix))
+			for range 2 {
+				r.NoError(svc.IncrementReplicationFailed(ctx, tt.id, tasks.QueueMigrateCopyObjectPrefix))
+			}
+			for range 3 {
+				r.NoError(svc.IncrementReplicationFailed(ctx, tt.id, tasks.QueueEventsPrefix))
+			}
+			r.ErrorIs(svc.IncrementReplicationFailed(ctx, tt.id, tasks.QueueAPI), dom.ErrInvalidArg)
+
+			info, err := svc.GetReplicationPolicyInfoExtended(ctx, tt.id)
+			r.NoError(err)
+			r.EqualValues(1, info.InitListFailed)
+			r.EqualValues(2, info.InitObjFailed)
+			r.EqualValues(3, info.EventsFailed)
+
+			r.NoError(svc.DeleteReplicationStatus(ctx, tt.id))
+			r.ErrorIs(svc.IncrementReplicationFailed(ctx, tt.id, tasks.QueueEventsPrefix), dom.ErrNotFound)
+			_, err = svc.GetReplicationPolicyInfoExtended(ctx, tt.id)
+			r.ErrorIs(err, dom.ErrNotFound, "deleted status must not be recreated")
+		})
+	}
+}
+
+func Test_IncrementReplicationFailed_OtherReplicationsUnchanged(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	c := testutil.SetupRedis(t)
+	svc := newTestService(t, c, &tasks.QueueServiceMock{Queues: map[string]int{}, Paused: map[string]bool{}}, "main", false)
+
+	userPolicy := entity.UserReplicationPolicy{User: "user", FromStorage: "main", ToStorage: "follower"}
+	otherUserPolicy := entity.UserReplicationPolicy{User: "other", FromStorage: "main", ToStorage: "follower"}
+	bucketPolicy := entity.BucketReplicationPolicy{User: "bucket-user", FromStorage: "main", ToStorage: "f2", FromBucket: "bucket", ToBucket: "bucket"}
+	otherBucketPolicy := entity.BucketReplicationPolicy{User: "bucket-user", FromStorage: "main", ToStorage: "f2", FromBucket: "other", ToBucket: "other"}
+	for _, p := range []entity.UserReplicationPolicy{userPolicy, otherUserPolicy} {
+		_, err := svc.AddUserReplicationPolicy(ctx, p, entity.ReplicationOptions{})
+		r.NoError(err)
+	}
+	for _, p := range []entity.BucketReplicationPolicy{bucketPolicy, otherBucketPolicy} {
+		_, err := svc.AddBucketReplicationPolicy(ctx, p, entity.ReplicationOptions{})
+		r.NoError(err)
+	}
+	failing := entity.UniversalFromBucketReplication(bucketPolicy)
+	r.NoError(svc.IncrementReplicationFailed(ctx, failing, tasks.QueueMigrateCopyObjectPrefix))
+
+	for _, id := range []entity.UniversalReplicationID{
+		entity.UniversalFromUserReplication(userPolicy),
+		entity.UniversalFromUserReplication(otherUserPolicy),
+		entity.UniversalFromBucketReplication(otherBucketPolicy),
+	} {
+		info, err := svc.GetReplicationPolicyInfoExtended(ctx, id)
+		r.NoError(err)
+		r.Zero(info.InitObjFailed+info.InitListFailed+info.EventsFailed, "failure of %s must not be counted for %s", failing.AsString(), id.AsString())
+	}
+	info, err := svc.GetReplicationPolicyInfoExtended(ctx, failing)
+	r.NoError(err)
+	r.EqualValues(1, info.InitObjFailed)
+}

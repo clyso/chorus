@@ -17,6 +17,7 @@ package tasks
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/hibiken/asynq"
@@ -27,33 +28,66 @@ import (
 )
 
 // ReplicationMiddleware drops tasks of deleted replications and puts the options of the task's replication into ctx.
+// A task that fails its last attempt is dropped instead of archived and counted with countDropped.
 // It recognizes replication tasks by queue, not by task type:
 // diff fix reuses replication task types with IDs that are not replication policies.
-func ReplicationMiddleware(generationAndStatus func(ctx context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error)) asynq.MiddlewareFunc {
+func ReplicationMiddleware(
+	generationAndStatus func(ctx context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error),
+	countDropped func(ctx context.Context, id entity.UniversalReplicationID, queue Queue) error,
+) asynq.MiddlewareFunc {
 	return func(next asynq.Handler) asynq.Handler {
 		return asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
-			queue, _ := asynq.GetQueueName(ctx)
-			if !isReplicationQueue(queue) {
+			queueName, _ := asynq.GetQueueName(ctx)
+			queue, ok := replicationQueuePrefix(queueName)
+			if !ok {
 				return next.ProcessTask(ctx, t)
 			}
 			var task replicationID
 			if err := json.Unmarshal(t.Payload(), &task); err != nil {
-				return fmt.Errorf("unable to unmarshal replication task payload: %w: %w", err, asynq.SkipRetry)
+				return fmt.Errorf("unable to unmarshal replication task payload: %w: %w", err, asynq.RevokeTask)
 			}
-			generation, status, err := generationAndStatus(ctx, task.ID)
-			if err != nil {
-				return fmt.Errorf("unable to get replication generation and status: %w", err)
+			err := processReplicationTask(ctx, t, task, generationAndStatus, next)
+			if err == nil || !isLastAttempt(ctx, err) {
+				return err
 			}
-			if task.Generation != generation {
-				zerolog.Ctx(ctx).Debug().
-					Int64("task_generation", task.Generation).
-					Int64("replication_generation", generation).
-					Msg("drop task of deleted replication")
-				return nil
+			if ctx.Err() != nil {
+				// asynq handles a cancelled or timed out task without its result: it retries or archives it
+				return err
 			}
-			return next.ProcessTask(withFeatures(ctx, status), t)
+			if countErr := countDropped(ctx, task.ID, queue); countErr != nil {
+				zerolog.Ctx(ctx).Warn().Err(countErr).Msg("unable to count dropped task")
+			}
+			return fmt.Errorf("%w: %w", err, asynq.RevokeTask)
 		})
 	}
+}
+
+func processReplicationTask(ctx context.Context, t *asynq.Task, task replicationID,
+	generationAndStatus func(ctx context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error),
+	next asynq.Handler,
+) error {
+	generation, status, err := generationAndStatus(ctx, task.ID)
+	if err != nil {
+		return fmt.Errorf("unable to get replication generation and status: %w", err)
+	}
+	if task.Generation != generation {
+		zerolog.Ctx(ctx).Debug().
+			Int64("task_generation", task.Generation).
+			Int64("replication_generation", generation).
+			Msg("drop task of deleted replication")
+		return nil
+	}
+	return next.ProcessTask(withFeatures(ctx, status), t)
+}
+
+// isLastAttempt tells whether asynq would archive the task after it returned err.
+func isLastAttempt(ctx context.Context, err error) bool {
+	if errors.Is(err, asynq.SkipRetry) {
+		return true
+	}
+	retried, _ := asynq.GetRetryCount(ctx)
+	maxRetry, _ := asynq.GetMaxRetry(ctx)
+	return retried >= maxRetry
 }
 
 func withFeatures(ctx context.Context, status entity.ReplicationStatus) context.Context {

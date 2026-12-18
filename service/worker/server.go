@@ -170,13 +170,17 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 				taskID, _ := asynq.GetTaskID(ctx)
 				queue, _ := asynq.GetQueueName(ctx)
 				taskLogger := zerolog.Ctx(ctx).With().Str("task_type", task.Type()).Str("task_id", taskID).Str("task_queue", queue).Int("task_max_retry", maxRetry).Int("task_retried", retried).Logger()
+				// payload as a string: a task is also dropped or archived for a payload that is not valid JSON
+				if errors.Is(err, asynq.RevokeTask) {
+					taskLogger.Error().Str("task_payload", string(task.Payload())).Err(err).Msg("process task failed. task dropped")
+					return
+				}
 				if errors.Is(err, asynq.SkipRetry) {
-					// payload as a string: SkipRetry is also returned for a payload that is not valid JSON
 					taskLogger.Error().Str("task_payload", string(task.Payload())).Err(err).Msg("process task failed with a non-retryable error. task archived")
 					return
 				}
 				if retried >= maxRetry {
-					taskLogger.Error().RawJSON("task_payload", task.Payload()).Err(err).Msg("process task failed. task will be dropped")
+					taskLogger.Error().RawJSON("task_payload", task.Payload()).Err(err).Msg("process task failed. task archived")
 					return
 				}
 				var rlErr *dom.ErrRateLimitExceeded
@@ -204,7 +208,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	if conf.Metrics.Enabled {
 		mux.Use(metrics.WorkerMiddleware())
 	}
-	mux.Use(tasks.ReplicationMiddleware(policySvc.GetReplicationGenerationAndStatus))
+	mux.Use(tasks.ReplicationMiddleware(policySvc.GetReplicationGenerationAndStatus, policySvc.IncrementReplicationFailed))
 	// common workers
 	switchWorker := handler.NewSwitchSvc(conf.Worker, policySvc, clientRegistry, replicationStatusLocker)
 	mux.HandleFunc(tasks.TypeApiZeroDowntimeSwitch, switchWorker.HandleZeroDowntimeReplicationSwitch)

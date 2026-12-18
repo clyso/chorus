@@ -67,13 +67,13 @@ func replicationQueueName(queuePrefix Queue, id entity.UniversalReplicationID) s
 	return fmt.Sprintf("%s:%s", queuePrefix, id.AsString())
 }
 
-func isReplicationQueue(queue string) bool {
+func replicationQueuePrefix(queue string) (Queue, bool) {
 	for _, prefix := range replicationQueuePrefixes {
 		if strings.HasPrefix(queue, string(prefix)+":") {
-			return true
+			return prefix, true
 		}
 	}
-	return false
+	return "", false
 }
 
 func InitMigrationListQueue(id entity.UniversalReplicationID) string {

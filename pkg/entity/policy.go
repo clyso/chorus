@@ -121,6 +121,11 @@ type ReplicationStatus struct {
 	DisableProxy bool   `redis:"disable_proxy,omitempty"`
 
 	IsArchived bool `redis:"archived"`
+
+	// Tasks dropped after their last failed attempt, per replication queue.
+	InitListFailed int64 `redis:"init_list_failed"`
+	InitObjFailed  int64 `redis:"init_obj_failed"`
+	EventsFailed   int64 `redis:"events_failed"`
 }
 
 func StatusFromOptions(opts ReplicationOptions) ReplicationStatus {
@@ -167,7 +172,7 @@ func (r *ReplicationStatusExtended) Latency() time.Duration {
 type QueueStats struct {
 	// Number of tasks left. Includes, new, in_progress, and retried tasks.
 	Unprocessed int
-	// Total number of successfully processed tasks.
+	// Total number of processed tasks, including the ones dropped after their last failed attempt.
 	Done int
 	// Age of the oldest pending task in the queue.
 	Latency time.Duration

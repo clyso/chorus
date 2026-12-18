@@ -27,14 +27,16 @@ import (
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/require"
 
+	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/s3"
+	"github.com/clyso/chorus/pkg/tasks"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/test/app"
 	"github.com/clyso/chorus/test/env"
 )
 
 // Test_e2e_migration_rejected_object checks that an object the destination
-// rejects for good is not retried: its task is archived after the first attempt,
+// rejects for good is not retried: its task is dropped and counted after the first attempt,
 // while the rest of the bucket is migrated.
 func Test_e2e_migration_rejected_object(t *testing.T) {
 	r := require.New(t)
@@ -80,26 +82,21 @@ func Test_e2e_migration_rejected_object(t *testing.T) {
 	_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: replID})
 	r.NoError(err)
 
+	var repl *pb.Replication
+	r.Eventually(func() bool {
+		repl, err = e.PolicyClient.GetReplication(ctx, replID)
+		return err == nil && repl.IsInitDone
+	}, e.WaitLong, e.RetryLong, "initial replication did not finish")
+	r.EqualValues(1, repl.InitObjFailed, "rejected object must be counted as failed")
+	r.Equal(repl.InitObjListed, repl.InitObjDone)
+
 	inspector := asynq.NewInspector(asynq.RedisClientOpt{Addr: e.RedisAddr, DB: wConf.Redis.QueueDB})
 	t.Cleanup(func() { _ = inspector.Close() })
-	var archived []*asynq.TaskInfo
-	r.Eventually(func() bool {
-		archived = archived[:0]
-		queues, err := inspector.Queues()
-		if err != nil {
-			return false
-		}
-		for _, q := range queues {
-			tasks, err := inspector.ListArchivedTasks(q)
-			if err != nil {
-				return false
-			}
-			archived = append(archived, tasks...)
-		}
-		return len(archived) != 0
-	}, e.WaitLong, e.RetryLong, "rejected object task was not archived")
-	r.Len(archived, 1)
-	r.Zero(archived[0].Retried, "rejected object task was retried")
+	uid := entity.UniversalFromBucketReplication(entity.NewBucketReplicationPolicy(user, cephKey, bucket, followerKey, bucket))
+	info, err := inspector.GetQueueInfo(tasks.InitMigrationCopyQueue(uid))
+	r.NoError(err)
+	r.Zero(info.FailedTotal, "rejected object task was retried")
+	r.Zero(info.Archived)
 
 	r.Eventually(func() bool {
 		_, err := followerClient.StatObject(ctx, bucket, okObj, mclient.StatObjectOptions{})

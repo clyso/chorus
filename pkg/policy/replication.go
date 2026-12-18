@@ -35,6 +35,9 @@ type ReplicationSvc interface {
 	GetReplicationGeneration(ctx context.Context, id entity.UniversalReplicationID) (int64, error)
 	// Status is empty if it does not exist.
 	GetReplicationGenerationAndStatus(ctx context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error)
+	// IncrementReplicationFailed counts a task of the given replication queue that was dropped after its last failed attempt.
+	// Returns dom.ErrNotFound if the replication status does not exist.
+	IncrementReplicationFailed(ctx context.Context, id entity.UniversalReplicationID, queue tasks.Queue) error
 	// UpdateReplicationOptions replaces the options of an existing replication. AgentURL and EventSource of opts are ignored.
 	// The caller must hold the user and replication locks.
 	UpdateReplicationOptions(ctx context.Context, id entity.UniversalReplicationID, opts entity.ReplicationOptions) error
@@ -146,6 +149,32 @@ func (r *policySvc) GetReplicationGenerationAndStatus(ctx context.Context, id en
 	return generation, status, nil
 }
 
+var failedCounterFields = map[tasks.Queue]string{
+	tasks.QueueMigrateListObjectsPrefix: "init_list_failed",
+	tasks.QueueMigrateCopyObjectPrefix:  "init_obj_failed",
+	tasks.QueueEventsPrefix:             "events_failed",
+}
+
+func (r *policySvc) IncrementReplicationFailed(ctx context.Context, id entity.UniversalReplicationID, queue tasks.Queue) error {
+	if err := id.Validate(); err != nil {
+		return fmt.Errorf("unable to validate replication id: %w", err)
+	}
+	field, ok := failedCounterFields[queue]
+	if !ok {
+		return fmt.Errorf("%w: %s is not a replication queue", dom.ErrInvalidArg, queue)
+	}
+	var err error
+	if bucketPolicy, ok := id.AsBucketID(); ok {
+		_, err = r.bucketReplicationStatusStore.IncrementFieldOp(ctx, bucketPolicy, field).Get()
+	} else if userPolicy, ok := id.AsUserID(); ok {
+		_, err = r.userReplicationStatusStore.IncrementFieldOp(ctx, userPolicy, field).Get()
+	}
+	if err != nil {
+		return fmt.Errorf("unable to increment %s: %w", field, err)
+	}
+	return nil
+}
+
 func (r *policySvc) UpdateReplicationOptions(ctx context.Context, id entity.UniversalReplicationID, opts entity.ReplicationOptions) error {
 	if err := id.Validate(); err != nil {
 		return fmt.Errorf("unable to validate replication id: %w", err)
@@ -229,12 +258,11 @@ func (r *policySvc) buildQueueStats(ctx context.Context, queue string) (bool, en
 		return false, entity.QueueStats{}, fmt.Errorf("unable to get queue stats for %s: %w", queue, err)
 	}
 	return stats.Paused, entity.QueueStats{
-		Unprocessed: stats.Unprocessed,
-		// asynq's ProcessedTotal counts every finished attempt, including retries
-		// and archived (permanently failed) tasks, while FailedTotal counts only
-		// the failed attempts. Their difference is the number of tasks that
-		// actually succeeded, which is what we report as Done.
-		Done:        stats.ProcessedTotal - stats.FailedTotal,
+		// asynq archives a task cancelled, timed out or losing its lease on its last attempt:
+		// archived tasks count as finished, like dropped ones
+		Unprocessed: stats.Unprocessed - stats.Archived,
+		// ProcessedTotal - FailedTotal: succeeded or dropped after the last failed attempt
+		Done:        stats.ProcessedTotal - stats.FailedTotal + stats.Archived,
 		Latency:     stats.Latency,
 		MemoryUsage: stats.MemoryUsage,
 	}, nil
