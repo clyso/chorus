@@ -47,7 +47,9 @@ service Policy {
   // Deletes given replication
   rpc DeleteReplication(ReplicationID) returns (google.protobuf.Empty);
 
-  // Replaces all options of an existing replication.
+  // Replaces all options of an existing replication, also those not set in
+  // opts. To change only some options, read the current ones with
+  // GetReplication and send them with your changes.
   // Errors:
   //   - NOT_FOUND: the replication does not exist.
   //   - INVALID_ARGUMENT: the replication is archived.

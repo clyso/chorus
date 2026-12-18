@@ -15,9 +15,16 @@
 package api
 
 import (
+	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"testing"
 
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -174,6 +181,7 @@ func TestConvertApiErrorMessage(t *testing.T) {
 		{"already exists", fmt.Errorf("%w: bucket b", dom.ErrAlreadyExists), codes.AlreadyExists, "AlreadyExists: bucket b", ""},
 		{"not implemented", fmt.Errorf("%w: no proxy", dom.ErrNotImplemented), codes.Unimplemented, "NotImplemented: no proxy", ""},
 		{"invalid storage config", fmt.Errorf("%w: no address", dom.ErrInvalidStorageConfig), codes.InvalidArgument, "InvalidStorageConfig: no address", ""},
+		{"routing block", fmt.Errorf("unable to get routing: %w", dom.ErrRoutingBlock), codes.FailedPrecondition, "RoutingBlockedError", ""},
 		{"internal", fmt.Errorf("%w: redis at 10.0.0.1 down", dom.ErrInternal), codes.Internal, dom.ErrInternal.Error(), "10.0.0.1"},
 		{"unexpected", fmt.Errorf("redis at 10.0.0.1 down"), codes.Internal, dom.ErrInternal.Error(), "10.0.0.1"},
 		{"auth", fmt.Errorf("%w: bad key secret", dom.ErrAuth), codes.Unauthenticated, dom.ErrAuth.Error(), "secret"},
@@ -189,4 +197,20 @@ func TestConvertApiErrorMessage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStorageErrorCode(t *testing.T) {
+	r := require.New(t)
+	snsErr := func(status int, code string) error {
+		return fmt.Errorf("list topics: %w", &awshttp.ResponseError{ResponseError: &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+			Err:      &smithy.GenericAPIError{Code: code},
+		}})
+	}
+	r.Equal("NotFound", storageErrorCode(snsErr(http.StatusNotFound, "NotFound")), "SNS 4xx error response")
+	r.Empty(storageErrorCode(snsErr(http.StatusServiceUnavailable, "ServiceUnavailable")), "SNS 5xx error response")
+	r.Empty(storageErrorCode(fmt.Errorf("list topics: %w", &smithy.GenericAPIError{Code: "NotFound"})), "SNS error without HTTP status")
+	r.Equal("AccessDenied", storageErrorCode(fmt.Errorf("get notification: %w", minio.ErrorResponse{Code: "AccessDenied", StatusCode: http.StatusForbidden})), "S3 4xx error response")
+	r.Empty(storageErrorCode(fmt.Errorf("get notification: %w", minio.ErrorResponse{Code: "SlowDown", StatusCode: http.StatusServiceUnavailable})), "S3 5xx error response")
+	r.Empty(storageErrorCode(fmt.Errorf("list topics: %w", &net.OpError{Op: "dial", Err: errors.New("connection refused")})), "network failure")
 }

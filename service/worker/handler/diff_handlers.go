@@ -652,13 +652,13 @@ func (r *DiffSvc) FixDiff(ctx context.Context, id entity.DiffID, source entity.D
 		return fmt.Errorf("unable to get diff status: %w", err)
 	}
 	if !status.Check.Queue.Ready {
-		return errors.New("diff is not ready")
+		return fmt.Errorf("%w: diff is not ready", dom.ErrInvalidArg)
 	}
 	if status.Check.Consistent {
-		return errors.New("storages are consistent, nothing to do")
+		return fmt.Errorf("%w: storages are consistent, nothing to do", dom.ErrInvalidArg)
 	}
 	if status.FixQueue != nil {
-		return errors.New("diff fix already running")
+		return fmt.Errorf("%w: diff fix already running", dom.ErrAlreadyExists)
 	}
 
 	sourceIdx := -1

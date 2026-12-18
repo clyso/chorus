@@ -358,7 +358,10 @@ func (s *credsSvc) validateUser(snapshot *credentialSnapshot, storage, user stri
 	if _, ok := snapshot.swift[storage][user]; ok {
 		return nil
 	}
-	return dom.ErrNotFound
+	if _, ok := s.types[storage]; !ok {
+		return fmt.Errorf("%w: unknown storage %q", dom.ErrNotFound, storage)
+	}
+	return fmt.Errorf("%w: unknown user %q for storage %q", dom.ErrNotFound, user, storage)
 }
 
 func (s *credsSvc) GetS3Credentials(ctx context.Context, storage, user string) (s3.CredentialsV4, error) {

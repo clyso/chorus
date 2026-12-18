@@ -193,6 +193,8 @@ func convertApiError(ctx context.Context, err error) error {
 		code, msg = codes.AlreadyExists, err.Error()
 	case errors.Is(err, dom.ErrNotFound):
 		code, msg = codes.NotFound, err.Error()
+	case errors.Is(err, dom.ErrRoutingBlock):
+		code, msg = codes.FailedPrecondition, dom.ErrRoutingBlock.Error()
 	case errors.As(err, &retryErr):
 		code, msg = codes.ResourceExhausted, (&dom.ErrRateLimitExceeded{}).Error()
 		details = append(details, &errdetails.RetryInfo{

@@ -177,7 +177,7 @@ func (r *policySvc) AddZeroDowntimeReplicationSwitch(ctx context.Context, policy
 	switch {
 	case err == nil:
 		// already exists:
-		return dom.ErrAlreadyExists
+		return fmt.Errorf("%w: switch of replication %s already exists", dom.ErrAlreadyExists, replicationName(policy))
 	case errors.Is(err, dom.ErrNotFound):
 		// not exists:
 		break
@@ -291,7 +291,7 @@ func (r *policySvc) GetReplicationSwitchInfo(ctx context.Context, replID entity.
 	}
 	gotReplicationID := info.ReplicationID()
 	if replID.AsString() != gotReplicationID.AsString() {
-		return entity.ReplicationSwitchInfo{}, fmt.Errorf("%w: replication ID mismatch: requested %s, got %s", dom.ErrInternal, replID.AsString(), gotReplicationID.AsString())
+		return entity.ReplicationSwitchInfo{}, fmt.Errorf("%w: switch of replication %s already exists, delete it first", dom.ErrAlreadyExists, replicationName(gotReplicationID))
 	}
 
 	return info, nil
