@@ -11,6 +11,74 @@ import (
 	"github.com/clyso/chorus/pkg/testutil"
 )
 
+func TestReplicationStatusKeyFields(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	users := NewUserReplicationStatusStore(client)
+	buckets := NewBucketReplicationStatusStore(client)
+
+	user := entity.NewUserReplicationPolicy("tenant:alice", "main", "east")
+	bucket := entity.NewBucketReplicationPolicy("alice", "main", "tenant:photos", "east", "backup")
+	percentBucket := bucket
+	percentBucket.FromBucket = "tenant%3Aphotos"
+
+	t.Log("checking the raw fields before Redis key encoding")
+	fields, err := UserReplicationPolicyToTokensConverter(user)
+	r.NoError(err)
+	r.Equal([]string{
+		user.User,
+		user.FromStorage,
+		user.ToStorage,
+	}, fields)
+
+	fields, err = BucketReplicationPolicyToTokensConverter(bucket)
+	r.NoError(err)
+	r.Equal([]string{
+		bucket.User,
+		bucket.FromStorage,
+		bucket.ToStorage,
+		bucket.FromBucket,
+		bucket.ToBucket,
+	}, fields)
+
+	// A lookup alone would also succeed if both sides escaped the same field twice.
+	r.NoError(users.AddOp(ctx, user, entity.ReplicationStatus{}).Get())
+	r.NoError(buckets.AddOp(ctx, bucket, entity.ReplicationStatus{}).Get())
+	r.NoError(buckets.AddOp(ctx, percentBucket, entity.ReplicationStatus{}).Get())
+
+	keys, err := client.Keys(ctx, "p:repl_status_*").Result()
+	r.NoError(err)
+	r.ElementsMatch([]string{
+		"p:repl_status_user:tenant%3Aalice:main:east",
+		"p:repl_status_bucket:alice:main:east:tenant%3Aphotos:backup",
+		"p:repl_status_bucket:alice:main:east:tenant%253Aphotos:backup",
+	}, keys)
+
+	userIDs, err := users.status.GetAllIDs(ctx)
+	r.NoError(err)
+	r.Equal([]entity.UserReplicationPolicy{user}, userIDs)
+
+	bucketIDs, err := buckets.status.GetAllIDs(ctx)
+	r.NoError(err)
+	r.ElementsMatch([]entity.BucketReplicationPolicy{
+		bucket,
+		percentBucket,
+	}, bucketIDs)
+
+	t.Log("deleting the colon bucket while retaining the literal percent name")
+	r.NoError(buckets.DeleteOp(ctx, bucket).Get())
+	_, err = buckets.GetOp(ctx, bucket).Get()
+	r.ErrorIs(err, dom.ErrNotFound)
+
+	status, err := buckets.GetOp(ctx, percentBucket).Get()
+	r.NoError(err)
+	listed, err := buckets.List(ctx, bucket.User)
+	r.NoError(err)
+	r.Len(listed, 1)
+	r.Equal(status, listed[percentBucket])
+}
+
 func TestBucketReplicationStatusStore(t *testing.T) {
 	r := require.New(t)
 	c := testutil.SetupRedis(t)

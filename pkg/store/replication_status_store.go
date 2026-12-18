@@ -301,14 +301,38 @@ func updateOptionsOp[ID any](ctx context.Context, hash *RedisIDKeyHash[ID, entit
 
 // -------------------------------- ID converters --------------------------------
 func UniversalReplicationIDToTokensConverter(value entity.UniversalReplicationID) ([]string, error) {
-	if error := value.Validate(); error != nil {
-		return nil, error
+	if err := value.Validate(); err != nil {
+		return nil, err
 	}
-	return strings.Split(value.AsString(), ":"), nil
+
+	fields := []string{
+		value.User(),
+		value.FromStorage(),
+		value.ToStorage(),
+	}
+	if bucket, ok := value.AsBucketID(); ok {
+		fields = append(fields, bucket.FromBucket, bucket.ToBucket)
+	}
+	return fields, nil
 }
 
 func TokensToUniversalReplicationID(values []string) (entity.UniversalReplicationID, error) {
-	return entity.UniversalIDFromString(strings.Join(values, ":"))
+	switch len(values) {
+	case 3:
+		policy := entity.NewUserReplicationPolicy(values[0], values[1], values[2])
+		return entity.UniversalFromUserReplication(policy), nil
+	case 5:
+		policy := entity.BucketReplicationPolicy{
+			User:        values[0],
+			FromStorage: values[1],
+			ToStorage:   values[2],
+			FromBucket:  values[3],
+			ToBucket:    values[4],
+		}
+		return entity.UniversalFromBucketReplication(policy), nil
+	default:
+		return entity.UniversalReplicationID{}, fmt.Errorf("%w: invalid replication ID %q", dom.ErrInternal, strings.Join(values, CKeyPartsDelimiter))
+	}
 }
 
 func BucketReplicationPolicyToTokensConverter(value entity.BucketReplicationPolicy) ([]string, error) {
