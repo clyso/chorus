@@ -43,6 +43,8 @@ type Config struct {
 	TaskCheckInterval        time.Duration  `yaml:"taskCheckInterval"`
 	DelayedTaskCheckInterval time.Duration  `yaml:"delayedTaskCheckInterval"`
 	CustomErrRetryInterval   *time.Duration `yaml:"customErrRetryInterval,omitempty"`
+	// CustomMaxRetry lowers the max retry of replication tasks: a task is dropped after this many retries.
+	CustomMaxRetry *int `yaml:"customMaxRetry,omitempty"`
 }
 
 func (c *Config) Validate() error {
@@ -63,6 +65,9 @@ func (c *Config) Validate() error {
 	}
 	if c.DelayedTaskCheckInterval <= 0 {
 		return fmt.Errorf("delayedTaskCheckInterval must be greater than 0")
+	}
+	if c.CustomMaxRetry != nil && *c.CustomMaxRetry < 0 {
+		return fmt.Errorf("customMaxRetry must not be negative")
 	}
 	return nil
 }

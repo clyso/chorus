@@ -43,6 +43,7 @@ func Test_e2e(t *testing.T) {
 	r.NoError(err, "failed to get worker config")
 	workerConf.Log.Level = "warn"
 	workerConf.Storage = swiftConf
+	workerConf.Api.HttpPort = 0
 
 	proxyConf, err := proxy.GetConfig()
 	r.NoError(err, "failed to get proxy config")

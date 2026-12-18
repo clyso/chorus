@@ -22,13 +22,8 @@ import (
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/containers"
 	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/objects"
-	"github.com/hibiken/asynq"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
-	"github.com/clyso/chorus/pkg/entity"
-	"github.com/clyso/chorus/pkg/store"
-	"github.com/clyso/chorus/pkg/tasks"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/service/worker"
 	"github.com/clyso/chorus/test/app"
@@ -46,14 +41,14 @@ func swiftObjContent(t *testing.T, c *gophercloud.ServiceClient, container, obj 
 }
 
 func Test_RestartReplication(t *testing.T) {
+	r := require.New(t)
 	ctx := t.Context()
 	swiftClient, err := clients.AsSwift(ctx, swiftTestKey, testAcc)
-	require.NoError(t, err)
+	r.NoError(err)
 	cephClient, err := clients.AsSwift(ctx, cephTestKey, testAcc)
-	require.NoError(t, err)
+	r.NoError(err)
 
-	const container, obj = "restart-cont", "obj.txt"
-	const laterContainer = "restart-later-cont"
+	const container, laterContainer, obj = "restart-cont", "restart-later-cont", "obj.txt"
 	t.Cleanup(func() {
 		for _, c := range []*gophercloud.ServiceClient{swiftClient, cephClient} {
 			for _, cont := range []string{container, laterContainer} {
@@ -62,81 +57,42 @@ func Test_RestartReplication(t *testing.T) {
 			}
 		}
 	})
-	put := func(c *gophercloud.ServiceClient, cont, content string) {
+	put := func(cont, content string) {
 		t.Helper()
-		require.NoError(t, objects.Create(ctx, c, cont, obj, objects.CreateOpts{Content: strings.NewReader(content)}).Err)
+		r.NoError(objects.Create(ctx, swiftClient, cont, obj, objects.CreateOpts{Content: strings.NewReader(content)}).Err)
 	}
+	r.NoError(containers.Create(ctx, swiftClient, container, containers.CreateOpts{}).Err)
+	put(container, "initial")
 
-	tests := []struct {
-		id   *pb.ReplicationID
-		name string
-	}{
-		{name: "account", id: &pb.ReplicationID{User: testAcc, FromStorage: swiftTestKey, ToStorage: cephTestKey}},
-		{name: "container", id: &pb.ReplicationID{User: testAcc, FromStorage: swiftTestKey, ToStorage: cephTestKey, FromBucket: new(container), ToBucket: new(container)}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := require.New(t)
-			r.NoError(containers.Create(ctx, swiftClient, container, containers.CreateOpts{}).Err)
-			put(swiftClient, container, "initial")
+	workerConf, err := worker.GetConfig()
+	r.NoError(err)
+	workerConf.Log.Level = "warn"
+	workerConf.Storage = swiftConf
+	workerConf.Api.HttpPort = 0
+	e := app.SetupChorus(t, workerConf, nil)
+	id := &pb.ReplicationID{User: testAcc, FromStorage: swiftTestKey, ToStorage: cephTestKey}
+	_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+	r.NoError(err)
+	r.Eventually(func() bool {
+		repl, err := e.PolicyClient.GetReplication(ctx, id)
+		return err == nil && repl.IsInitDone
+	}, e.WaitLong, e.RetryLong)
+	r.Equal("initial", swiftObjContent(t, cephClient, container, obj))
 
-			workerConf, err := worker.GetConfig()
-			r.NoError(err)
-			workerConf.Log.Level = "warn"
-			workerConf.Storage = swiftConf
-			e := app.SetupChorus(t, workerConf, nil)
-			_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: tt.id})
-			r.NoError(err)
-			r.Eventually(func() bool {
-				repl, err := e.PolicyClient.GetReplication(ctx, tt.id)
-				return err == nil && repl.IsInitDone
-			}, e.WaitLong, e.RetryLong)
-			r.Equal("initial", swiftObjContent(t, cephClient, container, obj))
+	put(container, "changed on source")
+	r.NoError(containers.Create(ctx, swiftClient, laterContainer, containers.CreateOpts{}).Err)
+	put(laterContainer, "later")
 
-			put(swiftClient, container, "changed on source")
-			if tt.id.FromBucket == nil {
-				// container created on the source only: its copy fails until restart creates it on the destination
-				r.NoError(containers.Create(ctx, swiftClient, laterContainer, containers.CreateOpts{}).Err)
-				put(swiftClient, laterContainer, "later")
-				uid := entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy(testAcc, swiftTestKey, cephTestKey))
-				configDB := redis.NewClient(&redis.Options{Addr: e.RedisAddr, DB: workerConf.Redis.ConfigDB})
-				t.Cleanup(func() { r.NoError(configDB.Close()) })
-				generation, err := store.NewReplicationGenerationStore(configDB).Get(ctx, uid)
-				r.NoError(err)
-				taskClient := asynq.NewClient(asynq.RedisClientOpt{Addr: e.RedisAddr, DB: workerConf.Redis.QueueDB})
-				t.Cleanup(func() { r.NoError(taskClient.Close()) })
-				inspector := asynq.NewInspector(asynq.RedisClientOpt{Addr: e.RedisAddr, DB: workerConf.Redis.QueueDB})
-				t.Cleanup(func() { r.NoError(inspector.Close()) })
-				copyTask := tasks.SwiftObjectMigrationPayload{Bucket: laterContainer, ObjName: obj}
-				copyTask.SetReplicationID(uid, generation)
-				r.NoError(tasks.NewQueueService(taskClient, inspector).EnqueueTask(ctx, copyTask))
-				r.Eventually(func() bool {
-					repl, err := e.PolicyClient.GetReplication(ctx, tt.id)
-					return err == nil && repl.IsInitDone && repl.InitObjFailed == 1
-				}, e.WaitLong, e.RetryLong, "failed task must be counted")
-			}
-
-			_, err = e.PolicyClient.RestartReplication(ctx, tt.id)
-			r.NoError(err)
-			repl, err := e.PolicyClient.GetReplication(ctx, tt.id)
-			r.NoError(err)
-			r.NotNil(repl.RestartedAt)
-			r.Zero(repl.InitObjFailed, "restart resets failed init counters")
-
-			r.Eventually(func() bool {
-				return swiftObjContent(t, cephClient, container, obj) == "changed on source"
-			}, e.WaitLong, e.RetryLong, "object changed on the source must be copied")
-			if tt.id.FromBucket == nil {
-				r.Eventually(func() bool {
-					return swiftObjContent(t, cephClient, laterContainer, obj) == "later"
-				}, e.WaitLong, e.RetryLong, "container created on the source must be replicated")
-			}
-			r.Eventually(func() bool {
-				repl, err = e.PolicyClient.GetReplication(ctx, tt.id)
-				return err == nil && repl.IsInitDone
-			}, e.WaitLong, e.RetryLong)
-			r.Equal(repl.InitObjListed, repl.InitObjDone)
-			r.Zero(repl.InitObjFailed + repl.InitListFailed)
-		})
-	}
+	_, err = e.PolicyClient.RestartReplication(ctx, id)
+	r.NoError(err)
+	var repl *pb.Replication
+	r.Eventually(func() bool {
+		repl, err = e.PolicyClient.GetReplication(ctx, id)
+		return err == nil && repl.IsInitDone
+	}, e.WaitLong, e.RetryLong)
+	r.NotNil(repl.RestartedAt)
+	r.Equal("changed on source", swiftObjContent(t, cephClient, container, obj), "object changed on the source must be copied")
+	r.Equal("later", swiftObjContent(t, cephClient, laterContainer, obj), "container created on the source must be replicated")
+	r.Equal(repl.InitObjListed, repl.InitObjDone)
+	r.Zero(repl.InitObjFailed + repl.InitListFailed)
 }

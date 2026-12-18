@@ -208,7 +208,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	if conf.Metrics.Enabled {
 		mux.Use(metrics.WorkerMiddleware())
 	}
-	mux.Use(tasks.ReplicationMiddleware(policySvc.GetReplicationGenerationAndStatus, policySvc.IncrementReplicationFailed))
+	mux.Use(tasks.ReplicationMiddleware(policySvc.GetReplicationGenerationAndStatus, policySvc.IncrementReplicationFailed, conf.Worker.CustomMaxRetry))
 	// common workers
 	switchWorker := handler.NewSwitchSvc(conf.Worker, policySvc, clientRegistry, replicationStatusLocker)
 	mux.HandleFunc(tasks.TypeApiZeroDowntimeSwitch, switchWorker.HandleZeroDowntimeReplicationSwitch)

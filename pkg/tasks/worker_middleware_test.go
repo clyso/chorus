@@ -43,6 +43,7 @@ func Test_ReplicationMiddleware(t *testing.T) {
 		queue             string
 		wantDropped       Queue
 		payload           []byte
+		maxRetry          *int
 		currentGeneration int64
 		lastAttempt       bool
 		timeout           bool
@@ -170,6 +171,31 @@ func Test_ReplicationMiddleware(t *testing.T) {
 			wantDropped:       QueueEventsPrefix,
 		},
 		{
+			name:              "handler error on custom max retry",
+			queue:             EventMigrationQueue(replID),
+			payload:           payloadWithGeneration(2),
+			currentGeneration: 2,
+			handlerErr:        errHandler,
+			maxRetry:          new(0),
+			wantProcessed:     true,
+			wantGenerationGet: true,
+			wantTagging:       true,
+			wantDropped:       QueueEventsPrefix,
+		},
+		{
+			name:              "handler error on last attempt with higher custom max retry",
+			queue:             EventMigrationQueue(replID),
+			payload:           payloadWithGeneration(2),
+			currentGeneration: 2,
+			handlerErr:        errHandler,
+			lastAttempt:       true,
+			maxRetry:          new(5),
+			wantProcessed:     true,
+			wantGenerationGet: true,
+			wantTagging:       true,
+			wantDropped:       QueueEventsPrefix,
+		},
+		{
 			name:              "non-retryable handler error",
 			queue:             InitMigrationCopyQueue(replID),
 			payload:           payloadWithGeneration(2),
@@ -276,7 +302,7 @@ func Test_ReplicationMiddleware(t *testing.T) {
 				return nil
 			}
 			var processed, tagging atomic.Bool
-			handler := ReplicationMiddleware(generationAndStatus, countDropped)(asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
+			handler := ReplicationMiddleware(generationAndStatus, countDropped, tt.maxRetry)(asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
 				tagging.Store(features.Tagging(ctx))
 				processed.Store(true)
 				if tt.timeout {

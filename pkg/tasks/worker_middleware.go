@@ -34,6 +34,7 @@ import (
 func ReplicationMiddleware(
 	generationAndStatus func(ctx context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error),
 	countDropped func(ctx context.Context, id entity.UniversalReplicationID, queue Queue) error,
+	maxRetry *int,
 ) asynq.MiddlewareFunc {
 	return func(next asynq.Handler) asynq.Handler {
 		return asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
@@ -47,7 +48,7 @@ func ReplicationMiddleware(
 				return fmt.Errorf("unable to unmarshal replication task payload: %w: %w", err, asynq.RevokeTask)
 			}
 			err := processReplicationTask(ctx, t, task, generationAndStatus, next)
-			if err == nil || !isLastAttempt(ctx, err) {
+			if err == nil || !isLastAttempt(ctx, err, maxRetry) {
 				return err
 			}
 			if ctx.Err() != nil {
@@ -81,13 +82,16 @@ func processReplicationTask(ctx context.Context, t *asynq.Task, task replication
 }
 
 // isLastAttempt tells whether asynq would archive the task after it returned err.
-func isLastAttempt(ctx context.Context, err error) bool {
+func isLastAttempt(ctx context.Context, err error, maxRetry *int) bool {
 	if errors.Is(err, asynq.SkipRetry) {
 		return true
 	}
 	retried, _ := asynq.GetRetryCount(ctx)
-	maxRetry, _ := asynq.GetMaxRetry(ctx)
-	return retried >= maxRetry
+	limit, _ := asynq.GetMaxRetry(ctx)
+	if maxRetry != nil {
+		limit = min(limit, *maxRetry)
+	}
+	return retried >= limit
 }
 
 func withFeatures(ctx context.Context, status entity.ReplicationStatus) context.Context {

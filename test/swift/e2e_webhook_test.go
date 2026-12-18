@@ -30,6 +30,7 @@ func Test_e2e_webhook(t *testing.T) {
 	r.NoError(err)
 	workerConf.Log.Level = "warn"
 	workerConf.Storage = swiftConf
+	workerConf.Api.HttpPort = 0
 
 	proxyConf, err := proxy.GetConfig()
 	r.NoError(err)
@@ -354,6 +355,7 @@ func Test_e2e_webhook_separate_ports(t *testing.T) {
 	r.NoError(err)
 	workerConf.Log.Level = "warn"
 	workerConf.Storage = swiftConf
+	workerConf.Api.HttpPort = 0
 	// set non-zero to trigger separate port allocation in SetupChorus
 	workerConf.Api.Webhook.GrpcPort = 1
 	workerConf.Api.Webhook.HttpPort = 1
