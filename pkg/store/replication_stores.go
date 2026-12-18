@@ -311,7 +311,10 @@ func (r *BucketReplicationPolicyStore) GetOp(ctx context.Context, id entity.Buck
 		}
 		// sort by to storage/bucket for consistent order
 		slices.SortFunc(policies, func(a, b entity.BucketReplicationPolicy) int {
-			return strings.Compare(a.ToStorage+a.ToBucket, b.ToStorage+b.ToBucket)
+			if cmp := strings.Compare(a.ToStorage, b.ToStorage); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(a.ToBucket, b.ToBucket)
 		})
 		return policies, nil
 	})

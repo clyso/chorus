@@ -1,6 +1,7 @@
 package store
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -332,6 +333,30 @@ func TestInvalidBucketDestinationEscapes(t *testing.T) {
 
 	_, err = StringToBucketReplicationPolicyDestinationConverter("east:photos%")
 	r.ErrorContains(err, "destination bucket")
+}
+
+func TestBucketPolicyDestinationOrder(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	store := NewBucketReplicationPolicyStore(testutil.SetupRedis(t))
+
+	// Concatenation gives both eu/westlogs and euwest/logs the same sort key.
+	// It also puts eu/zulu after euwest/archive regardless of the initial order.
+	want := []entity.BucketReplicationPolicy{
+		entity.NewBucketReplicationPolicy("alice", "main", "photos", "eu", "westlogs"),
+		entity.NewBucketReplicationPolicy("alice", "main", "photos", "eu", "zulu"),
+		entity.NewBucketReplicationPolicy("alice", "main", "photos", "euwest", "archive"),
+		entity.NewBucketReplicationPolicy("alice", "main", "photos", "euwest", "logs"),
+	}
+
+	t.Log("adding destinations in reverse order")
+	for _, policy := range slices.Backward(want) {
+		r.NoError(store.AddOp(ctx, policy).Get())
+	}
+
+	got, err := store.Get(ctx, want[0].LookupID())
+	r.NoError(err)
+	r.Equal(want, got)
 }
 
 func TestNewBucketReplicationPolicyStore(t *testing.T) {
