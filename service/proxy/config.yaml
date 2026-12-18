@@ -38,7 +38,7 @@ storage:
 #          accessKeyID: <user2 v4 accessKey credential>
 #          secretAccessKey: <user2 v4 secretKey credential>
 #      credentialAliases: # optional policy owner and its signing credentials
-#        team: [user1, user2]
+#        replication: [user1, user2]
 #      provider: <Ceph|Minio|Other> # S3 provider name. Required to use provider-specific APIs, like keeping original versionID. Use 'Other' if your storage is S3 compatible but not listed.
 #      healthCheckInterval: 10s
 #      httpTimeout: 1m
@@ -57,7 +57,7 @@ storage:
 #          accessKeyID: <user2 v4 accessKey credential>
 #          secretAccessKey: <user2 v4 secretKey credential>
 #      credentialAliases: # optional policy owner and its signing credentials
-#        team: [user1, user2]
+#        replication: [user1, user2]
 #      provider: <Ceph|Minio|Other> # S3 provider name. Required to use provider-specific APIs, like keeping original versionID. Use 'Other' if your storage is S3 compatible but not listed.
 #      healthCheckInterval: 10s
 #      httpTimeout: 1m
