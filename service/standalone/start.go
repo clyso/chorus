@@ -33,6 +33,7 @@ import (
 	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/objstore"
+	"github.com/clyso/chorus/pkg/util"
 	"github.com/clyso/chorus/service/proxy"
 	"github.com/clyso/chorus/service/worker"
 )
@@ -133,6 +134,7 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 	}
 
 	// start fake s3 storages
+	lifetime := ctx
 	g, ctx := errgroup.WithContext(ctx)
 	for _, fakePort := range fake {
 		port := fakePort
@@ -190,7 +192,10 @@ func Start(ctx context.Context, app dom.AppInfo, conf *Config) error {
 		printStorages(fake, conf.Storage),
 	)
 
-	return g.Wait()
+	if err := g.Wait(); !util.IsShutdown(lifetime, err) {
+		return err
+	}
+	return nil
 }
 
 func httpLocalhost(port int) string {

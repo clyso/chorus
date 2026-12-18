@@ -112,6 +112,10 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	if err != nil {
 		return err
 	}
+	// only Worker writes credentials: the Credentials API is served here
+	if credsConf.DynamicCredentials.Enabled && credsConf.DynamicCredentials.DisableEncryption {
+		logger.Warn().Msg("dynamic credentials encryption is disabled, credentials will be stored in Redis in plaintext")
+	}
 	metricsSvc := metrics.NewS3Service(conf.Metrics.Enabled)
 	clientRegistry, err := objstore.NewRegistry(ctx, credsSvc, metricsSvc)
 	if err != nil {
@@ -177,6 +181,10 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 				}
 				if errors.Is(err, asynq.SkipRetry) {
 					taskLogger.Error().Str("task_payload", string(task.Payload())).Err(err).Msg("process task failed with a non-retryable error. task archived")
+					return
+				}
+				if isTaskCanceled(ctx, err) {
+					taskLogger.Info().Msg("task canceled")
 					return
 				}
 				if retried >= maxRetry {
@@ -411,4 +419,9 @@ func fallbackRetryDelay(customInterval *time.Duration) asynq.RetryDelayFunc {
 	return func(_ int, _ error, _ *asynq.Task) time.Duration {
 		return *customInterval
 	}
+}
+
+// isTaskCanceled: the asynq Inspector cancels a running task by canceling its context.
+func isTaskCanceled(taskCtx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) && errors.Is(taskCtx.Err(), context.Canceled)
 }

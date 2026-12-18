@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/rs/zerolog"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/clyso/chorus/pkg/credentials"
@@ -169,9 +168,6 @@ func newCredsSvc(ctx context.Context, conf *Config, client redis.UniversalClient
 		return nil, fmt.Errorf("%w: dynamic credentials require a Redis client", dom.ErrInvalidArg)
 	}
 
-	if conf.DynamicCredentials.DisableEncryption {
-		zerolog.Ctx(ctx).Warn().Msg("dynamic credentials encryption is disabled, credentials will be stored in Redis in plaintext")
-	}
 	if err := service.refresh(ctx); err != nil {
 		return nil, fmt.Errorf("unable to load dynamic credentials: %w", err)
 	}

@@ -106,7 +106,14 @@ func (s *server) Start(ctx context.Context) error {
 	zerolog.Ctx(ctx).Info().Msg("server: done serving, waiting for cleanup done")
 	cleanWG.Wait()
 	zerolog.Ctx(ctx).Info().Msg("server: done serving, cleanup done")
+	if IsShutdown(ctx, err) {
+		return nil
+	}
 	return err
+}
+
+func IsShutdown(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && !IsServerError(err)
 }
 
 func IsServerError(err error) bool {

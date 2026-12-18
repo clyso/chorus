@@ -96,7 +96,7 @@ func (s *svc) HandleObjectSync(ctx context.Context, t *asynq.Task) (err error) {
 	})
 	if err != nil {
 		if errors.Is(err, dom.ErrNotFound) {
-			logger.Warn().Msg("object sync: skip object sync: object missing in source")
+			logger.Info().Msg("object sync: skip object sync: object missing in source")
 			return nil
 		}
 		if copy.IsNonRetryableErr(err) {

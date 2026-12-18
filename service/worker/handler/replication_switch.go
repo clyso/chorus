@@ -76,7 +76,7 @@ func (s *switchSvc) HandleSwitchWithDowntime(ctx context.Context, t *asynq.Task)
 		replStatus, err := s.policySvc.GetReplicationPolicyInfoExtended(ctx, policyID)
 		if err != nil {
 			if errors.Is(err, dom.ErrNotFound) {
-				zerolog.Ctx(ctx).Err(err).Msg("drop switch with downtime task: replication metadata was deleted")
+				zerolog.Ctx(ctx).Info().Err(err).Msg("drop switch with downtime task: replication metadata was deleted")
 				return nil
 			}
 			return err
@@ -88,7 +88,7 @@ func (s *switchSvc) HandleSwitchWithDowntime(ctx context.Context, t *asynq.Task)
 		switchPolicy, err := s.policySvc.GetReplicationSwitchInfo(ctx, policyID)
 		if err != nil {
 			if errors.Is(err, dom.ErrNotFound) {
-				zerolog.Ctx(ctx).Err(err).Msg("drop switch with downtime task: switch metadata was deleted")
+				zerolog.Ctx(ctx).Info().Err(err).Msg("drop switch with downtime task: switch metadata was deleted")
 				return nil
 			}
 			return err
@@ -336,7 +336,7 @@ func (s *switchSvc) handleZeroDowntimeReplicationSwitch(ctx context.Context, p t
 	replStatus, err := s.policySvc.GetReplicationPolicyInfoExtended(ctx, replicationID)
 	if err != nil {
 		if errors.Is(err, dom.ErrNotFound) {
-			zerolog.Ctx(ctx).Err(err).Msg("drop switch with downtime task: replication metadata was deleted")
+			zerolog.Ctx(ctx).Info().Err(err).Msg("drop zero downtime switch task: replication metadata was deleted")
 			return nil
 		}
 		return err
