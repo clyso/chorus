@@ -61,9 +61,6 @@ func Test_e2e_restart_versioned_copy_pending(t *testing.T) {
 	for _, provider := range []s3.Provider{s3.ProviderMinIO, s3.ProviderOther} {
 		for _, tt := range tests {
 			t.Run(string(provider)+"/"+tt.name, func(t *testing.T) {
-				if provider != s3.ProviderMinIO {
-					t.Skip("V1: each listing appends the object versions again (VersionedMigrationSvc.ListVersions), so versions are copied twice to a destination that does not keep source version IDs")
-				}
 				r := require.New(t)
 				ctx := t.Context()
 				wConf, err := app.DeepCopyStruct(workerConf)

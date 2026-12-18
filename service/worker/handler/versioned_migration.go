@@ -109,33 +109,20 @@ func NewVersionedMigrationSvc(copySvc copy.CopySvc,
 }
 
 func (r *VersionedMigrationSvc) ListVersions(ctx context.Context, objectID entity.VersionedObjectID, replicationID entity.BucketReplicationPolicy) error {
-	lastListedVersionInfo, err := r.objectVersionInfoStore.GetRight(ctx, objectID)
-	if err != nil && !errors.Is(err, dom.ErrNotFound) {
-		return fmt.Errorf("unable to get last listed version for object: %w", err)
-	}
-
 	toFile := copy.NewFile(objectID.Storage, objectID.Bucket, objectID.Name)
-
-	var shouldSkipFirstListings bool
-	if lastListedVersionInfo.Version != "" {
-		shouldSkipFirstListings = true
-	}
-
 	versionInfoList, err := r.copySvc.GetVersionInfo(ctx, replicationID.User, toFile)
 	if err != nil {
 		return fmt.Errorf("unable to get version info: %w", err)
 	}
 
-	for _, info := range versionInfoList {
-		if shouldSkipFirstListings {
-			if info.Version == lastListedVersionInfo.Version {
-				shouldSkipFirstListings = false
-			}
-			continue
-		}
+	// Replace the list: it is still stored if the object was listed before and its versions were not copied yet.
+	tx := r.objectVersionInfoStore.TxExecutor()
+	inTx := r.objectVersionInfoStore.WithExecutor(tx)
+	_ = inTx.DropOp(ctx, objectID)
+	if len(versionInfoList) > 0 {
+		_ = inTx.AddLeftOp(ctx, objectID, versionInfoList...)
 	}
-
-	if err := r.objectVersionInfoStore.AddLeft(ctx, objectID, versionInfoList...); err != nil {
+	if err := tx.Exec(ctx); err != nil {
 		return fmt.Errorf("unable to store version info list: %w", err)
 	}
 
