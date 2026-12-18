@@ -20,9 +20,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"text/tabwriter"
 
-	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
@@ -45,14 +45,14 @@ chorctl diff`,
 
 		conn, err := api.Connect(ctx, address, insecureTLS)
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to connect to api")
+			api.Fatal(err.Error())
 		}
 		defer conn.Close()
 
 		client := pb.NewDiffClient(conn)
 		res, err := client.List(ctx, &emptypb.Empty{})
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to get diff checks")
+			api.PrintGrpcError(err)
 		}
 
 		// io.Writer, minwidth, tabwidth, padding int, padchar byte, flags uint
@@ -63,6 +63,23 @@ chorctl diff`,
 		}
 		w.Flush()
 	},
+}
+
+func parseLocations(args ...string) ([]*pb.MigrateLocation, error) {
+	locations := make([]*pb.MigrateLocation, 0, len(args))
+	for _, arg := range args {
+		storage, bucket, found := strings.Cut(arg, ":")
+		if !found {
+			return nil, fmt.Errorf("invalid location %q: expected <storage>:<bucket>", arg)
+		}
+		locations = append(locations, &pb.MigrateLocation{Storage: storage, Bucket: bucket})
+	}
+	return locations, nil
+}
+
+func locationArgs(_ *cobra.Command, args []string) error {
+	_, err := parseLocations(args...)
+	return err
 }
 
 func init() {

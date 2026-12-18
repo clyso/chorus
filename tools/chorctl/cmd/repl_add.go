@@ -28,13 +28,14 @@ import (
 )
 
 var (
-	raFrom        string
-	raTo          string
-	raUser        string
-	raEventSource string
-	raFromBucket  string
-	raToBucket    string
-	raOpts        = map[string]*bool{}
+	raFrom           string
+	raTo             string
+	raUser           string
+	raEventSource    string
+	raEventSourceVal = pb.EventSource_EVENT_SOURCE_PROXY
+	raFromBucket     string
+	raToBucket       string
+	raOpts           = map[string]*bool{}
 )
 
 // addCmd represents the add command
@@ -66,8 +67,10 @@ Copy tags but not ACLs:
 		if raToBucket != "" && raFromBucket == "" {
 			return fmt.Errorf("--from-bucket must be set when --to-bucket is set")
 		}
-		if raEventSource != "" && raEventSource != "proxy" && raEventSource != "s3-notification" && raEventSource != "webhook" {
-			return fmt.Errorf("--event-source must be one of: proxy, s3-notification, webhook")
+		if raEventSource != "" {
+			var err error
+			raEventSourceVal, err = parseEventSource(raEventSource)
+			return err
 		}
 		return nil
 	},
@@ -79,23 +82,17 @@ Copy tags but not ACLs:
 		defer conn.Close()
 
 		id := buildReplicationID(raUser, raFrom, raTo, raFromBucket, raToBucket)
-		eventSource := pb.EventSource_EVENT_SOURCE_PROXY
-		switch raEventSource {
-		case "s3-notification":
-			eventSource = pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION
-		case "webhook":
-			eventSource = pb.EventSource_EVENT_SOURCE_WEBHOOK
-		}
 		req := &pb.AddReplicationRequest{
 			Id:          id,
 			Opts:        buildAddReplOpts(changedReplOptions(cmd, raOpts)),
-			EventSource: eventSource,
+			EventSource: raEventSourceVal,
 		}
 
 		_, err := client.AddReplication(ctx, req)
 		if err != nil {
 			api.PrintGrpcError(err)
 		}
+		fmt.Printf("Replication %s created.\n", api.ReplIDToString(id))
 	},
 }
 
@@ -104,7 +101,7 @@ func init() {
 	addCmd.Flags().StringVarP(&raFrom, "from", "f", "", "source storage name")
 	addCmd.Flags().StringVarP(&raTo, "to", "t", "", "destination storage name")
 	addCmd.Flags().StringVarP(&raUser, "user", "u", "", "replication user")
-	addCmd.Flags().StringVar(&raEventSource, "event-source", "", "event source: proxy, s3-notification, webhook")
+	addCmd.Flags().StringVar(&raEventSource, "event-source", "", "event source: "+eventSourceValues())
 	addCmd.Flags().StringVarP(&raFromBucket, "from-bucket", "b", "", "source bucket name; omit for user-level policies")
 	addCmd.Flags().StringVar(&raToBucket, "to-bucket", "", "destination bucket name; defaults to from-bucket for bucket-level policies")
 	addReplOptionFlags(addCmd, raOpts)

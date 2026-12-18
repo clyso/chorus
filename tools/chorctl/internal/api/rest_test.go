@@ -170,3 +170,25 @@ func TestConn_InvokeRoundTrip(t *testing.T) {
 	r.Equal("abc", reply.Commit)
 	r.Equal("2026-01-01", reply.Date)
 }
+
+func TestConnect_AddressWithoutScheme(t *testing.T) {
+	for _, tc := range []struct {
+		address  string
+		wantNote bool
+	}{
+		{address: "localhost:9671", wantNote: false},
+		{address: "localhost:9670", wantNote: true},
+		{address: "localhost:9670/", wantNote: true},
+	} {
+		t.Run(tc.address, func(t *testing.T) {
+			r := require.New(t)
+			_, err := Connect(t.Context(), tc.address, false)
+			r.ErrorContains(err, "must be a full URL of chorus management REST api with http:// or https:// scheme")
+			if tc.wantNote {
+				r.ErrorContains(err, "not gRPC port 9670")
+			} else {
+				r.NotContains(err.Error(), "9670", "port note must only be shown for the gRPC port")
+			}
+		})
+	}
+}

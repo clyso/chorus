@@ -59,10 +59,15 @@ Bucket-level policy:
 		defer conn.Close()
 
 		id := buildReplicationID(rdUser, rdFrom, rdTo, rdFromBucket, rdToBucket)
+		// delete of a missing replication succeeds, so check that it exists first
+		if _, err := client.GetReplication(ctx, id); err != nil {
+			api.PrintGrpcError(err)
+		}
 		_, err := client.DeleteReplication(ctx, id)
 		if err != nil {
 			api.PrintGrpcError(err)
 		}
+		fmt.Printf("Replication %s deleted.\n", api.ReplIDToString(id))
 	},
 }
 

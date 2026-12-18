@@ -43,39 +43,19 @@ Pass the source once with --source, followed by the other locations in the check
 Example:
 # Fix bucket contents, while using storage1 storage as a source of truth
 chorctl diff fix --source storage1:bucket1 storage2:bucket2 `,
-	Args: cobra.MinimumNArgs(1),
+	Args: cobra.MatchAll(cobra.MinimumNArgs(1), locationArgs),
 	PreRunE: func(cmd *cobra.Command, _ []string) error {
 		if cmd.Flags().Changed("user") {
 			return errors.New("omit --user because diff fix uses the user saved by diff check")
 		}
-		return nil
+		_, err := parseLocations(sourceStorageBucket)
+		return err
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		locations := make([]*pb.MigrateLocation, 0, len(args)+1)
-
-		storage, bucket, found := strings.Cut(sourceStorageBucket, ":")
-		if !found {
-			logrus.WithField("source", sourceStorageBucket).Fatal("unable to get storage and bucket parts")
-		}
-
-		locations = append(locations, &pb.MigrateLocation{
-			Storage: storage,
-			Bucket:  bucket,
-		})
-
-		for _, arg := range args {
-			storage, bucket, found := strings.Cut(arg, ":")
-			if !found {
-				logrus.WithField("arg", arg).Fatal("unable to get storage and bucket parts")
-			}
-			locations = append(locations, &pb.MigrateLocation{
-				Storage: storage,
-				Bucket:  bucket,
-			})
-		}
+		locations, _ := parseLocations(append([]string{sourceStorageBucket}, args...)...)
 
 		request := &pb.StartDiffFixRequest{
 			Locations:   locations,
@@ -84,7 +64,7 @@ chorctl diff fix --source storage1:bucket1 storage2:bucket2 `,
 
 		conn, err := api.Connect(ctx, address, insecureTLS)
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to connect to api")
+			api.Fatal(err.Error())
 		}
 		defer conn.Close()
 

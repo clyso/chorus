@@ -45,33 +45,38 @@ func StorageRow(in *pb.Storage) string {
 	return fmt.Sprintf("%s\t%s\t%s\t%s", name, in.Address, in.Provider, strings.Join(users, ","))
 }
 
+var ReplColumns = []string{"NAME", "PROGRESS", "OBJECTS", "EVENTS", "FAILED", "LAG", "PAUSED", "AGE", "RESTARTED", "ARCHIVED", "HAS_SWITCH", "OPTIONS"}
+
+// DashColumnCount is the number of leading ReplColumns, up to AGE, that fit the dashboard width.
+const DashColumnCount = 8
+
 func ReplHeader() string {
-	return "NAME\tPROGRESS\tOBJECTS\tEVENTS\tFAILED\tLAG\tPAUSED\tAGE\tRESTARTED\tARCHIEVED\tHAS_SWITCH\tOPTIONS"
+	return strings.Join(ReplColumns, "\t")
 }
 
 func ReplRow(in *pb.Replication) string {
-	id := ReplIDToString(in.Id)
-	p := ToProgress(in)
-	objects := fmt.Sprintf("%d/%d", in.InitObjDone, in.InitObjListed)
-	events := fmt.Sprintf("%d/%d", in.EventsDone, in.Events)
+	return strings.Join(ReplFields(in), "\t")
+}
+
+func ReplFields(in *pb.Replication) []string {
 	switchStatus := "-"
 	if in.HasSwitch {
 		switchStatus = in.SwitchInfo.LastStatus.String()
 	}
-	return fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s\t%v\t%s\t%s\t%v\t%s\t%s",
-		id,
-		ToPercentage(p),
-		objects,
-		events,
+	return []string{
+		ReplIDToString(in.Id),
+		ToPercentage(ToProgress(in)),
+		fmt.Sprintf("%d/%d", in.InitObjDone, in.InitObjListed),
+		fmt.Sprintf("%d/%d", in.EventsDone, in.Events),
 		replFailedToString(in),
 		DurationToStr(in.EventLag.AsDuration()),
-		in.IsPaused,
+		strconv.FormatBool(in.IsPaused),
 		DateToAge(in.CreatedAt),
 		DateToAge(in.RestartedAt),
-		in.IsArchived,
+		strconv.FormatBool(in.IsArchived),
 		switchStatus,
 		ReplOptsToString(in.Opts),
-	)
+	}
 }
 
 func replFailedToString(in *pb.Replication) string {

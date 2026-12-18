@@ -77,6 +77,7 @@ Use the worker's defaults again for tagging and acl:
 		if err != nil {
 			api.PrintGrpcError(err)
 		}
+		fmt.Printf("Options of replication %s updated.\n", api.ReplIDToString(id))
 	},
 }
 

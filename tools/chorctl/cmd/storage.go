@@ -22,7 +22,6 @@ import (
 	"os"
 	"text/tabwriter"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/types/known/emptypb"
 
@@ -40,13 +39,13 @@ var storageCmd = &cobra.Command{
 		defer cancel()
 		conn, err := api.Connect(ctx, address, insecureTLS)
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to connect to api")
+			api.Fatal(err.Error())
 		}
 		defer conn.Close()
 		client := pb.NewChorusClient(conn)
 		storages, err := client.GetStorages(ctx, &emptypb.Empty{})
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to get storages")
+			api.PrintGrpcError(err)
 		}
 
 		// io.Writer, minwidth, tabwidth, padding int, padchar byte, flags uint

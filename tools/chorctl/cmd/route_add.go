@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -71,5 +72,6 @@ Add bucket-level routing (single bucket):
 		if err != nil {
 			api.PrintGrpcError(err)
 		}
+		fmt.Printf("Routing policy for %s to storage %q added.\n", routingName(routeAddFlagUser, routeAddFlagBucket), routeAddFlagStorage)
 	},
 }

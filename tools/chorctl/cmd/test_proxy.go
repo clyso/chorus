@@ -32,8 +32,8 @@ var (
 
 func init() {
 	rootCmd.AddCommand(testProxyCmd)
-	testProxyCmd.Flags().StringVarP(&testProxyFlagUser, "user", "u", "", "filter by routing policy user")
-	testProxyCmd.Flags().StringVarP(&testProxyFlagBucket, "bucket", "b", "", "filter by routing policy bucket")
+	testProxyCmd.Flags().StringVarP(&testProxyFlagUser, "user", "u", "", "user of the emulated request")
+	testProxyCmd.Flags().StringVarP(&testProxyFlagBucket, "bucket", "b", "", "bucket of the emulated request")
 	if err := testProxyCmd.MarkFlagRequired("user"); err != nil {
 		logrus.WithError(err).Fatal()
 	}

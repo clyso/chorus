@@ -61,15 +61,17 @@ func switchCmdInit() {
 
 var switchCmd = &cobra.Command{
 	Use:   "switch",
-	Short: "List all bucket replication switches",
-	Long: `Example:
+	Short: "List replication switches",
+	Long: `List switches of user-level and bucket-level replications.
+
+Example:
 chorctl repl switch`,
 	Run: func(cmd *cobra.Command, args []string) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		conn, err := api.Connect(ctx, address, insecureTLS)
 		if err != nil {
-			logrus.WithError(err).Fatal("unable to connect to api")
+			api.Fatal(err.Error())
 		}
 		defer conn.Close()
 
@@ -139,7 +141,7 @@ func switchZeroDowntimeCmdInit() {
 
 var switchZeroDowntimeCmd = &cobra.Command{
 	Use:   "zero-downtime",
-	Short: "Switch bucket replication with zero downtime",
+	Short: "Switch replication with zero downtime",
 	Long: `Example:
 
 User-level zero-downtime replication switch:
@@ -161,6 +163,7 @@ Bucket-level zero-downtime replication switch:
 
 		_, err := client.SwitchWithZeroDowntime(ctx, req)
 		api.PrintGrpcError(err)
+		fmt.Printf("Zero-downtime switch for replication %s created.\n", api.ReplIDToString(id))
 	},
 }
 
@@ -210,16 +213,16 @@ func switchScheduledCmdInit() {
 
 var switchScheduledCmd = &cobra.Command{
 	Use:   "downtime",
-	Short: "Create or update a scheduled switch with downtime window for bucket replication",
+	Short: "Create or update a scheduled switch with downtime window for replication",
 	Long: `Example-1:
-chorctl repl switch scheduled -f main -t follower -u admin -b bucket1 \ 
+chorctl repl switch downtime -f main -t follower -u admin -b bucket1 \
 	--start-on-init-done
 
   - will schedule downtime switch for replication bucket "bucket1" from storage "main"
     to storage "follower" as soon as initial replication is done
 
 Example-2:
-chorctl repl switch scheduled -f main -t follower -u admin -b bucket1 \
+chorctl repl switch downtime -f main -t follower -u admin -b bucket1 \
 	--start-at="2021-01-01T03:00:00Z" --max-duration=2h --max-event-lag=100
 
   - will schedule downtime switch for replication bucket "bucket1" from storage "main"
@@ -228,7 +231,7 @@ chorctl repl switch scheduled -f main -t follower -u admin -b bucket1 \
     will be less than 100
 
 Example-3:
-chorctl repl switch scheduled -f main -t follower -u admin -b bucket1 \
+chorctl repl switch downtime -f main -t follower -u admin -b bucket1 \
 	--cron="0 3 * * *" --max-duration=2h --max-event-lag=100
 
   - will schedule downtime switch for replication bucket "bucket1" from storage "main"
@@ -257,7 +260,7 @@ chorctl repl switch scheduled -f main -t follower -u admin -b bucket1 \
 		if cmd.Flags().Lookup("start-at").Changed {
 			startAt, err := time.Parse(time.RFC3339, switchScheduledCmdStartAtStr)
 			if err != nil {
-				logrus.WithError(err).Fatal("failed to parse start-at time")
+				api.Fatalf("invalid --start-at %q: use RFC3339 format, e.g. 2006-01-02T15:04:05Z", switchScheduledCmdStartAtStr)
 			}
 			req.DowntimeOpts.StartAt = timestamppb.New(startAt)
 		}
@@ -270,6 +273,7 @@ chorctl repl switch scheduled -f main -t follower -u admin -b bucket1 \
 
 		_, err := client.SwitchWithDowntime(ctx, req)
 		api.PrintGrpcError(err)
+		fmt.Printf("Downtime switch for replication %s created or updated.\n", api.ReplIDToString(id))
 	},
 }
 
@@ -303,7 +307,7 @@ func switchDeleteCmdInit() {
 
 var switchDeleteCmd = &cobra.Command{
 	Use:   "delete",
-	Short: "Delete a bucket replication switch",
+	Short: "Delete a replication switch",
 	Long: `Example:
 chorctl repl switch delete -f main -t follower -u admin --from-bucket bucket1
   - will delete switch for replication bucket "bucket1" from storage "main" to storage "follower"`,
@@ -317,6 +321,7 @@ chorctl repl switch delete -f main -t follower -u admin --from-bucket bucket1
 
 		_, err := client.DeleteSwitch(ctx, id)
 		api.PrintGrpcError(err)
+		fmt.Printf("Switch for replication %s deleted.\n", api.ReplIDToString(id))
 	},
 }
 
@@ -351,7 +356,7 @@ func switchStatusCmdInit() {
 
 var switchStatusCmd = &cobra.Command{
 	Use:   "status",
-	Short: "Get status of a bucket replication switch",
+	Short: "Get status of a replication switch",
 	Long: `Example:
 chorctl repl switch status -f main -t follower -u admin --from-bucket bucket1
   - will print status for the switch configured for bucket "bucket1" from storage "main" to storage "follower"`,
