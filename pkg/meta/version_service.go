@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
@@ -263,12 +262,15 @@ until cursor == 0
 return 0`)
 
 func (s *versionSvc) Cleanup(ctx context.Context, replID entity.UniversalReplicationID) error {
+	if err := replID.Validate(); err != nil {
+		return err
+	}
+
 	pattern := redisReplicationMATCH(replID)
-	if !strings.HasSuffix(pattern, "*") {
-		// exact match - single key deletion
+	if _, ok := replID.AsBucketID(); ok {
 		return s.client.Del(ctx, pattern).Err()
 	}
-	// wildcard match - server-side scan and delete
+
 	_, err := luaDelKeysWithPrefix.Run(ctx, s.client, []string{pattern}, 1000).Result()
 	return err
 }

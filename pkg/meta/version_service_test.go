@@ -26,6 +26,14 @@ import (
 	"github.com/clyso/chorus/pkg/testutil"
 )
 
+type versionCleanupCase struct {
+	name         string
+	sourceBucket string
+	remove       entity.UniversalReplicationID
+	keep         entity.UniversalReplicationID
+	remainingKey string
+}
+
 func Test_Version_e2e(t *testing.T) {
 	r := require.New(t)
 	c := testutil.SetupRedis(t)
@@ -699,6 +707,115 @@ func Test_Version(t *testing.T) {
 	r.NoError(err, "get bucket ACL version after final replication cleanup")
 	r.Equal(Version{}, ver, "bucket ACL version is zero after final replication cleanup")
 
+}
+
+func TestVersionHashSeparatesUserAndStorage(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	s := NewVersionService(client)
+
+	dest := Destination{
+		Storage: "two",
+		Bucket:  "logs",
+	}
+	colonUser := entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy("team:alice", "one", dest.Storage))
+	colonStorage := entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy("team", "alice:one", dest.Storage))
+
+	t.Log("incrementing the first counter twice and the second once")
+	_, err := s.IncrementBucket(ctx, colonUser, dest.Bucket, dest)
+	r.NoError(err)
+	_, err = s.IncrementBucket(ctx, colonUser, dest.Bucket, dest)
+	r.NoError(err)
+	version, err := s.IncrementBucket(ctx, colonStorage, dest.Bucket, dest)
+	r.NoError(err)
+	r.Equal(1, version)
+
+	keys, err := client.Keys(ctx, "v:*").Result()
+	r.NoError(err)
+	r.ElementsMatch([]string{
+		"v:team%3Aalice:one:two:logs:logs",
+		"v:team:alice%3Aone:two:logs:logs",
+	}, keys)
+
+	userVersion, err := s.GetBucket(ctx, colonUser, dest.Bucket)
+	r.NoError(err)
+	r.Equal(Version{To: 2}, userVersion)
+
+	storageVersion, err := s.GetBucket(ctx, colonStorage, dest.Bucket)
+	r.NoError(err)
+	r.Equal(Version{To: 1}, storageVersion)
+}
+
+func TestVersionCleanupScope(t *testing.T) {
+	user := entity.NewUserReplicationPolicy("alice", "one", "two")
+	otherUser := user
+	otherUser.User = "alice:one:two"
+
+	bucket := entity.NewBucketReplicationPolicy(user.User, user.FromStorage, "inbox", user.ToStorage, "logs*")
+	otherBucket := bucket
+	otherBucket.ToBucket = "logs1"
+
+	cases := []versionCleanupCase{
+		{
+			name:         "another user shares the unescaped replication prefix",
+			sourceBucket: "logs",
+			remove:       entity.UniversalFromUserReplication(user),
+			keep:         entity.UniversalFromUserReplication(otherUser),
+			remainingKey: "v:alice%3Aone%3Atwo:one:two:logs:logs",
+		},
+		{
+			name:         "a star in the target bucket is literal",
+			sourceBucket: bucket.FromBucket,
+			remove:       entity.UniversalFromBucketReplication(bucket),
+			keep:         entity.UniversalFromBucketReplication(otherBucket),
+			remainingKey: "v:alice:one:two:inbox:logs1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			ctx := t.Context()
+			client := testutil.SetupRedis(t)
+			s := NewVersionService(client)
+
+			dest := Destination{
+				Storage: tc.remove.FromStorage(),
+				Bucket:  tc.sourceBucket,
+			}
+			_, err := s.IncrementBucket(ctx, tc.remove, dest.Bucket, dest)
+			r.NoError(err)
+			_, err = s.IncrementBucket(ctx, tc.keep, dest.Bucket, dest)
+			r.NoError(err)
+
+			t.Log("retrying cleanup and checking the neighboring replication")
+			r.NoError(s.Cleanup(ctx, tc.remove))
+			r.NoError(s.Cleanup(ctx, tc.remove))
+
+			version, err := s.GetBucket(ctx, tc.keep, dest.Bucket)
+			r.NoError(err)
+			r.Equal(Version{From: 1}, version)
+
+			keys, err := client.Keys(ctx, "v:*").Result()
+			r.NoError(err)
+			r.Equal([]string{tc.remainingKey}, keys)
+		})
+	}
+}
+
+func TestVersionCleanupRejectsIncompleteReplication(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+
+	// An invalid ID must be rejected before issuing any Redis command.
+	s := NewVersionService(nil)
+	policy := entity.NewBucketReplicationPolicy("alice", "one", "inbox", "two", "")
+	missingTarget := entity.UniversalFromBucketReplication(policy)
+
+	r.ErrorIs(s.Cleanup(ctx, missingTarget), dom.ErrInvalidArg)
+	r.ErrorIs(s.Cleanup(ctx, missingTarget.Swap()), dom.ErrInvalidArg)
+	r.ErrorIs(s.Cleanup(ctx, entity.UniversalReplicationID{}), dom.ErrInvalidArg)
 }
 
 func Test_Version_DestinationMismatch(t *testing.T) {
