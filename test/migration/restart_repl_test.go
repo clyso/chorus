@@ -16,6 +16,7 @@ package migration
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -82,6 +83,16 @@ func waitInitDone(t *testing.T, e app.EmbeddedEnv, id *pb.ReplicationID) *pb.Rep
 		return err == nil && repl.IsInitDone
 	}, e.WaitLong, e.RetryShort, "initial replication must be done")
 	return repl
+}
+
+func objectVersions(t *testing.T, c *mclient.Client, bucket, obj string) []string {
+	t.Helper()
+	var res []string
+	for o := range c.ListObjects(t.Context(), bucket, mclient.ListObjectsOptions{Prefix: obj, WithVersions: true}) {
+		require.NoError(t, o.Err)
+		res = append(res, o.VersionID)
+	}
+	return res
 }
 
 func Test_Restart_Bucket_Replication(t *testing.T) {
@@ -398,53 +409,26 @@ func TestRestartReplication_BucketAfterInitDone(t *testing.T) {
 func TestRestartReplication_UserAfterInitDone(t *testing.T) {
 	r := require.New(t)
 	e := app.SetupEmbedded(t, workerConf, proxyConf)
-	insp := newInspector(t)
 	ctx := t.Context()
 
 	const bucket, laterBucket = "restart-user", "restart-later"
 	fillBucket(t, e.MainClient, bucket, 2, 64)
 	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1"}
-	uid := entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy(user, "main", "f1"))
 	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
 	r.NoError(err)
 	waitInitDone(t, e, id)
 
-	// bucket created on the source only: its copy fails until restart creates it on the destination
 	r.NoError(e.MainClient.MakeBucket(ctx, laterBucket, mclient.MakeBucketOptions{}))
 	putObj(t, e.MainClient, laterBucket, "obj", "later")
 	putObj(t, e.MainClient, bucket, "obj-000000", "changed on source")
 
-	configDB := util.NewRedis(workerConf.Redis, workerConf.Redis.ConfigDB)
-	t.Cleanup(func() { r.NoError(configDB.Close()) })
-	generation, err := store.NewReplicationGenerationStore(configDB).Get(ctx, uid)
-	r.NoError(err)
-	queueSvc := tasks.NewQueueService(e.TaskClient, insp)
-	copyTask := tasks.MigrateObjCopyPayload{Bucket: laterBucket, Obj: tasks.ObjPayload{Name: "obj"}}
-	copyTask.SetReplicationID(uid, generation)
-	r.NoError(queueSvc.EnqueueTask(ctx, copyTask))
-	listTask := tasks.MigrateBucketListObjectsPayload{Bucket: "no-src"}
-	listTask.SetReplicationID(uid, generation)
-	r.NoError(queueSvc.EnqueueTask(ctx, listTask))
-	var repl *pb.Replication
-	r.Eventually(func() bool {
-		repl, err = e.PolicyClient.GetReplication(ctx, id)
-		return err == nil && repl.IsInitDone && repl.InitObjFailed == 1 && repl.InitListFailed == 1
-	}, e.WaitLong, e.RetryLong, "failed tasks must be counted")
-
 	_, err = e.PolicyClient.RestartReplication(ctx, id)
 	r.NoError(err)
-	repl, err = e.PolicyClient.GetReplication(ctx, id)
-	r.NoError(err)
-	r.Zero(repl.InitObjFailed, "restart resets failed init counters")
-	r.Zero(repl.InitListFailed, "restart resets failed init counters")
+	repl := waitInitDone(t, e, id)
 	r.NotNil(repl.RestartedAt)
-
-	waitInitDone(t, e, id)
 	for _, b := range []string{bucket, laterBucket} {
 		requireBucketsEqual(t, e, b)
 	}
-	repl, err = e.PolicyClient.GetReplication(ctx, id)
-	r.NoError(err)
 	r.Zero(repl.InitObjFailed + repl.InitListFailed)
 	r.Equal(repl.InitObjListed, repl.InitObjDone)
 
@@ -868,4 +852,83 @@ func TestRestartReplication_WorkerRestarted(t *testing.T) {
 	r.Equal(repl.InitObjListed, repl.InitObjDone)
 	r.Zero(repl.InitObjFailed + repl.InitListFailed)
 	r.False(repl.IsPaused)
+}
+
+// The fake S3 destination does not keep source version IDs.
+func TestRestartReplication_VersionedCopyPending(t *testing.T) {
+	tests := []struct {
+		name             string
+		restarts         int
+		dropped          bool
+		emptyDestination bool
+	}{
+		{name: "pending, two restarts, destination synced", restarts: 2},
+		{name: "dropped, destination empty", restarts: 1, dropped: true, emptyDestination: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := require.New(t)
+			ctx := t.Context()
+			wConf, err := app.DeepCopyStruct(workerConf)
+			r.NoError(err)
+			wConf.Features.Versioning = true
+			pConf, err := app.DeepCopyStruct(proxyConf)
+			r.NoError(err)
+			pConf.Features.Versioning = true
+			e := app.SetupEmbedded(t, wConf, pConf)
+			insp := asynq.NewInspector(util.NewRedisAsynq(wConf.Redis, wConf.Redis.QueueDB))
+			t.Cleanup(func() { r.NoError(insp.Close()) })
+			configDB := util.NewRedis(wConf.Redis, wConf.Redis.ConfigDB)
+			t.Cleanup(func() { r.NoError(configDB.Close()) })
+
+			const bucket, obj = "restart-versioned", "obj"
+			r.NoError(e.MainClient.MakeBucket(ctx, bucket, mclient.MakeBucketOptions{}))
+			r.NoError(e.MainClient.EnableVersioning(ctx, bucket))
+			for _, content := range []string{"v1", "v2", "v3"} {
+				putObj(t, e.MainClient, bucket, obj, content)
+			}
+			id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: new(bucket), ToBucket: new(bucket)}
+			uid := entity.UniversalFromBucketReplication(entity.NewBucketReplicationPolicy(user, "main", bucket, "f1", bucket))
+			listQ, copyQ := tasks.InitMigrationListQueue(uid), tasks.InitMigrationCopyQueue(uid)
+			_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+			r.NoError(err)
+			waitInitDone(t, e, id)
+			r.Len(objectVersions(t, e.F1Client, bucket, obj), 3, "initial replication copies all versions")
+			if tt.emptyDestination {
+				for _, v := range objectVersions(t, e.F1Client, bucket, obj) {
+					r.NoError(e.F1Client.RemoveObject(ctx, bucket, obj, mclient.RemoveObjectOptions{VersionID: v}))
+				}
+			}
+
+			generation, err := store.NewReplicationGenerationStore(configDB).Get(ctx, uid)
+			r.NoError(err)
+			copyTask := tasks.MigrateVersionedObjectPayload{Bucket: bucket, Prefix: obj}
+			copyTask.SetReplicationID(uid, generation)
+			payload, err := json.Marshal(copyTask)
+			r.NoError(err)
+			copyTaskID := "mgr:cov:" + uid.AsString() + ":" + bucket + ":" + obj
+			_, err = e.TaskClient.EnqueueContext(ctx, asynq.NewTask(tasks.TypeMigrateVersionedObject, payload),
+				asynq.Queue(copyQ), asynq.TaskID(copyTaskID), asynq.ProcessIn(time.Hour))
+			r.NoError(err)
+
+			for range tt.restarts {
+				_, err = e.PolicyClient.RestartReplication(ctx, id)
+				r.NoError(err)
+				r.Eventually(func() bool {
+					info, err := insp.GetQueueInfo(listQ)
+					return err == nil && info.Size == 0
+				}, e.WaitLong, e.RetryShort, "restart must list the bucket")
+			}
+			if tt.dropped {
+				r.NoError(insp.DeleteTask(copyQ, copyTaskID))
+				_, err = e.PolicyClient.RestartReplication(ctx, id)
+				r.NoError(err)
+			} else {
+				r.NoError(insp.RunTask(copyQ, copyTaskID))
+			}
+			waitInitDone(t, e, id)
+			src, dst := objectVersions(t, e.MainClient, bucket, obj), objectVersions(t, e.F1Client, bucket, obj)
+			r.Len(dst, len(src), "destination must have the source versions once")
+		})
+	}
 }

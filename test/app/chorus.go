@@ -57,6 +57,14 @@ var WorkerRetryConf = handler.Config{
 	CustomErrRetryInterval:   &asynqRetry,
 }
 
+func workerRetryConf(conf *handler.Config) *handler.Config {
+	res := WorkerRetryConf
+	if conf != nil {
+		res.CustomMaxRetry = conf.CustomMaxRetry
+	}
+	return &res
+}
+
 type Chorus struct {
 	PolicyClient  pb.PolicyClient
 	ChorusClient  pb.ChorusClient
@@ -136,7 +144,7 @@ func SetupChorusWithRedis(t testing.TB, redisAddr string, workerConf *worker.Con
 
 	workerConf, err := DeepCopyStruct(workerConf)
 	r.NoError(err, "unable to copy Worker settings")
-	workerConf.Worker = &WorkerRetryConf
+	workerConf.Worker = workerRetryConf(workerConf.Worker)
 
 	e := Chorus{
 		WaitShort:  waitShort,

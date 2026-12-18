@@ -161,7 +161,7 @@ func SetupEmbedded(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Con
 		RetryLong:  retryLong,
 	}
 
-	workerConf.Worker = &WorkerRetryConf
+	workerConf.Worker = workerRetryConf(workerConf.Worker)
 
 	redisAddr, mr := testutil.SetupRedisServer(t)
 	e.Redis = mr

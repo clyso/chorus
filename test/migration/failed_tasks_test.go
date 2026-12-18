@@ -17,8 +17,8 @@ package migration
 import (
 	"bytes"
 	"testing"
-	"time"
 
+	"github.com/hibiken/asynq"
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -29,13 +29,24 @@ import (
 	"github.com/clyso/chorus/pkg/tasks"
 	"github.com/clyso/chorus/pkg/util"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
+	"github.com/clyso/chorus/service/worker"
 	"github.com/clyso/chorus/test/app"
 )
 
+func confWithMaxRetry(t *testing.T) *worker.Config {
+	t.Helper()
+	conf, err := app.DeepCopyStruct(workerConf)
+	require.NoError(t, err)
+	conf.Worker.CustomMaxRetry = new(2)
+	return conf
+}
+
 func TestFailedTasks_DroppedAndCounted(t *testing.T) {
 	r := require.New(t)
-	e := app.SetupEmbedded(t, workerConf, proxyConf)
-	insp := newInspector(t)
+	conf := confWithMaxRetry(t)
+	e := app.SetupEmbedded(t, conf, proxyConf)
+	insp := asynq.NewInspector(util.NewRedisAsynq(conf.Redis, conf.Redis.QueueDB))
+	t.Cleanup(func() { r.NoError(insp.Close()) })
 	ctx := t.Context()
 
 	fillBucket(t, e.MainClient, "synced", 3, 64)
@@ -43,13 +54,10 @@ func TestFailedTasks_DroppedAndCounted(t *testing.T) {
 	uid := entity.UniversalFromUserReplication(entity.UserReplicationPolicy{User: user, FromStorage: "main", ToStorage: "f1"})
 	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
 	r.NoError(err)
-	r.Eventually(func() bool {
-		repl, err := e.PolicyClient.GetReplication(ctx, id)
-		return err == nil && repl.IsInitDone
-	}, e.WaitLong, e.RetryShort)
+	waitInitDone(t, e, id)
 	r.Equal(3, countObjs(e.F1Client, "synced"))
 
-	configDB := util.NewRedis(workerConf.Redis, workerConf.Redis.ConfigDB)
+	configDB := util.NewRedis(conf.Redis, conf.Redis.ConfigDB)
 	t.Cleanup(func() { r.NoError(configDB.Close()) })
 	generation, err := store.NewReplicationGenerationStore(configDB).Get(ctx, uid)
 	r.NoError(err)
@@ -58,25 +66,41 @@ func TestFailedTasks_DroppedAndCounted(t *testing.T) {
 	// bucket created on the source only: copies to it fail until it is created on the destination
 	const noDstBucket, initObj, eventObj = "no-dst", "init-obj", "event-obj"
 	r.NoError(e.MainClient.MakeBucket(ctx, noDstBucket, mclient.MakeBucketOptions{}))
-	put := func(c *mclient.Client, name string) {
-		t.Helper()
-		_, err := c.PutObject(ctx, noDstBucket, name, bytes.NewReader([]byte(name)), int64(len(name)), mclient.PutObjectOptions{})
-		r.NoError(err)
-	}
-	put(e.MainClient, initObj)
+	putObj(t, e.MainClient, noDstBucket, initObj, initObj)
 	copyTask := tasks.MigrateObjCopyPayload{Bucket: noDstBucket, Obj: tasks.ObjPayload{Name: initObj}}
 	copyTask.SetReplicationID(uid, generation)
 	r.NoError(queueSvc.EnqueueTask(ctx, copyTask))
 	listTask := tasks.MigrateBucketListObjectsPayload{Bucket: "no-src"}
 	listTask.SetReplicationID(uid, generation)
 	r.NoError(queueSvc.EnqueueTask(ctx, listTask))
-	put(e.ProxyClient, eventObj)
+	putObj(t, e.ProxyClient, noDstBucket, eventObj, eventObj)
 
-	var repl *pb.Replication
+	eventQueue := tasks.EventMigrationQueue(uid)
+	r.Eventually(func() bool {
+		info, err := insp.GetQueueInfo(eventQueue)
+		return err == nil && info.Retry == 1
+	}, e.WaitLong, e.RetryShort, "event task must be retried")
+	_, err = e.PolicyClient.PauseReplication(ctx, id)
+	r.NoError(err)
+	r.Eventually(func() bool {
+		info, err := insp.GetQueueInfo(eventQueue)
+		return err == nil && info.Pending == 1
+	}, e.WaitLong, e.RetryShort, "retried task must wait in the paused queue")
+	info, err := insp.GetQueueInfo(eventQueue)
+	r.NoError(err)
+	r.True(info.Paused)
+	repl, err := e.PolicyClient.GetReplication(ctx, id)
+	r.NoError(err)
+	r.True(repl.IsPaused)
+	r.Zero(repl.EventsFailed, "paused replication must not drop tasks")
+	r.EqualValues(1, repl.Events-repl.EventsDone, "task of paused replication stays unprocessed")
+	_, err = e.PolicyClient.ResumeReplication(ctx, id)
+	r.NoError(err)
+
 	r.Eventually(func() bool {
 		repl, err = e.PolicyClient.GetReplication(ctx, id)
 		return err == nil && repl.IsInitDone && repl.InitObjFailed == 1 && repl.InitListFailed == 1 && repl.EventsFailed == 1 && repl.Events == repl.EventsDone
-	}, e.WaitLong, e.RetryLong, "failed tasks must be dropped and counted")
+	}, e.WaitLong, e.RetryShort, "failed tasks must be dropped and counted")
 	r.Equal(repl.InitObjListed, repl.InitObjDone, "dropped task counts as done")
 	r.EqualValues(4, repl.InitObjListed)
 	r.EqualValues(1, repl.Events)
@@ -88,7 +112,7 @@ func TestFailedTasks_DroppedAndCounted(t *testing.T) {
 
 	r.NoError(e.F1Client.MakeBucket(ctx, noDstBucket, mclient.MakeBucketOptions{}))
 	r.NoError(queueSvc.EnqueueTask(ctx, copyTask), "dropped task must not block the same task")
-	put(e.ProxyClient, eventObj)
+	putObj(t, e.ProxyClient, noDstBucket, eventObj, eventObj)
 	r.Eventually(func() bool {
 		objs, err := listObjects(e.F1Client, noDstBucket, "")
 		return err == nil && len(objs) == 2
@@ -98,6 +122,19 @@ func TestFailedTasks_DroppedAndCounted(t *testing.T) {
 	r.EqualValues(1, repl.InitObjFailed)
 	r.EqualValues(1, repl.InitListFailed)
 	r.EqualValues(1, repl.EventsFailed)
+
+	_, err = e.PolicyClient.RestartReplication(ctx, id)
+	r.NoError(err)
+	repl, err = e.PolicyClient.GetReplication(ctx, id)
+	r.NoError(err)
+	r.Zero(repl.InitObjFailed, "restart resets failed init counters")
+	r.Zero(repl.InitListFailed, "restart resets failed init counters")
+	r.EqualValues(1, repl.EventsFailed, "restart keeps failed event counter")
+	repl = waitInitDone(t, e, id)
+	r.Zero(repl.InitObjFailed + repl.InitListFailed)
+	r.Equal(repl.InitObjListed, repl.InitObjDone)
+	requireBucketsEqual(t, e, "synced")
+	requireBucketsEqual(t, e, noDstBucket)
 }
 
 func TestFailedTasks_ArchivedTaskCountsAsDone(t *testing.T) {
@@ -178,13 +215,15 @@ func TestFailedTasks_DeleteWhileRetrying(t *testing.T) {
 	_, err := e.PolicyClient.DeleteReplication(ctx, failID)
 	r.NoError(err)
 
+	queues, err := insp.Queues()
+	r.NoError(err)
+	r.NotContains(queues, tasks.EventMigrationQueue(failUID), "delete must remove the queues")
 	configDB := util.NewRedis(workerConf.Redis, workerConf.Redis.ConfigDB)
 	t.Cleanup(func() { r.NoError(configDB.Close()) })
 	statusKey := "p:repl_status_bucket:" + user + ":main:f1:" + failBucket + ":" + failBucket
-	r.Never(func() bool {
-		n, err := configDB.Exists(ctx, statusKey).Result()
-		return err != nil || n != 0
-	}, 3*time.Second, e.RetryShort, "retrying task of deleted replication must not recreate its status")
+	n, err := configDB.Exists(ctx, statusKey).Result()
+	r.NoError(err)
+	r.Zero(n, "retrying task of deleted replication must not recreate its status")
 	_, err = e.PolicyClient.GetReplication(ctx, failID)
 	r.Equal(codes.NotFound, status.Code(err))
 
@@ -212,67 +251,4 @@ func TestFailedTasks_DeleteWhileRetrying(t *testing.T) {
 	r.NoError(err)
 	_, err = e.PolicyClient.GetReplication(ctx, failID)
 	r.Equal(codes.NotFound, status.Code(err))
-}
-
-func TestFailedTasks_PauseWhileRetrying(t *testing.T) {
-	r := require.New(t)
-	e := app.SetupEmbedded(t, workerConf, proxyConf)
-	insp := newInspector(t)
-	ctx := t.Context()
-
-	const bucket = "paused"
-	r.NoError(e.MainClient.MakeBucket(ctx, bucket, mclient.MakeBucketOptions{}))
-	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: new(bucket), ToBucket: new(bucket)}
-	uid := entity.UniversalFromBucketReplication(entity.NewBucketReplicationPolicy(user, "main", bucket, "f1", bucket))
-	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
-	r.NoError(err)
-	r.Eventually(func() bool {
-		repl, err := e.PolicyClient.GetReplication(ctx, id)
-		return err == nil && repl.IsInitDone
-	}, e.WaitLong, e.RetryShort)
-
-	r.NoError(e.F1Client.RemoveBucket(ctx, bucket))
-	putObj := func() {
-		t.Helper()
-		_, err := e.ProxyClient.PutObject(ctx, bucket, "obj", bytes.NewReader([]byte("obj")), 3, mclient.PutObjectOptions{})
-		r.NoError(err)
-	}
-	putObj()
-	queue := tasks.EventMigrationQueue(uid)
-	r.Eventually(func() bool {
-		info, err := insp.GetQueueInfo(queue)
-		return err == nil && info.Retry == 1
-	}, e.WaitLong, e.RetryShort, "event task must be retried")
-
-	_, err = e.PolicyClient.PauseReplication(ctx, id)
-	r.NoError(err)
-	info, err := insp.GetQueueInfo(queue)
-	r.NoError(err)
-	failedBefore := info.FailedTotal
-	time.Sleep(time.Second)
-	repl, err := e.PolicyClient.GetReplication(ctx, id)
-	r.NoError(err)
-	r.True(repl.IsPaused)
-	r.Zero(repl.EventsFailed, "paused replication must not drop tasks")
-	r.EqualValues(1, repl.Events-repl.EventsDone, "task of paused replication stays unprocessed")
-	info, err = insp.GetQueueInfo(queue)
-	r.NoError(err)
-	r.Equal(failedBefore, info.FailedTotal, "paused replication must not process tasks")
-	r.Equal(1, info.Size)
-
-	_, err = e.PolicyClient.ResumeReplication(ctx, id)
-	r.NoError(err)
-	r.Eventually(func() bool {
-		repl, err = e.PolicyClient.GetReplication(ctx, id)
-		return err == nil && repl.EventsFailed == 1 && repl.Events == repl.EventsDone
-	}, e.WaitLong, e.RetryShort, "failed task must be dropped and counted after resume")
-	r.EqualValues(1, repl.Events)
-	r.True(repl.IsInitDone)
-	r.Zero(repl.InitObjFailed + repl.InitListFailed)
-
-	r.NoError(e.F1Client.MakeBucket(ctx, bucket, mclient.MakeBucketOptions{}))
-	putObj()
-	r.Eventually(func() bool {
-		return countObjs(e.F1Client, bucket) == 1
-	}, e.WaitLong, e.RetryShort, "object must sync after its tasks were dropped")
 }
