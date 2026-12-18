@@ -597,20 +597,22 @@ type Replication struct {
 	// true if initial replication phase is done.
 	// Initial phase copies all data existing in source at the moment of
 	// replication creation.
+	// A task that failed permanently counts as finished: the phase can be done
+	// while init_obj_failed or init_list_failed is not 0.
 	IsInitDone bool `protobuf:"varint,5,opt,name=is_init_done,json=isInitDone,proto3" json:"is_init_done,omitempty"`
 	// Approximate number of objects listed during initial replication.
 	// Corresponds to total number of tasks created for initial replication queue.
 	InitObjListed int64 `protobuf:"varint,6,opt,name=init_obj_listed,json=initObjListed,proto3" json:"init_obj_listed,omitempty"`
 	// Approximate number of objects processed during initial replication.
 	// Corresponds to total number of tasks completed from initial replication
-	// queue.
+	// queue, including failed ones counted in init_obj_failed.
 	InitObjDone int64 `protobuf:"varint,7,opt,name=init_obj_done,json=initObjDone,proto3" json:"init_obj_done,omitempty"`
 	// Number of source data change events captured and queued for replication.
 	// Corresponds to total number of tasks created for event replication queue.
 	Events int64 `protobuf:"varint,8,opt,name=events,proto3" json:"events,omitempty"`
-	// Number of source data change events synced to destination.
+	// Number of source data change events processed.
 	// Corresponds to total number of tasks completed from event replication
-	// queue.
+	// queue, including failed ones counted in events_failed.
 	EventsDone int64 `protobuf:"varint,9,opt,name=events_done,json=eventsDone,proto3" json:"events_done,omitempty"`
 	// Approximate time lag for syncing events to destination.
 	// Corresponds to age of the oldest unprocessed task in event replication
@@ -631,7 +633,19 @@ type Replication struct {
 	// Read-only, computed by the server.
 	WebhookUrl string `protobuf:"bytes,16,opt,name=webhook_url,json=webhookUrl,proto3" json:"webhook_url,omitempty"`
 	// true if replication was created with storage.disableProxy.
-	DisableProxy  bool `protobuf:"varint,17,opt,name=disable_proxy,json=disableProxy,proto3" json:"disable_proxy,omitempty"`
+	DisableProxy bool `protobuf:"varint,17,opt,name=disable_proxy,json=disableProxy,proto3" json:"disable_proxy,omitempty"`
+	// Number of objects of the initial replication that failed permanently and
+	// were not copied. A task fails permanently when all its retries fail or
+	// when it fails with an error that a retry cannot fix. The worker then
+	// drops it and logs it at error level with its bucket and object.
+	InitObjFailed int64 `protobuf:"varint,18,opt,name=init_obj_failed,json=initObjFailed,proto3" json:"init_obj_failed,omitempty"`
+	// Number of bucket creation and listing tasks of the initial replication
+	// that failed permanently, see init_obj_failed. Objects they would have
+	// listed are not copied.
+	InitListFailed int64 `protobuf:"varint,19,opt,name=init_list_failed,json=initListFailed,proto3" json:"init_list_failed,omitempty"`
+	// Number of source data change events that failed permanently and were not
+	// synced, see init_obj_failed.
+	EventsFailed  int64 `protobuf:"varint,20,opt,name=events_failed,json=eventsFailed,proto3" json:"events_failed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -783,6 +797,27 @@ func (x *Replication) GetDisableProxy() bool {
 		return x.DisableProxy
 	}
 	return false
+}
+
+func (x *Replication) GetInitObjFailed() int64 {
+	if x != nil {
+		return x.InitObjFailed
+	}
+	return 0
+}
+
+func (x *Replication) GetInitListFailed() int64 {
+	if x != nil {
+		return x.InitListFailed
+	}
+	return 0
+}
+
+func (x *Replication) GetEventsFailed() int64 {
+	if x != nil {
+		return x.EventsFailed
+	}
+	return 0
 }
 
 // Request list of bucket available for replication for given user and from/to
@@ -2168,7 +2203,7 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\r_event_sourceJ\x04\b\n" +
 	"\x10\v\"S\n" +
 	"\x18ListReplicationsResponse\x127\n" +
-	"\freplications\x18\x01 \x03(\v2\x13.chorus.ReplicationR\freplications\"\xe4\x05\n" +
+	"\freplications\x18\x01 \x03(\v2\x13.chorus.ReplicationR\freplications\"\xdb\x06\n" +
 	"\vReplication\x12%\n" +
 	"\x02id\x18\x01 \x01(\v2\x15.chorus.ReplicationIDR\x02id\x12+\n" +
 	"\x04opts\x18\x02 \x01(\v2\x17.chorus.ReplicationOptsR\x04opts\x129\n" +
@@ -2195,7 +2230,10 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\fevent_source\x18\x0f \x01(\x0e2\x13.chorus.EventSourceR\veventSource\x12\x1f\n" +
 	"\vwebhook_url\x18\x10 \x01(\tR\n" +
 	"webhookUrl\x12#\n" +
-	"\rdisable_proxy\x18\x11 \x01(\bR\fdisableProxyB\x0e\n" +
+	"\rdisable_proxy\x18\x11 \x01(\bR\fdisableProxy\x12&\n" +
+	"\x0finit_obj_failed\x18\x12 \x01(\x03R\rinitObjFailed\x12(\n" +
+	"\x10init_list_failed\x18\x13 \x01(\x03R\x0einitListFailed\x12#\n" +
+	"\revents_failed\x18\x14 \x01(\x03R\feventsFailedB\x0e\n" +
 	"\f_switch_info\"\x98\x01\n" +
 	"\x17AvailableBucketsRequest\x12\x12\n" +
 	"\x04user\x18\x01 \x01(\tR\x04user\x12!\n" +

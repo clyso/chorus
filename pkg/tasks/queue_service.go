@@ -51,10 +51,13 @@ type QueueStats struct {
 	// Total number of times tasks in this queue finished processing, counting
 	// every retry and archival. asynq bumps this counter on success AND on each
 	// failed attempt, so it is NOT the number of successful tasks on its own.
-	// Successful tasks = ProcessedTotal - FailedTotal.
+	// Finished tasks = ProcessedTotal - FailedTotal: succeeded, or revoked
+	// (asynq.RevokeTask) after a failed attempt.
 	ProcessedTotal int
 	// Total number of failed processing attempts (retries + archived tasks).
 	FailedTotal int
+	// Number of archived tasks, included in Unprocessed.
+	Archived int
 
 	// Paused indicates whether the queue is paused.
 	// If true, tasks in the queue will not be processed.
@@ -95,6 +98,7 @@ func (q *queueService) Stats(ctx context.Context, queueName string) (*QueueStats
 		Unprocessed:    info.Size,
 		ProcessedTotal: info.ProcessedTotal,
 		FailedTotal:    info.FailedTotal,
+		Archived:       info.Archived,
 		Paused:         info.Paused,
 		MemoryUsage:    info.MemoryUsage,
 		Latency:        info.Latency,

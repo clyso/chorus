@@ -132,6 +132,11 @@ func (r *BucketReplicationStatusStore) UpdateOptionsOp(ctx context.Context, id e
 	return updateOptionsOp(ctx, r.status, id, status)
 }
 
+// IncrementFieldOp adds 1 to a counter field of the status. Returns dom.ErrNotFound if the status does not exist.
+func (r *BucketReplicationStatusStore) IncrementFieldOp(ctx context.Context, id entity.BucketReplicationPolicy, field string) OperationResult[int64] {
+	return r.status.IncrementFieldIfExistsOp(ctx, id, field)
+}
+
 func (r *BucketReplicationStatusStore) ArchieveOp(ctx context.Context, id entity.BucketReplicationPolicy) OperationStatus {
 	res := map[string]OperationStatus{}
 	res["set archived"] = r.status.SetFieldOp(ctx, id, "archived", true).Status()
@@ -235,6 +240,11 @@ func (r *UserReplicationStatusStore) AddOp(ctx context.Context, id entity.UserRe
 // UpdateOptionsOp writes the replication options of status and removes the ones that are nil. Other status fields are not changed.
 func (r *UserReplicationStatusStore) UpdateOptionsOp(ctx context.Context, id entity.UserReplicationPolicy, status entity.ReplicationStatus) OperationStatus {
 	return updateOptionsOp(ctx, r.status, id, status)
+}
+
+// IncrementFieldOp adds 1 to a counter field of the status. Returns dom.ErrNotFound if the status does not exist.
+func (r *UserReplicationStatusStore) IncrementFieldOp(ctx context.Context, id entity.UserReplicationPolicy, field string) OperationResult[int64] {
+	return r.status.IncrementFieldIfExistsOp(ctx, id, field)
 }
 
 func (r *UserReplicationStatusStore) ArchieveOp(ctx context.Context, id entity.UserReplicationPolicy) OperationStatus {

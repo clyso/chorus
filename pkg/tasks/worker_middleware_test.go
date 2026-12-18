@@ -13,6 +13,7 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/require"
 
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/testutil"
@@ -34,12 +35,17 @@ func Test_ReplicationMiddleware(t *testing.T) {
 		require.NoError(t, err)
 		return bytes
 	}
+	errHandler := errors.New("handler failed")
 	tests := []struct {
 		generationErr     error
+		handlerErr        error
 		name              string
 		queue             string
+		wantDropped       Queue
 		payload           []byte
 		currentGeneration int64
+		lastAttempt       bool
+		timeout           bool
 		wantProcessed     bool
 		wantGenerationGet bool
 		wantRetry         bool
@@ -70,6 +76,15 @@ func Test_ReplicationMiddleware(t *testing.T) {
 			wantGenerationGet: true,
 		},
 		{
+			name:              "task of deleted replication on last attempt",
+			queue:             InitMigrationCopyQueue(replID),
+			payload:           payloadWithGeneration(1),
+			currentGeneration: 2,
+			lastAttempt:       true,
+			handlerErr:        errHandler,
+			wantGenerationGet: true,
+		},
+		{
 			name:              "legacy task of legacy replication",
 			queue:             InitMigrationListQueue(replID),
 			payload:           []byte(fmt.Sprintf(`{"ID":%q}`, replID.AsString())),
@@ -93,6 +108,23 @@ func Test_ReplicationMiddleware(t *testing.T) {
 			wantProcessed:     true,
 		},
 		{
+			name:          "not replication queue, non-retryable error",
+			queue:         string(QueueDiffFix) + ":test",
+			payload:       payloadWithGeneration(0),
+			handlerErr:    fmt.Errorf("%w: %w", errHandler, asynq.SkipRetry),
+			wantProcessed: true,
+			wantArchived:  true,
+		},
+		{
+			name:          "not replication queue, last attempt",
+			queue:         string(QueueDiffFix) + ":test",
+			payload:       payloadWithGeneration(0),
+			handlerErr:    errHandler,
+			lastAttempt:   true,
+			wantProcessed: true,
+			wantArchived:  true,
+		},
+		{
 			name:              "generation get error",
 			queue:             EventMigrationQueue(replID),
 			payload:           payloadWithGeneration(2),
@@ -101,14 +133,125 @@ func Test_ReplicationMiddleware(t *testing.T) {
 			wantRetry:         true,
 		},
 		{
-			name:         "unparseable payload",
-			queue:        EventMigrationQueue(replID),
-			payload:      []byte("not json"),
-			wantArchived: true,
+			name:              "generation get error on last attempt",
+			queue:             InitMigrationListQueue(replID),
+			payload:           payloadWithGeneration(2),
+			generationErr:     errors.New("redis is down"),
+			lastAttempt:       true,
+			wantGenerationGet: true,
+			wantDropped:       QueueMigrateListObjectsPrefix,
 		},
+		{
+			name:    "unparseable payload",
+			queue:   EventMigrationQueue(replID),
+			payload: []byte("not json"),
+		},
+		{
+			name:              "handler error",
+			queue:             EventMigrationQueue(replID),
+			payload:           payloadWithGeneration(2),
+			currentGeneration: 2,
+			handlerErr:        errHandler,
+			wantProcessed:     true,
+			wantGenerationGet: true,
+			wantTagging:       true,
+			wantRetry:         true,
+		},
+		{
+			name:              "handler error on last attempt",
+			queue:             EventMigrationQueue(replID),
+			payload:           payloadWithGeneration(2),
+			currentGeneration: 2,
+			handlerErr:        errHandler,
+			lastAttempt:       true,
+			wantProcessed:     true,
+			wantGenerationGet: true,
+			wantTagging:       true,
+			wantDropped:       QueueEventsPrefix,
+		},
+		{
+			name:              "non-retryable handler error",
+			queue:             InitMigrationCopyQueue(replID),
+			payload:           payloadWithGeneration(2),
+			currentGeneration: 2,
+			handlerErr:        fmt.Errorf("%w: %w", errHandler, asynq.SkipRetry),
+			wantProcessed:     true,
+			wantGenerationGet: true,
+			wantTagging:       true,
+			wantDropped:       QueueMigrateCopyObjectPrefix,
+		},
+		{
+			name:              "rate limit",
+			queue:             InitMigrationCopyQueue(replID),
+			payload:           payloadWithGeneration(2),
+			currentGeneration: 2,
+			handlerErr:        &dom.ErrRateLimitExceeded{RetryIn: time.Minute},
+			wantProcessed:     true,
+			wantGenerationGet: true,
+			wantTagging:       true,
+			wantRetry:         true,
+		},
+		{
+			name:              "rate limit on last attempt after failed retries is dropped",
+			queue:             InitMigrationCopyQueue(replID),
+			payload:           payloadWithGeneration(2),
+			currentGeneration: 2,
+			handlerErr:        &dom.ErrRateLimitExceeded{RetryIn: time.Minute},
+			lastAttempt:       true,
+			wantProcessed:     true,
+			wantGenerationGet: true,
+			wantTagging:       true,
+			wantDropped:       QueueMigrateCopyObjectPrefix,
+		},
+		{
+			name:          "switch queue, last attempt",
+			queue:         string(QueueAPI),
+			payload:       payloadWithGeneration(2),
+			handlerErr:    errHandler,
+			lastAttempt:   true,
+			wantProcessed: true,
+			wantArchived:  true,
+		},
+		{
+			name:          "diff queue, last attempt",
+			queue:         string(QueueDiff) + ":test",
+			payload:       payloadWithGeneration(2),
+			handlerErr:    errHandler,
+			lastAttempt:   true,
+			wantProcessed: true,
+			wantArchived:  true,
+		},
+		{
+			name:              "timeout on last attempt is archived, not counted",
+			queue:             InitMigrationCopyQueue(replID),
+			payload:           payloadWithGeneration(2),
+			currentGeneration: 2,
+			lastAttempt:       true,
+			timeout:           true,
+			wantProcessed:     true,
+			wantGenerationGet: true,
+			wantTagging:       true,
+			wantArchived:      true,
+		},
+		{
+			name:              "timeout before last attempt is retried",
+			queue:             EventMigrationQueue(replID),
+			payload:           payloadWithGeneration(2),
+			currentGeneration: 2,
+			timeout:           true,
+			wantProcessed:     true,
+			wantGenerationGet: true,
+			wantTagging:       true,
+			wantRetry:         true,
+		},
+	}
+	type dropped struct {
+		id    entity.UniversalReplicationID
+		queue Queue
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			r := require.New(t)
 			ctx := t.Context()
 			c := testutil.SetupRedis(t)
@@ -119,22 +262,40 @@ func Test_ReplicationMiddleware(t *testing.T) {
 
 			var mu sync.Mutex
 			var requestedIDs []entity.UniversalReplicationID
+			var droppedTasks []dropped
 			generationAndStatus := func(_ context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				requestedIDs = append(requestedIDs, id)
 				return tt.currentGeneration, replicationStatus, tt.generationErr
 			}
+			countDropped := func(_ context.Context, id entity.UniversalReplicationID, queue Queue) error {
+				mu.Lock()
+				defer mu.Unlock()
+				droppedTasks = append(droppedTasks, dropped{id: id, queue: queue})
+				return nil
+			}
 			var processed, tagging atomic.Bool
-			handler := ReplicationMiddleware(generationAndStatus)(asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
+			handler := ReplicationMiddleware(generationAndStatus, countDropped)(asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
 				tagging.Store(features.Tagging(ctx))
 				processed.Store(true)
-				return nil
+				if tt.timeout {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return tt.handlerErr
 			}))
 			stop := registerHandler(t, ctx, c, tt.queue, handler.ProcessTask)
 			defer stop()
 
-			_, err := client.EnqueueContext(ctx, asynq.NewTask(TypeObjectSync, tt.payload), asynq.Queue(tt.queue))
+			opts := []asynq.Option{asynq.Queue(tt.queue)}
+			if tt.lastAttempt {
+				opts = append(opts, asynq.MaxRetry(0))
+			}
+			if tt.timeout {
+				opts = append(opts, asynq.Timeout(time.Second))
+			}
+			_, err := client.EnqueueContext(ctx, asynq.NewTask(TypeObjectSync, tt.payload), opts...)
 			r.NoError(err)
 
 			wantRetry, wantArchived := 0, 0
@@ -146,7 +307,7 @@ func Test_ReplicationMiddleware(t *testing.T) {
 			}
 			r.Eventually(func() bool {
 				info, err := inspector.GetQueueInfo(tt.queue)
-				return err == nil && info.Size == wantRetry+wantArchived && info.Retry == wantRetry && info.Archived == wantArchived
+				return err == nil && info.ProcessedTotal == 1 && info.Size == wantRetry+wantArchived && info.Retry == wantRetry && info.Archived == wantArchived
 			}, 5*time.Second, 10*time.Millisecond, "task reaches expected state")
 			r.Equal(tt.wantProcessed, processed.Load())
 			r.Equal(tt.wantTagging, tagging.Load(), "replication options apply only to tasks in replication queues")
@@ -157,6 +318,11 @@ func Test_ReplicationMiddleware(t *testing.T) {
 				r.Equal([]entity.UniversalReplicationID{replID}, requestedIDs)
 			} else {
 				r.Empty(requestedIDs)
+			}
+			if tt.wantDropped != "" {
+				r.Equal([]dropped{{id: replID, queue: tt.wantDropped}}, droppedTasks)
+			} else {
+				r.Empty(droppedTasks, "only failed last attempts of replication tasks are counted")
 			}
 		})
 	}

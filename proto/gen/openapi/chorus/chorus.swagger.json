@@ -1507,7 +1507,7 @@
         },
         "isInitDone": {
           "type": "boolean",
-          "description": "true if initial replication phase is done.\nInitial phase copies all data existing in source at the moment of\nreplication creation."
+          "description": "true if initial replication phase is done.\nInitial phase copies all data existing in source at the moment of\nreplication creation.\nA task that failed permanently counts as finished: the phase can be done\nwhile init_obj_failed or init_list_failed is not 0."
         },
         "initObjListed": {
           "type": "string",
@@ -1517,7 +1517,7 @@
         "initObjDone": {
           "type": "string",
           "format": "int64",
-          "description": "Approximate number of objects processed during initial replication.\nCorresponds to total number of tasks completed from initial replication\nqueue."
+          "description": "Approximate number of objects processed during initial replication.\nCorresponds to total number of tasks completed from initial replication\nqueue, including failed ones counted in init_obj_failed."
         },
         "events": {
           "type": "string",
@@ -1527,7 +1527,7 @@
         "eventsDone": {
           "type": "string",
           "format": "int64",
-          "description": "Number of source data change events synced to destination.\nCorresponds to total number of tasks completed from event replication\nqueue."
+          "description": "Number of source data change events processed.\nCorresponds to total number of tasks completed from event replication\nqueue, including failed ones counted in events_failed."
         },
         "eventLag": {
           "type": "string",
@@ -1559,6 +1559,21 @@
         "disableProxy": {
           "type": "boolean",
           "description": "true if replication was created with storage.disableProxy."
+        },
+        "initObjFailed": {
+          "type": "string",
+          "format": "int64",
+          "description": "Number of objects of the initial replication that failed permanently and\nwere not copied. A task fails permanently when all its retries fail or\nwhen it fails with an error that a retry cannot fix. The worker then\ndrops it and logs it at error level with its bucket and object."
+        },
+        "initListFailed": {
+          "type": "string",
+          "format": "int64",
+          "description": "Number of bucket creation and listing tasks of the initial replication\nthat failed permanently, see init_obj_failed. Objects they would have\nlisted are not copied."
+        },
+        "eventsFailed": {
+          "type": "string",
+          "format": "int64",
+          "description": "Number of source data change events that failed permanently and were not\nsynced, see init_obj_failed."
         }
       },
       "description": "Represents specification and status of user-level or bucket-level\nreplication."
