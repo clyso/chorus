@@ -19,6 +19,7 @@ package s3client
 import (
 	"context"
 	"io"
+	"net/http"
 
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/lifecycle"
@@ -230,4 +231,71 @@ func (s *S3) PutObject(ctx context.Context, bucketName, objectName string, reade
 	defer s.metricsSvc.Count(xctx.GetFlow(ctx), s.name, s3.PutObject.String())
 	defer s.metricsSvc.Upload(xctx.GetFlow(ctx), s.name, bucketName, int(size))
 	return s.Client.PutObject(ctx, bucketName, objectName, reader, size, opts)
+}
+
+// GetObjectStream does a single GET, without the reopening and seeking of GetObject.
+// Pass PartNumber or a Range in opts to read a part.
+func (s *S3) GetObjectStream(ctx context.Context, bucketName, objectName string, opts mclient.GetObjectOptions) (io.ReadCloser, mclient.ObjectInfo, http.Header, error) {
+	ctx, span := otel.Tracer("").Start(ctx, s3.GetObject.String())
+	span.SetAttributes(attribute.String("storage", s.name), attribute.String("user", s.user))
+	defer span.End()
+	defer s.metricsSvc.Count(xctx.GetFlow(ctx), s.name, s3.GetObject.String())
+	body, info, header, err := s.core().GetObject(ctx, bucketName, objectName, opts)
+	if err == nil {
+		s.metricsSvc.Download(xctx.GetFlow(ctx), s.name, bucketName, int(info.Size))
+	}
+	return body, info, header, err
+}
+
+func (s *S3) NewMultipartUpload(ctx context.Context, bucketName, objectName string, opts mclient.PutObjectOptions) (string, error) {
+	ctx, span := otel.Tracer("").Start(ctx, s3.CreateMultipartUpload.String())
+	span.SetAttributes(attribute.String("storage", s.name), attribute.String("user", s.user))
+	defer span.End()
+	defer s.metricsSvc.Count(xctx.GetFlow(ctx), s.name, s3.CreateMultipartUpload.String())
+	return s.core().NewMultipartUpload(ctx, bucketName, objectName, opts)
+}
+
+func (s *S3) PutObjectPart(ctx context.Context, bucketName, objectName, uploadID string, partNumber int, reader io.Reader, size int64, opts mclient.PutObjectPartOptions) (mclient.ObjectPart, error) {
+	ctx, span := otel.Tracer("").Start(ctx, s3.UploadPart.String())
+	span.SetAttributes(attribute.String("storage", s.name), attribute.String("user", s.user))
+	defer span.End()
+	defer s.metricsSvc.Count(xctx.GetFlow(ctx), s.name, s3.UploadPart.String())
+	defer s.metricsSvc.Upload(xctx.GetFlow(ctx), s.name, bucketName, int(size))
+	return s.core().PutObjectPart(ctx, bucketName, objectName, uploadID, partNumber, reader, size, opts)
+}
+
+func (s *S3) ListMultipartUploads(ctx context.Context, bucketName, prefix, keyMarker, uploadIDMarker, delimiter string, maxUploads int) (mclient.ListMultipartUploadsResult, error) {
+	ctx, span := otel.Tracer("").Start(ctx, s3.ListMultipartUploads.String())
+	span.SetAttributes(attribute.String("storage", s.name), attribute.String("user", s.user))
+	defer span.End()
+	defer s.metricsSvc.Count(xctx.GetFlow(ctx), s.name, s3.ListMultipartUploads.String())
+	return s.core().ListMultipartUploads(ctx, bucketName, prefix, keyMarker, uploadIDMarker, delimiter, maxUploads)
+}
+
+func (s *S3) ListObjectParts(ctx context.Context, bucketName, objectName, uploadID string, partNumberMarker, maxParts int) (mclient.ListObjectPartsResult, error) {
+	ctx, span := otel.Tracer("").Start(ctx, s3.ListParts.String())
+	span.SetAttributes(attribute.String("storage", s.name), attribute.String("user", s.user))
+	defer span.End()
+	defer s.metricsSvc.Count(xctx.GetFlow(ctx), s.name, s3.ListParts.String())
+	return s.core().ListObjectParts(ctx, bucketName, objectName, uploadID, partNumberMarker, maxParts)
+}
+
+func (s *S3) CompleteMultipartUpload(ctx context.Context, bucketName, objectName, uploadID string, parts []mclient.CompletePart, opts mclient.PutObjectOptions) (mclient.UploadInfo, error) {
+	ctx, span := otel.Tracer("").Start(ctx, s3.CompleteMultipartUpload.String())
+	span.SetAttributes(attribute.String("storage", s.name), attribute.String("user", s.user))
+	defer span.End()
+	defer s.metricsSvc.Count(xctx.GetFlow(ctx), s.name, s3.CompleteMultipartUpload.String())
+	return s.core().CompleteMultipartUpload(ctx, bucketName, objectName, uploadID, parts, opts)
+}
+
+func (s *S3) AbortMultipartUpload(ctx context.Context, bucketName, objectName, uploadID string) error {
+	ctx, span := otel.Tracer("").Start(ctx, s3.AbortMultipartUpload.String())
+	span.SetAttributes(attribute.String("storage", s.name), attribute.String("user", s.user))
+	defer span.End()
+	defer s.metricsSvc.Count(xctx.GetFlow(ctx), s.name, s3.AbortMultipartUpload.String())
+	return s.core().AbortMultipartUpload(ctx, bucketName, objectName, uploadID)
+}
+
+func (s *S3) core() mclient.Core {
+	return mclient.Core{Client: s.Client}
 }
