@@ -47,7 +47,7 @@ func (s *svc) HandleAccountUpdate(ctx context.Context, t *asynq.Task) (err error
 		return err
 	}
 
-	lock, err := s.userLocker.Lock(ctx, "upd"+p.ID.User())
+	lock, err := s.metaLocker.Lock(ctx, p.ID.User())
 	if err != nil {
 		return err
 	}
