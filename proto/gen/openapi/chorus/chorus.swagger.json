@@ -543,6 +543,41 @@
         ]
       }
     },
+    "/replication/restart": {
+      "put": {
+        "summary": "Restarts initial replication of given replication: copies source objects\nthat are missing on the destination or differ in ETag or size. Use it when\ndestination objects are missing or different, e.g. after fixing the cause\nof init_obj_failed or init_list_failed. Does not delete destination\nobjects deleted from the source. A user-level replication also replicates\nbuckets created on the source without the Chorus proxy.\nIf the call fails, call it again.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is paused, archived or has a switch\n  in progress.",
+        "operationId": "Policy_RestartReplication",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googleRpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": "Represents user-level and bucket-level replication source and destination\ntargets.\n- User-level replicates all existing and future buckets of the user.\n- Bucket-level  replicates a single bucket.",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/chorusReplicationID"
+            }
+          }
+        ],
+        "tags": [
+          "Policy"
+        ]
+      }
+    },
     "/replication/resume": {
       "put": {
         "summary": "Resumes given replication",
@@ -1507,17 +1542,17 @@
         },
         "isInitDone": {
           "type": "boolean",
-          "description": "true if initial replication phase is done.\nInitial phase copies all data existing in source at the moment of\nreplication creation.\nA task that failed permanently counts as finished: the phase can be done\nwhile init_obj_failed or init_list_failed is not 0."
+          "description": "true if initial replication phase is done.\nInitial phase copies all data existing in source at the moment of\nreplication creation or of the last RestartReplication call.\nCan be true while init_obj_failed or init_list_failed is not 0."
         },
         "initObjListed": {
           "type": "string",
           "format": "int64",
-          "description": "Approximate number of objects listed during initial replication.\nCorresponds to total number of tasks created for initial replication queue."
+          "description": "Approximate number of objects listed during initial replication.\nCorresponds to total number of tasks created for initial replication queue.\nObjects listed again by RestartReplication are counted again."
         },
         "initObjDone": {
           "type": "string",
           "format": "int64",
-          "description": "Approximate number of objects processed during initial replication.\nCorresponds to total number of tasks completed from initial replication\nqueue, including failed ones counted in init_obj_failed."
+          "description": "Approximate number of objects processed during initial replication.\nCorresponds to total number of tasks completed from initial replication\nqueue. Includes init_obj_failed."
         },
         "events": {
           "type": "string",
@@ -1527,7 +1562,7 @@
         "eventsDone": {
           "type": "string",
           "format": "int64",
-          "description": "Number of source data change events processed.\nCorresponds to total number of tasks completed from event replication\nqueue, including failed ones counted in events_failed."
+          "description": "Number of source data change events processed.\nCorresponds to total number of tasks completed from event replication\nqueue. Includes events_failed."
         },
         "eventLag": {
           "type": "string",
@@ -1563,17 +1598,22 @@
         "initObjFailed": {
           "type": "string",
           "format": "int64",
-          "description": "Number of objects of the initial replication that failed permanently and\nwere not copied. A task fails permanently when all its retries fail or\nwhen it fails with an error that a retry cannot fix. The worker then\ndrops it and logs it at error level with its bucket and object."
+          "description": "Number of objects initial replication could not copy. Errors are in the\nworker logs. Reset to 0 by RestartReplication."
         },
         "initListFailed": {
           "type": "string",
           "format": "int64",
-          "description": "Number of bucket creation and listing tasks of the initial replication\nthat failed permanently, see init_obj_failed. Objects they would have\nlisted are not copied."
+          "description": "Number of buckets initial replication could not create and object\nlistings it could not complete. Objects in them are not copied. Errors are\nin the worker logs. Reset to 0 by RestartReplication."
         },
         "eventsFailed": {
           "type": "string",
           "format": "int64",
-          "description": "Number of source data change events that failed permanently and were not\nsynced, see init_obj_failed."
+          "description": "Number of source data change events that could not be synced to\ndestination. Errors are in the worker logs. Not reset by\nRestartReplication."
+        },
+        "restartedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Time of the last RestartReplication call."
         }
       },
       "description": "Represents specification and status of user-level or bucket-level\nreplication."

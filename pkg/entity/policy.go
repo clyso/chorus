@@ -104,7 +104,8 @@ func NewBucketRoutingPolicyID(user string, bucket string) BucketRoutingPolicyID 
 type ReplicationStatus struct {
 	CreatedAt time.Time `redis:"created_at"`
 
-	ArchivedAt *time.Time `redis:"archived_at,omitempty"`
+	ArchivedAt  *time.Time `redis:"archived_at,omitempty"`
+	RestartedAt *time.Time `redis:"restarted_at,omitempty"`
 
 	Versioning        *bool `redis:"versioning,omitempty"`
 	Tagging           *bool `redis:"tagging,omitempty"`

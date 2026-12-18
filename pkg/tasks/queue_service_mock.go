@@ -33,6 +33,13 @@ func (q *QueueServiceMock) EnqueueTask(ctx context.Context, task any) error {
 	return nil
 }
 
+func (q *QueueServiceMock) RemoveTasks(ctx context.Context, queueName string) (int, error) {
+	if _, ok := q.Queues[queueName]; ok {
+		q.Queues[queueName] = 0
+	}
+	return 0, nil
+}
+
 // InitReplicationInProgress test helper to initialize queues for replication in progress
 func (q *QueueServiceMock) InitReplicationInProgress(id entity.UniversalReplicationID) {
 	queue := InitMigrationListQueue(id)

@@ -72,16 +72,10 @@ func (s *svc) HandleMigrationObjCopy(ctx context.Context, t *asynq.Task) (err er
 	if err != nil {
 		return fmt.Errorf("migration obj copy: unable to get obj meta: %w", err)
 	}
-	fromVer, toVer := versions.From, versions.To
-
+	fromVer := versions.From
 	isDiffFix := t.Type() == tasks.TypeDiffFixCopyS3
-	if !isDiffFix && fromVer != 0 && fromVer <= toVer {
-		logger.Info().Int("from_ver", fromVer).Int("to_ver", toVer).Msg("migration obj copy: identical from/to obj version: skip copy")
-		return nil
-	}
-	if isDiffFix {
-		logger.Info().Int("from_ver", fromVer).Int("to_ver", toVer).Msg("diff fix copy: proceeding with copy despite version check")
-	}
+	// Version metadata is not checked: the object may have changed on the source or destination since it was
+	// synced, e.g. before a restart of the initial replication. CopyObject skips objects identical on the destination.
 	// 1. sync obj meta and content
 	err = lock.Do(ctx, time.Second*2, func() error {
 		return s.copySvc.CopyObject(ctx, p.ID.User(), copy.File{
@@ -108,7 +102,8 @@ func (s *svc) HandleMigrationObjCopy(ctx context.Context, t *asynq.Task) (err er
 	if fromVer != 0 {
 		destination := meta.Destination{Storage: p.ID.ToStorage(), Bucket: toBucket}
 		err = s.versionSvc.UpdateIfGreater(ctx, p.ID, domObj, destination, fromVer)
-		if err != nil {
+		// already exists: the destination version is fromVer or newer
+		if err != nil && !errors.Is(err, dom.ErrAlreadyExists) {
 			return fmt.Errorf("migration obj copy: unable to update obj meta: %w", err)
 		}
 	}

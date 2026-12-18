@@ -148,21 +148,39 @@ func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID e
 		}
 	}()
 
-	// create s3/swift task:
-	var task tasks.ReplicationTask
-	storageType := h.credsSvc.Storages()[replicationID.FromStorage]
-	switch storageType {
-	case dom.S3:
-		task = &tasks.MigrateS3UserPayload{}
-	case dom.Swift:
-		task = &tasks.SwiftAccountMigrationPayload{}
-	default:
-		return fmt.Errorf("%w: unsupported storage type %s for user replication", dom.ErrInvalidArg, storageType)
-	}
-	// enqueue
 	uid := entity.UniversalFromUserReplication(replicationID)
+	task, err := h.initReplicationTask(uid)
+	if err != nil {
+		return err
+	}
 	task.SetReplicationID(uid, generation)
 	return h.queueSvc.EnqueueTask(ctx, task)
+}
+
+// initReplicationTask returns the first task of the initial replication. The caller sets its replication ID.
+func (h *policyHandlers) initReplicationTask(uid entity.UniversalReplicationID) (tasks.ReplicationTask, error) {
+	storageType := h.credsSvc.Storages()[uid.FromStorage()]
+	if _, ok := uid.AsUserID(); ok {
+		switch storageType {
+		case dom.S3:
+			return &tasks.MigrateS3UserPayload{}, nil
+		case dom.Swift:
+			return &tasks.SwiftAccountMigrationPayload{}, nil
+		default:
+			return nil, fmt.Errorf("%w: unsupported storage type %s for user replication", dom.ErrInvalidArg, storageType)
+		}
+	}
+	if bucketRepl, ok := uid.AsBucketID(); ok {
+		switch storageType {
+		case dom.S3:
+			return &tasks.BucketCreatePayload{Bucket: bucketRepl.FromBucket}, nil
+		case dom.Swift:
+			return &tasks.SwiftContainerMigrationPayload{Bucket: bucketRepl.FromBucket}, nil
+		default:
+			return nil, fmt.Errorf("%w: unsupported storage type %s for bucket replication", dom.ErrInvalidArg, storageType)
+		}
+	}
+	return nil, fmt.Errorf("%w: invalid replication ID", dom.ErrInvalidArg)
 }
 
 func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID entity.BucketReplicationPolicy, req *pb.AddReplicationRequest) error {
@@ -224,21 +242,12 @@ func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID
 	if err != nil {
 		return fmt.Errorf("%w: unable to create agent bucket notification", err)
 	}
-	// create task
-	var task tasks.ReplicationTask
-	switch storageType {
-	case dom.S3:
-		task = &tasks.BucketCreatePayload{
-			Bucket: replicationID.FromBucket,
-		}
-	case dom.Swift:
-		task = &tasks.SwiftContainerMigrationPayload{
-			Bucket: replicationID.FromBucket,
-		}
-	default:
-		return fmt.Errorf("%w: unsupported storage type %s for bucket replication", dom.ErrInvalidArg, storageType)
+	uid := entity.UniversalFromBucketReplication(replicationID)
+	task, err := h.initReplicationTask(uid)
+	if err != nil {
+		return err
 	}
-	task.SetReplicationID(entity.UniversalFromBucketReplication(replicationID), generation)
+	task.SetReplicationID(uid, generation)
 	return h.queueSvc.EnqueueTask(ctx, task)
 }
 
@@ -607,6 +616,59 @@ func (h *policyHandlers) ResumeReplication(ctx context.Context, req *pb.Replicat
 		return nil, err
 	}
 	return &emptypb.Empty{}, nil
+}
+
+func (h *policyHandlers) RestartReplication(ctx context.Context, req *pb.ReplicationID) (*emptypb.Empty, error) {
+	uid, err := pbToReplicationID(req)
+	if err != nil {
+		return nil, err
+	}
+	// lock order: user, then replication
+	err = h.inUserLock(ctx, req.User, func() error {
+		return h.inReplicationLock(ctx, uid, func() error {
+			return h.restartReplication(ctx, uid)
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &emptypb.Empty{}, nil
+}
+
+func (h *policyHandlers) restartReplication(ctx context.Context, uid entity.UniversalReplicationID) error {
+	task, err := h.initReplicationTask(uid)
+	if err != nil {
+		return err
+	}
+	if err := h.policySvc.RestartReplication(ctx, uid); err != nil {
+		return err
+	}
+	generation, err := h.policySvc.GetReplicationGeneration(ctx, uid)
+	if err != nil {
+		return err
+	}
+	logger := zerolog.Ctx(ctx).With().Str("replication_id", uid.AsString()).Logger()
+	// the queue is not paused: a running list task may enqueue new tasks until it is canceled
+	active, err := h.queueSvc.RemoveTasks(ctx, tasks.InitMigrationListQueue(uid))
+	if err != nil {
+		return fmt.Errorf("unable to remove init replication list tasks: %w", err)
+	}
+	if active != 0 {
+		logger.Warn().Int("active_tasks", active).Msg("restart replication: list tasks are still active after cancel")
+	}
+	if err := h.objectListStateStore.DeleteForReplication(ctx, uid); err != nil {
+		return fmt.Errorf("unable to delete list obj metadata: %w", err)
+	}
+	if err := h.bucketListStateStore.DeleteForReplication(ctx, uid); err != nil {
+		return fmt.Errorf("unable to delete list bucket metadata: %w", err)
+	}
+	// a task with the same ID that is still active lists from the start when it is retried
+	task.SetReplicationID(uid, generation)
+	if err := h.queueSvc.EnqueueTask(ctx, task); err != nil {
+		return fmt.Errorf("unable to enqueue init replication task: %w", err)
+	}
+	logger.Info().Msg("replication restarted")
+	return nil
 }
 
 func (h *policyHandlers) StreamReplication(req *pb.ReplicationID, server grpc.ServerStreamingServer[pb.Replication]) error {

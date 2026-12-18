@@ -382,3 +382,62 @@ func Test_queueService_StopPurge(t *testing.T) {
 	r.NoError(err)
 	r.False(paused, "queue created after purge is not paused")
 }
+
+func Test_queueService_RemoveTasks(t *testing.T) {
+	ctx := t.Context()
+	c := testutil.SetupRedis(t)
+	inspector := asynq.NewInspectorFromRedisClient(c)
+	defer inspector.Close()
+	client := asynq.NewClientFromRedisClient(c)
+	defer client.Close()
+	qs := NewQueueService(client, inspector)
+	r := require.New(t)
+	const queue = "test-queue-remove"
+
+	active, err := qs.RemoveTasks(ctx, queue)
+	r.NoError(err, "missing queue has no tasks to remove")
+	r.Zero(active)
+
+	enqueue := func(id string, opts ...asynq.Option) {
+		t.Helper()
+		_, err := client.EnqueueContext(ctx, asynq.NewTask("test-task", nil), append(opts, asynq.Queue(queue), asynq.TaskID(id))...)
+		r.NoError(err)
+	}
+	enqueue("retry")
+	enqueue("active")
+	started := make(chan struct{}, 10)
+	stop := registerHandler(t, ctx, c, queue, func(ctx context.Context, t *asynq.Task) error {
+		if id, _ := asynq.GetTaskID(ctx); id == "retry" {
+			return errors.New("failed")
+		}
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	defer stop()
+	<-started
+	enqueue("pending")
+	enqueue("scheduled", asynq.ProcessIn(time.Hour))
+	enqueue("archived", asynq.ProcessIn(time.Hour))
+	r.NoError(inspector.ArchiveTask(queue, "archived"))
+	info, err := inspector.GetQueueInfo(queue)
+	r.NoError(err)
+	r.Equal(1, info.Active)
+	r.Equal(1, info.Pending)
+	r.Equal(1, info.Scheduled)
+	r.Equal(1, info.Retry)
+	r.Equal(1, info.Archived)
+
+	active, err = qs.RemoveTasks(ctx, queue)
+	r.NoError(err)
+	r.Zero(active, "canceled task is no longer active")
+	info, err = inspector.GetQueueInfo(queue)
+	r.NoError(err)
+	r.Zero(info.Size, "all tasks are removed, including the canceled one returned for retry")
+	r.False(info.Paused, "queue is not paused")
+
+	for _, id := range []string{"active", "pending", "scheduled", "retry", "archived"} {
+		_, err = client.EnqueueContext(ctx, asynq.NewTask("test-task", nil), asynq.Queue(queue), asynq.TaskID(id), asynq.ProcessIn(time.Hour))
+		r.NoError(err, "ID of removed task %s can be reused", id)
+	}
+}

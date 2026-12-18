@@ -137,6 +137,11 @@ func (r *BucketReplicationStatusStore) IncrementFieldOp(ctx context.Context, id 
 	return r.status.IncrementFieldIfExistsOp(ctx, id, field)
 }
 
+// MarkRestartedOp sets the restart time and resets the failed counters of the initial replication.
+func (r *BucketReplicationStatusStore) MarkRestartedOp(ctx context.Context, id entity.BucketReplicationPolicy) OperationStatus {
+	return markRestartedOp(ctx, r.status, id)
+}
+
 func (r *BucketReplicationStatusStore) ArchieveOp(ctx context.Context, id entity.BucketReplicationPolicy) OperationStatus {
 	res := map[string]OperationStatus{}
 	res["set archived"] = r.status.SetFieldOp(ctx, id, "archived", true).Status()
@@ -247,6 +252,11 @@ func (r *UserReplicationStatusStore) IncrementFieldOp(ctx context.Context, id en
 	return r.status.IncrementFieldIfExistsOp(ctx, id, field)
 }
 
+// MarkRestartedOp sets the restart time and resets the failed counters of the initial replication.
+func (r *UserReplicationStatusStore) MarkRestartedOp(ctx context.Context, id entity.UserReplicationPolicy) OperationStatus {
+	return markRestartedOp(ctx, r.status, id)
+}
+
 func (r *UserReplicationStatusStore) ArchieveOp(ctx context.Context, id entity.UserReplicationPolicy) OperationStatus {
 	res := map[string]OperationStatus{}
 	res["set archived"] = r.status.SetFieldOp(ctx, id, "archived", true).Status()
@@ -259,6 +269,14 @@ func (r *UserReplicationStatusStore) DeleteOp(ctx context.Context, id entity.Use
 	res["remove index"] = r.index.RemoveOp(ctx, "", id).Status()
 	res["remove info"] = r.status.DropOp(ctx, id).Status()
 	return JoinRedisOperationStatusWithMessages("delete user replication status", res)
+}
+
+func markRestartedOp[ID any](ctx context.Context, hash *RedisIDKeyHash[ID, entity.ReplicationStatus], id ID) OperationStatus {
+	res := map[string]OperationStatus{}
+	res["set restarted_at"] = hash.SetFieldIfExistsOp(ctx, id, "restarted_at", entity.TimeNow())
+	res["reset init_obj_failed"] = hash.SetFieldIfExistsOp(ctx, id, "init_obj_failed", 0)
+	res["reset init_list_failed"] = hash.SetFieldIfExistsOp(ctx, id, "init_list_failed", 0)
+	return JoinRedisOperationStatusWithMessages("mark replication restarted", res)
 }
 
 func updateOptionsOp[ID any](ctx context.Context, hash *RedisIDKeyHash[ID, entity.ReplicationStatus], id ID, status entity.ReplicationStatus) OperationStatus {

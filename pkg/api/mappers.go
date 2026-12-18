@@ -60,6 +60,7 @@ func replicationToPb(id entity.UniversalReplicationID, value entity.ReplicationS
 		InitObjFailed:  value.InitObjFailed,
 		InitListFailed: value.InitListFailed,
 		EventsFailed:   value.EventsFailed,
+		RestartedAt:    tsToPb(value.RestartedAt),
 	}
 }
 

@@ -27,6 +27,7 @@ const (
 	Policy_StreamReplication_FullMethodName        = "/chorus.Policy/StreamReplication"
 	Policy_PauseReplication_FullMethodName         = "/chorus.Policy/PauseReplication"
 	Policy_ResumeReplication_FullMethodName        = "/chorus.Policy/ResumeReplication"
+	Policy_RestartReplication_FullMethodName       = "/chorus.Policy/RestartReplication"
 	Policy_DeleteReplication_FullMethodName        = "/chorus.Policy/DeleteReplication"
 	Policy_UpdateReplicationOptions_FullMethodName = "/chorus.Policy/UpdateReplicationOptions"
 	Policy_SwitchWithZeroDowntime_FullMethodName   = "/chorus.Policy/SwitchWithZeroDowntime"
@@ -61,6 +62,18 @@ type PolicyClient interface {
 	PauseReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Resumes given replication
 	ResumeReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Restarts initial replication of given replication: copies source objects
+	// that are missing on the destination or differ in ETag or size. Use it when
+	// destination objects are missing or different, e.g. after fixing the cause
+	// of init_obj_failed or init_list_failed. Does not delete destination
+	// objects deleted from the source. A user-level replication also replicates
+	// buckets created on the source without the Chorus proxy.
+	// If the call fails, call it again.
+	// Errors:
+	//   - NOT_FOUND: the replication does not exist.
+	//   - INVALID_ARGUMENT: the replication is paused, archived or has a switch
+	//   in progress.
+	RestartReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Deletes given replication
 	DeleteReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Replaces all options of an existing replication.
@@ -220,6 +233,16 @@ func (c *policyClient) ResumeReplication(ctx context.Context, in *ReplicationID,
 	return out, nil
 }
 
+func (c *policyClient) RestartReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Policy_RestartReplication_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *policyClient) DeleteReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
@@ -360,6 +383,18 @@ type PolicyServer interface {
 	PauseReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
 	// Resumes given replication
 	ResumeReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
+	// Restarts initial replication of given replication: copies source objects
+	// that are missing on the destination or differ in ETag or size. Use it when
+	// destination objects are missing or different, e.g. after fixing the cause
+	// of init_obj_failed or init_list_failed. Does not delete destination
+	// objects deleted from the source. A user-level replication also replicates
+	// buckets created on the source without the Chorus proxy.
+	// If the call fails, call it again.
+	// Errors:
+	//   - NOT_FOUND: the replication does not exist.
+	//   - INVALID_ARGUMENT: the replication is paused, archived or has a switch
+	//   in progress.
+	RestartReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
 	// Deletes given replication
 	DeleteReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
 	// Replaces all options of an existing replication.
@@ -459,6 +494,9 @@ func (UnimplementedPolicyServer) PauseReplication(context.Context, *ReplicationI
 }
 func (UnimplementedPolicyServer) ResumeReplication(context.Context, *ReplicationID) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method ResumeReplication not implemented")
+}
+func (UnimplementedPolicyServer) RestartReplication(context.Context, *ReplicationID) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method RestartReplication not implemented")
 }
 func (UnimplementedPolicyServer) DeleteReplication(context.Context, *ReplicationID) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteReplication not implemented")
@@ -631,6 +669,24 @@ func _Policy_ResumeReplication_Handler(srv interface{}, ctx context.Context, dec
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(PolicyServer).ResumeReplication(ctx, req.(*ReplicationID))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Policy_RestartReplication_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReplicationID)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PolicyServer).RestartReplication(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Policy_RestartReplication_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PolicyServer).RestartReplication(ctx, req.(*ReplicationID))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -881,6 +937,10 @@ var Policy_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ResumeReplication",
 			Handler:    _Policy_ResumeReplication_Handler,
+		},
+		{
+			MethodName: "RestartReplication",
+			Handler:    _Policy_RestartReplication_Handler,
 		},
 		{
 			MethodName: "DeleteReplication",
