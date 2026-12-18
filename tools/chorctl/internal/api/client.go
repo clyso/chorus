@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -73,7 +74,10 @@ func PrintGrpcError(err error) {
 		case *errdetails.RequestInfo:
 			log = log.WithField("request_id", d.RequestId)
 		case *errdetails.ErrorInfo:
-			msg += d.Reason
+			// Older servers send the reason only here, not in the status message.
+			if !strings.Contains(st.Message(), d.Reason) {
+				msg += d.Reason
+			}
 		case *errdetails.RetryInfo:
 			if d.RetryDelay != nil {
 				log = log.WithField("retry_delay", d.RetryDelay.AsDuration())
@@ -82,7 +86,7 @@ func PrintGrpcError(err error) {
 		}
 	}
 	if msg == "" {
-		msg = "error from server: " + st.Message()
+		msg = "error from server"
 	}
 	log.Fatal(msg)
 }

@@ -528,6 +528,7 @@ func TestRestartReplication_Rejected(t *testing.T) {
 	r.NoError(err)
 	_, err = e.PolicyClient.RestartReplication(ctx, ids[paused])
 	r.Equal(codes.InvalidArgument, status.Code(err), "paused replication")
+	r.Contains(status.Convert(err).Message(), "resume it first", "error message tells why restart is rejected")
 	repl, err := e.PolicyClient.GetReplication(ctx, ids[paused])
 	r.NoError(err)
 	r.True(repl.IsPaused, "rejected restart keeps replication paused")
