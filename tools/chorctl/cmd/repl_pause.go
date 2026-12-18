@@ -47,7 +47,7 @@ Bucket-level policy:
   chorctl repl pause --from main --to follower --user admin --from-bucket bucket1`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		if rpToBucket != "" && rpFromBucket == "" {
-			return fmt.Errorf("--to-bucket must be set when --from-bucket is set")
+			return fmt.Errorf("--from-bucket must be set when --to-bucket is set")
 		}
 		return nil
 	},

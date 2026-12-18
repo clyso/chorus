@@ -46,7 +46,7 @@ func StorageRow(in *pb.Storage) string {
 }
 
 func ReplHeader() string {
-	return "NAME\tPROGRESS\tOBJECTS\tEVENTS\tLAG\tPAUSED\tAGE\tARCHIEVED\tHAS_SWITCH\tOPTIONS"
+	return "NAME\tPROGRESS\tOBJECTS\tEVENTS\tFAILED\tLAG\tPAUSED\tAGE\tRESTARTED\tARCHIEVED\tHAS_SWITCH\tOPTIONS"
 }
 
 func ReplRow(in *pb.Replication) string {
@@ -58,18 +58,37 @@ func ReplRow(in *pb.Replication) string {
 	if in.HasSwitch {
 		switchStatus = in.SwitchInfo.LastStatus.String()
 	}
-	return fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%v\t%s\t%v\t%s\t%s",
+	return fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s\t%v\t%s\t%s\t%v\t%s\t%s",
 		id,
 		ToPercentage(p),
 		objects,
 		events,
+		replFailedToString(in),
 		DurationToStr(in.EventLag.AsDuration()),
 		in.IsPaused,
 		DateToAge(in.CreatedAt),
+		DateToAge(in.RestartedAt),
 		in.IsArchived,
 		switchStatus,
 		ReplOptsToString(in.Opts),
 	)
+}
+
+func replFailedToString(in *pb.Replication) string {
+	var res []string
+	if in.InitObjFailed != 0 {
+		res = append(res, fmt.Sprintf("objects=%d", in.InitObjFailed))
+	}
+	if in.InitListFailed != 0 {
+		res = append(res, fmt.Sprintf("listings=%d", in.InitListFailed))
+	}
+	if in.EventsFailed != 0 {
+		res = append(res, fmt.Sprintf("events=%d", in.EventsFailed))
+	}
+	if len(res) == 0 {
+		return "-"
+	}
+	return strings.Join(res, ",")
 }
 
 type ReplOption struct {

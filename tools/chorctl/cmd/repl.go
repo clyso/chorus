@@ -49,6 +49,11 @@ var replCmd = &cobra.Command{
 	Short: "list and manage replication policies",
 	Long: `List replication policies.
 
+OBJECTS and EVENTS show done/total tasks; done includes failed tasks.
+FAILED counts objects, listings and events that failed permanently; objects
+of a failed listing are not listed. A restart resets the objects and
+listings counts.
+
 Examples:
   # list all policies
   chorctl repl
