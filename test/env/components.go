@@ -93,7 +93,7 @@ const (
 	CRedisPort     = 6379
 	CRedisPassword = "password"
 
-	CKeystoneImage                    = "ghcr.io/aiivashchenko/docker-keystone:28.0.0"
+	CKeystoneImage                    = "ghcr.io/aiivashchenko/docker-keystone:30.0.0"
 	CKeystoneExternalPort             = 5000
 	CKeystoneAdminPort                = 35357
 	CKeystoneAdminUsername            = "admin"
@@ -1007,10 +1007,6 @@ func startKeystoneInstance(ctx context.Context, env *TestEnvironment, componentN
 			"ADMIN_TENANT_NAME": CKeystoneAdminTenantName,
 			"ADMIN_USERNAME":    CKeystoneAdminUsername,
 			"ADMIN_PASSWORD":    CKeystoneAdminPassword,
-			// uwsgi http-socket closes the connection after each response without
-			// saying so; clients that reuse it, like the Swift proxy validating
-			// tokens, fail with "Remote end closed connection without response".
-			"UWSGI_ADD_HEADER": "Connection: close",
 		},
 		ExposedPorts: []string{
 			adminNATPort,
