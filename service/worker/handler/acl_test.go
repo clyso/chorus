@@ -238,7 +238,7 @@ func TestACLReplication(t *testing.T) {
 
 		t.Run(path.Join("object", tc.name), func(t *testing.T) {
 			transfer := tc.setup(t)
-			service := copy.NewS3CopySvc(transfer.creds, transfer.registry, nil)
+			service := copy.NewS3CopySvc(1, transfer.creds, transfer.registry, nil, nil)
 			from := copy.NewVersionedFile(aclSource, aclSourceBucket, aclObject, aclSourceVersion)
 			to := copy.NewVersionedFile(aclDestination, aclDestinationBucket, aclObject, aclDestinationVersion)
 
@@ -255,7 +255,7 @@ func TestACLReplication(t *testing.T) {
 			handler := svc{
 				clients:      transfer.registry,
 				versionSvc:   meta.NewVersionService(client),
-				copySvc:      copy.NewS3CopySvc(transfer.creds, transfer.registry, nil),
+				copySvc:      copy.NewS3CopySvc(1, transfer.creds, transfer.registry, nil, nil),
 				limit:        ratelimit.New(nil, nil),
 				objectLocker: store.NewObjectLocker(client, aclLockOverlap),
 			}
@@ -337,10 +337,10 @@ func TestObjectCopyKeepsCredentialsThroughACL(t *testing.T) {
 	r.NoError(err)
 
 	t.Log("The object and its ACL must finish together even if the provider goes offline")
-	service := copy.NewS3CopySvc(transfer.creds, transfer.registry, metrics.NewS3Service(false))
+	service := copy.NewS3CopySvc(1, transfer.creds, transfer.registry, metrics.NewS3Service(false), nil)
 	from := copy.NewFile(aclSource, aclSourceBucket, aclObject)
 	to := copy.NewFile(aclDestination, aclDestinationBucket, aclObject)
-	copyErr := service.CopyObject(ctx, aclUser, from, to)
+	copyErr := service.CopyObject(ctx, aclReplication(), from, to, copy.ResumeVerified)
 	r.NoFileExists(keyFile, "the destination must receive the upload before the ACL check, got %v", copyErr)
 
 	object, err := destination.GetObject(aclDestinationBucket, aclObject, nil)
@@ -424,7 +424,7 @@ func TestObjectACLTaskRetriesAndPublishesOnce(t *testing.T) {
 		credsSvc:     transfer.creds,
 		clients:      registry,
 		versionSvc:   versions,
-		copySvc:      copy.NewS3CopySvc(transfer.creds, registry, nil),
+		copySvc:      copy.NewS3CopySvc(1, transfer.creds, registry, nil, nil),
 		limit:        ratelimit.New(nil, nil),
 		objectLocker: locker,
 	}

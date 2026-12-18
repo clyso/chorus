@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package handler
+package copy
 
 import (
 	"errors"
@@ -22,10 +22,10 @@ import (
 	mclient "github.com/minio/minio-go/v7"
 )
 
-// isNonRetryableCopyErr tells whether the copy failed because of the object itself
+// IsNonRetryableErr tells whether the copy failed because of the object itself
 // (its metadata, size or key), so that a retry gets the same answer. Only these S3
 // error codes count: any other error, including other 4xx, is retried.
-func isNonRetryableCopyErr(err error) bool {
+func IsNonRetryableErr(err error) bool {
 	var errResp mclient.ErrorResponse
 	if !errors.As(err, &errResp) {
 		return false

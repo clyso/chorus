@@ -78,8 +78,13 @@ func (s *svc) HandleObjectSync(ctx context.Context, t *asynq.Task) (err error) {
 		return nil
 	}
 
+	resume := copy.ResumeVerified
+	if p.Object.Version != "" {
+		// tasks of other versions of the object can copy it at the same time
+		resume = copy.ResumeNever
+	}
 	err = lock.Do(ctx, time.Second*2, func() error {
-		return s.copySvc.CopyObject(ctx, p.ID.User(), copy.File{
+		return s.copySvc.CopyObject(ctx, p.ID, copy.File{
 			Storage: p.ID.FromStorage(),
 			Bucket:  fromBucket,
 			Name:    p.Object.Name,
@@ -87,14 +92,14 @@ func (s *svc) HandleObjectSync(ctx context.Context, t *asynq.Task) (err error) {
 			Storage: p.ID.ToStorage(),
 			Bucket:  toBucket,
 			Name:    p.Object.Name,
-		})
+		}, resume)
 	})
 	if err != nil {
 		if errors.Is(err, dom.ErrNotFound) {
 			logger.Warn().Msg("object sync: skip object sync: object missing in source")
 			return nil
 		}
-		if isNonRetryableCopyErr(err) {
+		if copy.IsNonRetryableErr(err) {
 			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
 		}
 		return err

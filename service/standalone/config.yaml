@@ -40,3 +40,4 @@ worker:
   switchRetryInterval: 30s
   taskCheckInterval: 1s
   delayedTaskCheckInterval: 3s
+  copyPartConcurrency: 4 # max number of parts of one object copied in parallel

@@ -85,7 +85,7 @@ func (s *svc) HandleVersionedObjectMigration(ctx context.Context, t *asynq.Task)
 	replicationID := entity.NewBucketReplicationPolicy(user, migratePayload.ID.FromStorage(), fromBucket, migratePayload.ID.ToStorage(), toBucket)
 
 	if err := s.versionedSvc.MigrateVersions(ctx, replicationID, objectVersionID); err != nil {
-		if isNonRetryableCopyErr(err) {
+		if copy.IsNonRetryableErr(err) {
 			return fmt.Errorf("unable to migrate object version: %w: %w", err, asynq.SkipRetry)
 		}
 		return fmt.Errorf("unable to migrate object version: %w", err)
@@ -196,7 +196,7 @@ func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replication
 			toFile := copy.NewVersionedFile(replicationID.ToStorage, replicationID.ToBucket, versionedObjectID.Name, info.Version)
 
 			if err = lock.Do(ctx, time.Second*2, func() error {
-				return r.copySvc.CopyObject(ctx, replicationID.User, fromFile, toFile)
+				return r.copySvc.CopyObject(ctx, versionedObjectID.ReplicationID, fromFile, toFile, copy.ResumeVerified)
 			}); err != nil {
 				if errors.Is(err, dom.ErrNotFound) {
 					zerolog.Ctx(ctx).Warn().Str(log.ObjectVer, info.Version).Msg("versioned migration: skip object version copy: version missing in source")

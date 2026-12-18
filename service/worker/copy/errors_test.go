@@ -1,4 +1,4 @@
-package handler
+package copy
 
 import (
 	"errors"
@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestIsNonRetryableCopyErr(t *testing.T) {
+func TestIsNonRetryableErr(t *testing.T) {
 	s3Err := func(status int, code string) error {
 		return fmt.Errorf("unable to upload object: %w", mclient.ErrorResponse{StatusCode: status, Code: code})
 	}
@@ -35,7 +35,7 @@ func TestIsNonRetryableCopyErr(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.want, isNonRetryableCopyErr(c.err))
+			require.Equal(t, c.want, IsNonRetryableErr(c.err))
 		})
 	}
 }

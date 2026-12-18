@@ -142,7 +142,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	bucketLocker := store.NewBucketLocker(lockRedis, conf.Lock.Overlap)
 
 	objectVersionInfoStore := store.NewObjectVersionInfoStore(confRedis)
-	copySvc := copy.NewS3CopySvc(credsSvc, clientRegistry, metricsSvc)
+	copySvc := copy.NewS3CopySvc(conf.Worker.CopyPartConcurrency, credsSvc, clientRegistry, metricsSvc, policySvc.GetReplicationGenerationAndStatus)
 	versionedMigrationSvc := handler.NewVersionedMigrationSvc(copySvc, objectVersionInfoStore, objectLocker)
 
 	checkSvc := handler.NewDiffSvc(confRedis, clientRegistry, queueSvc)

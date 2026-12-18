@@ -54,6 +54,7 @@ var WorkerRetryConf = handler.Config{
 	QueueUpdateInterval:      asynqRetry * 2,
 	TaskCheckInterval:        asynqRetry,
 	DelayedTaskCheckInterval: asynqRetry * 2,
+	CopyPartConcurrency:      4,
 	CustomErrRetryInterval:   &asynqRetry,
 }
 
