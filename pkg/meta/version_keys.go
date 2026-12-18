@@ -16,6 +16,7 @@ package meta
 
 import (
 	"fmt"
+	"net/url"
 	"slices"
 
 	"github.com/clyso/chorus/pkg/dom"
@@ -38,8 +39,9 @@ var kinds = []versionKind{acl, payload, tags}
 // Key: v:<user_id>:<from_storage>:<to_storage>:<from_bucket>:<to_bucket>
 // Each key component uses the escaping of a replication ID.
 // Fields:
-// {f|t}:[<obj_id>]:{p|a|t} -> <int_version>
-// ^from/to ^object    ^(payload|acl|tags)
+// {f|t}:<object_name>:<version_id>:{p|a|t} -> <int_version>
+// Object names and version IDs are query-escaped separately.
+// Bucket counters leave both empty. Unversioned objects leave the version ID empty.
 //
 // Q: why per-bucket hash instead of per-replicationID hash?
 //
@@ -54,14 +56,15 @@ var kinds = []versionKind{acl, payload, tags}
 //
 // v:user1:storage1:storage2:bucket1:bucket1 -> {
 //
-//	 "f::t": 5,              # from bucket1 tags version
-//	 "t::t": 3,              # to   bucket1 tags version
-//	 "f::a": 2,              # from bucket1 acl version
-//	 "t::a": 4,              # to   bucket1 acl version
-//	 "f:obj1:p": 10,         # from bucket1/obj1 payload version
-//	 "t:obj1:p": 8,          # to   bucket1/obj1 payload version
-//	 "f:obj1:t": 10,         # from bucket1/obj1 tags version
-//	 "t:obj1:t": 8,          # to   bucket1/obj1 tags version
+//	 "f:::t": 5,             # from bucket1 tags version
+//	 "t:::t": 3,             # to   bucket1 tags version
+//	 "f:::a": 2,             # from bucket1 acl version
+//	 "t:::a": 4,             # to   bucket1 acl version
+//	 "f:obj1::p": 10,        # from bucket1/obj1 payload version
+//	 "t:obj1::p": 8,         # to   bucket1/obj1 payload version
+//	 "f:obj1:v1:p": 2,       # from bucket1/obj1 payload for version ID v1
+//	 "f:obj1::t": 10,        # from bucket1/obj1 tags version
+//	 "t:obj1::t": 8,         # to   bucket1/obj1 tags version
 //	 ...
 //	}
 type redisKeys struct {
@@ -74,8 +77,8 @@ func versionHashKey(replID entity.UniversalReplicationID) string {
 	return "v:" + replID.AsString()
 }
 
-func toRedisKeys(replID entity.UniversalReplicationID, bucket, objectID string, kind versionKind) redisKeys {
-	fromBucket, toBucket := replID.FromToBuckets(bucket)
+func toRedisKeys(replID entity.UniversalReplicationID, object dom.Object, kind versionKind) redisKeys {
+	fromBucket, toBucket := replID.FromToBuckets(object.Bucket)
 	if _, ok := replID.AsBucketID(); !ok {
 		replID = entity.UniversalFromBucketReplication(entity.BucketReplicationPolicy{
 			User:        replID.User(),
@@ -86,10 +89,12 @@ func toRedisKeys(replID entity.UniversalReplicationID, bucket, objectID string, 
 		})
 	}
 
+	name := url.QueryEscape(object.Name)
+	version := url.QueryEscape(object.Version)
 	return redisKeys{
 		hashKey:   versionHashKey(replID),
-		fromField: fmt.Sprintf("f:%s:%s", objectID, kind),
-		toField:   fmt.Sprintf("t:%s:%s", objectID, kind),
+		fromField: fmt.Sprintf("f:%s:%s:%s", name, version, kind),
+		toField:   fmt.Sprintf("t:%s:%s:%s", name, version, kind),
 	}
 }
 
@@ -108,29 +113,20 @@ func toRedisBucketKeys(replID entity.UniversalReplicationID, bucket string, kind
 	if !slices.Contains(kinds, kind) {
 		return redisKeys{}, fmt.Errorf("%w: invalid bucket version kind %q", dom.ErrInvalidArg, kind)
 	}
-	return toRedisKeys(replID, bucket, "", kind), nil
+	return toRedisKeys(replID, dom.Object{Bucket: bucket}, kind), nil
 }
 
 func toRedisObjKeys(replID entity.UniversalReplicationID, object dom.Object, kind versionKind) (redisKeys, error) {
-	bucket, objectID := object.Bucket, objectID(object)
-	if bucket == "" {
+	if object.Bucket == "" {
 		return redisKeys{}, fmt.Errorf("%w: bucket name is required for object version", dom.ErrInvalidArg)
 	}
-	if objectID == "" {
+	if object.Name == "" && object.Version == "" {
 		return redisKeys{}, fmt.Errorf("%w: object ID is required for object version", dom.ErrInvalidArg)
 	}
 	if !slices.Contains(kinds, kind) {
 		return redisKeys{}, fmt.Errorf("%w: invalid object version kind %q", dom.ErrInvalidArg, kind)
 	}
-	return toRedisKeys(replID, bucket, objectID, kind), nil
-}
-
-// provides unique ID for versioning objects
-func objectID(obj dom.Object) string {
-	if obj.Version == "" {
-		return obj.Name
-	}
-	return obj.Name + obj.Version
+	return toRedisKeys(replID, object, kind), nil
 }
 
 func allRedisObjKeys(replID entity.UniversalReplicationID, object dom.Object) (key string, fields []string, err error) {
