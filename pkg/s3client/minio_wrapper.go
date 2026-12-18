@@ -272,6 +272,16 @@ func (s *S3) ListMultipartUploads(ctx context.Context, bucketName, prefix, keyMa
 	return s.core().ListMultipartUploads(ctx, bucketName, prefix, keyMarker, uploadIDMarker, delimiter, maxUploads)
 }
 
+// NoUploadsListed tells whether a ListMultipartUploads error means the bucket has no uploads.
+// gofakes3 answers NoSuchUpload for a bucket without uploads.
+func NoUploadsListed(err error) bool {
+	switch mclient.ToErrorResponse(err).Code {
+	case mclient.NoSuchBucket, mclient.NoSuchUpload:
+		return true
+	}
+	return false
+}
+
 func (s *S3) ListObjectParts(ctx context.Context, bucketName, objectName, uploadID string, partNumberMarker, maxParts int) (mclient.ListObjectPartsResult, error) {
 	ctx, span := otel.Tracer("").Start(ctx, s3.ListParts.String())
 	span.SetAttributes(attribute.String("storage", s.name), attribute.String("user", s.user))

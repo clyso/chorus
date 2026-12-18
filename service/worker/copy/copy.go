@@ -18,10 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -100,23 +100,41 @@ type CopySvc interface {
 	GetVersionInfo(ctx context.Context, user string, to File) ([]entity.ObjectVersionInfo, error)
 	ClearDestination(ctx context.Context, user string, to File, versioned bool) error
 	GetLastMigratedVersionInfo(ctx context.Context, user string, to File) (entity.ObjectVersionInfo, error)
-	CopyObject(ctx context.Context, user string, from File, to File) error
+	CopyObject(ctx context.Context, id entity.UniversalReplicationID, from File, to File, resume Resume) error
 	CopyACLs(ctx context.Context, user string, from File, to File) error
 }
 
 var _ CopySvc = (*S3CopySvc)(nil)
 
+type Resume int
+
+const (
+	// ResumeVerified continues an upload of source parts left by a previous
+	// attempt only if the parts check out against the source ETag.
+	ResumeVerified Resume = iota
+	// ResumeNever always starts a new upload and aborts it if the copy fails.
+	ResumeNever
+)
+
+// ReplicationStatusFunc returns the status of a replication, empty if it does not exist.
+type ReplicationStatusFunc func(ctx context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error)
+
 type S3CopySvc struct {
-	credsSvc       objstore.CredsService
-	clientRegistry objstore.Clients
-	metricsSvc     metrics.WorkerService
+	credsSvc          objstore.CredsService
+	clientRegistry    objstore.Clients
+	metricsSvc        metrics.WorkerService
+	replicationStatus ReplicationStatusFunc
+	partConcurrency   int
 }
 
-func NewS3CopySvc(credsSvc objstore.CredsService, clientRegistry objstore.Clients, metricsSvc metrics.WorkerService) *S3CopySvc {
+func NewS3CopySvc(partConcurrency int, credsSvc objstore.CredsService, clientRegistry objstore.Clients, metricsSvc metrics.WorkerService,
+	replicationStatus ReplicationStatusFunc) *S3CopySvc {
 	return &S3CopySvc{
-		credsSvc:       credsSvc,
-		clientRegistry: clientRegistry,
-		metricsSvc:     metricsSvc,
+		credsSvc:          credsSvc,
+		clientRegistry:    clientRegistry,
+		metricsSvc:        metricsSvc,
+		replicationStatus: replicationStatus,
+		partConcurrency:   partConcurrency,
 	}
 }
 
@@ -254,7 +272,8 @@ func (r *S3CopySvc) ClearDestination(ctx context.Context, user string, to File, 
 	return nil
 }
 
-func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to File) error {
+func (r *S3CopySvc) CopyObject(ctx context.Context, id entity.UniversalReplicationID, from File, to File, resume Resume) error {
+	user := id.User()
 	fromClient, err := r.clientRegistry.AsS3(ctx, from.Storage, user)
 	if err != nil {
 		return fmt.Errorf("unable to get from client: %w", err)
@@ -360,34 +379,14 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to F
 			// minio will accept only uuid as a version id
 			if _, err := uuid.Parse(to.Version); err == nil {
 				putObjectOpts.Internal.SourceVersionID = to.Version
+				// MinIO fixes the version ID at upload creation, so an upload made for another version cannot be reused
+				resume = ResumeNever
 			}
 		default:
 		}
 	}
 
-	zerolog.Ctx(ctx).
-		Debug().
-		Str("file_size", util.ByteCountSI(fromObjectSize)).
-		Msg("starting obj copy")
-
-	r.metricsSvc.WorkerInProgressBytesInc(ctx, fromObjectSize)
-	defer r.metricsSvc.WorkerInProgressBytesDec(ctx, fromObjectSize)
-	fromObject, err := fromClient.S3().GetObject(ctx, from.Bucket, from.Name, minio.GetObjectOptions{
-		VersionID: from.Version,
-	})
-	if err != nil {
-		return fmt.Errorf("unable to get from object: %w", err)
-	}
-	defer fromObject.Close()
-	// the source object can be deleted after the initial stat
-	stat, err := fromObject.Stat()
-	if err != nil {
-		if isNotFound(err) {
-			return dom.ErrNotFound
-		}
-		return fmt.Errorf("unable to stat from object: %w", err)
-	}
-	if stat.Size == 0 {
+	if fromObjectSize == 0 {
 		// workaround for e2e test test/object_test.go TestApi_Object_Folder
 		putObjectOpts.DisableContentSha256 = true
 	}
@@ -395,13 +394,69 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to F
 		// workaround for big objects in e2e tests TODO: investigate
 		putObjectOpts.DisableContentSha256 = true
 	}
-	source := &sourceReader{obj: fromObject}
-	info, err := toClient.S3().PutObject(ctx, to.Bucket, to.Name, source, stat.Size, putObjectOpts)
+
+	src := source{
+		client:  fromClient,
+		bucket:  from.Bucket,
+		name:    from.Name,
+		version: from.Version,
+		etag:    strings.Trim(fromObjectStat.ETag, `"`),
+		size:    fromObjectSize,
+	}
+	objLayout, err := planLayout(fromObjectSize, src.etag)
 	if err != nil {
-		if isNotFound(source.err) {
-			return dom.ErrNotFound
+		return err
+	}
+	if objLayout.mode == sourceParts {
+		objLayout, err = src.probeParts(ctx, objLayout)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("unable to upload object: %w", err)
+	}
+
+	zerolog.Ctx(ctx).
+		Debug().
+		Str("file_size", util.ByteCountSI(fromObjectSize)).
+		Str("copy_mode", objLayout.mode.String()).
+		Int("parts", objLayout.parts).
+		Msg("starting obj copy")
+
+	r.metricsSvc.WorkerInProgressBytesInc(ctx, fromObjectSize)
+	defer r.metricsSvc.WorkerInProgressBytesDec(ctx, fromObjectSize)
+	var info minio.UploadInfo
+	mc := &multipartCopy{
+		src:             src,
+		dst:             toClient,
+		bucket:          to.Bucket,
+		name:            to.Name,
+		layout:          objLayout,
+		opts:            putObjectOpts,
+		resume:          resume,
+		partConcurrency: r.partConcurrency,
+		// a switch archives the replication when it routes clients to the destination
+		clientsUpload: func(ctx context.Context) (bool, error) {
+			_, status, err := r.replicationStatus(ctx, id)
+			return status.IsArchived, err
+		},
+	}
+	if objLayout.mode == singlePut {
+		info, err = copySingle(ctx, src, toClient, to.Bucket, to.Name, putObjectOpts)
+		if errors.Is(err, errSourceCut) && ctx.Err() == nil && fromObjectSize > 0 {
+			// the source cannot serve the whole object in one response: copy it in ranges and accept another ETag
+			zerolog.Ctx(ctx).Warn().Err(err).Msg("copying object by ranges, the destination ETag will differ from the source")
+			err = errLayoutUnsupported
+		}
+	} else {
+		info, err = mc.run(ctx)
+	}
+	if errors.Is(err, errLayoutUnsupported) {
+		zerolog.Ctx(ctx).Info().Err(err).Msg("copying object by ranges")
+		if mc.layout, err = rangeLayout(fromObjectSize); err == nil {
+			info, err = mc.run(ctx)
+		}
+	}
+	if err != nil {
+		return err
 	}
 	if info.VersionID != "" {
 		to.Version = info.VersionID
@@ -418,30 +473,40 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, user string, from File, to F
 	return nil
 }
 
-// sourceReader keeps the source read error to tell it apart from a destination write error.
-// It hides minio.Object.ReadAt so PutObject reads sequentially.
-type sourceReader struct {
-	obj *minio.Object
-	err error
-}
-
-func (r *sourceReader) Read(p []byte) (int, error) {
-	n, err := r.obj.Read(p)
-	r.setErr(err)
-	return n, err
-}
-
-// Seek allows PutObject to retry the upload.
-func (r *sourceReader) Seek(offset int64, whence int) (int64, error) {
-	n, err := r.obj.Seek(offset, whence)
-	r.setErr(err)
-	return n, err
-}
-
-func (r *sourceReader) setErr(err error) {
-	if err != nil && !errors.Is(err, io.EOF) {
-		r.err = err
+// copySingle uses a single PUT so that the destination ETag stays the MD5 of the content.
+func copySingle(ctx context.Context, src source, dst s3client.Client, bucket, name string, opts minio.PutObjectOptions) (minio.UploadInfo, error) {
+	opts.DisableMultipart = true
+	delay := partRetryDelay
+	for attempt := 1; ; attempt++ {
+		info, err := putSingle(ctx, src, dst, bucket, name, opts)
+		if err == nil || attempt == partAttempts || !retryablePartErr(ctx, err) {
+			return info, err
+		}
+		zerolog.Ctx(ctx).Debug().Err(err).Int("attempt", attempt).Msg("retrying object copy")
+		select {
+		case <-ctx.Done():
+			return info, err
+		case <-time.After(delay):
+		}
+		delay *= 2
 	}
+}
+
+func putSingle(ctx context.Context, src source, dst s3client.Client, bucket, name string, opts minio.PutObjectOptions) (minio.UploadInfo, error) {
+	body, info, _, err := src.get(ctx, src.getOptions())
+	if err != nil {
+		return minio.UploadInfo{}, err
+	}
+	defer body.Close()
+	reader := &sourceReader{r: body, remaining: info.Size}
+	uploadInfo, err := dst.S3().PutObject(ctx, bucket, name, reader, info.Size, opts)
+	if reader.err != nil {
+		return minio.UploadInfo{}, fmt.Errorf("%w: %w", errSourceCut, reader.err)
+	}
+	if err != nil {
+		return minio.UploadInfo{}, fmt.Errorf("unable to upload object: %w", err)
+	}
+	return uploadInfo, nil
 }
 
 func isDeleteMarkerVersion(ctx context.Context, client objstore.Common, file File) (bool, error) {

@@ -77,8 +77,13 @@ func (s *svc) HandleMigrationObjCopy(ctx context.Context, t *asynq.Task) (err er
 	// Version metadata is not checked: the object may have changed on the source or destination since it was
 	// synced, e.g. before a restart of the initial replication. CopyObject skips objects identical on the destination.
 	// 1. sync obj meta and content
+	resume := copy.ResumeVerified
+	if p.Obj.VersionID != "" {
+		// tasks of other versions of the object can copy it at the same time
+		resume = copy.ResumeNever
+	}
 	err = lock.Do(ctx, time.Second*2, func() error {
-		return s.copySvc.CopyObject(ctx, p.ID.User(), copy.File{
+		return s.copySvc.CopyObject(ctx, p.ID, copy.File{
 			Storage: p.ID.FromStorage(),
 			Bucket:  fromBucket,
 			Name:    p.Obj.Name,
@@ -86,14 +91,14 @@ func (s *svc) HandleMigrationObjCopy(ctx context.Context, t *asynq.Task) (err er
 			Storage: p.ID.ToStorage(),
 			Bucket:  toBucket,
 			Name:    p.Obj.Name,
-		})
+		}, resume)
 	})
 	if err != nil {
 		if errors.Is(err, dom.ErrNotFound) {
 			logger.Warn().Msg("migration obj copy: skip object sync: object missing in source")
 			return nil
 		}
-		if isNonRetryableCopyErr(err) {
+		if copy.IsNonRetryableErr(err) {
 			return fmt.Errorf("migration obj copy: unable to copy object: %w: %w", err, asynq.SkipRetry)
 		}
 		return fmt.Errorf("migration obj copy: unable to copy object: %w", err)
