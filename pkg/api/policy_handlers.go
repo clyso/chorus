@@ -718,7 +718,7 @@ func (h *policyHandlers) SwitchWithDowntime(ctx context.Context, req *pb.SwitchD
 		// persist switch metadata
 		err = h.policySvc.SetDowntimeReplicationSwitch(ctx, uid, pbToDowntimeOpts(req.DowntimeOpts))
 		if err != nil {
-			return fmt.Errorf("unable to store switch metadata: %w", err)
+			return err
 		}
 		// create switch task
 		err = h.queueSvc.EnqueueTask(ctx, tasks.SwitchWithDowntimePayload{
@@ -755,7 +755,7 @@ func (h *policyHandlers) SwitchWithZeroDowntime(ctx context.Context, req *pb.Swi
 
 		err = h.policySvc.AddZeroDowntimeReplicationSwitch(ctx, uid, opts)
 		if err != nil {
-			return fmt.Errorf("unable to store switch metadata: %w", err)
+			return err
 		}
 		// create switch task
 		err = h.queueSvc.EnqueueTask(ctx, tasks.ZeroDowntimeReplicationSwitchPayload{

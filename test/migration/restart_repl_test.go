@@ -490,13 +490,17 @@ func TestRestartReplication_Rejected(t *testing.T) {
 	unknown := "unknown"
 	_, err := e.PolicyClient.RestartReplication(ctx, &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: &unknown, ToBucket: &unknown})
 	r.Equal(codes.NotFound, status.Code(err), "unknown replication")
+	r.Equal("NotFound: replication "+user+":main:unknown->f1:unknown not found", status.Convert(err).Message(), "error message names the replication")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, e.UrlHttpApi+"/replication/restart",
 		strings.NewReader(`{"user":"`+user+`","fromStorage":"main","toStorage":"f1"}`))
 	r.NoError(err)
 	resp, err := http.DefaultClient.Do(req)
 	r.NoError(err)
+	var body struct{ Message string }
+	r.NoError(json.NewDecoder(resp.Body).Decode(&body))
 	r.NoError(resp.Body.Close())
 	r.Equal(http.StatusNotFound, resp.StatusCode, "unknown replication over REST")
+	r.Equal("NotFound: replication "+user+":main->f1 not found", body.Message, "REST error message names the replication")
 
 	const paused, archived = "paused", "archived"
 	ids := map[string]*pb.ReplicationID{}
