@@ -28,7 +28,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"math/big"
 	"net"
@@ -184,15 +183,6 @@ var (
 	//go:embed seaweedfs-s3.json
 	seaweedFSS3Conf string
 )
-
-func init() {
-	// Disable HTTP keep-alive for the default transport.
-	// Keystone's uwsgi http-socket mode closes connections between requests,
-	// causing EOF errors when Go's HTTP client reuses pooled connections.
-	if t, ok := http.DefaultTransport.(*http.Transport); ok {
-		t.DisableKeepAlives = true
-	}
-}
 
 // ComponentOption configures a test container before it starts.
 type ComponentOption interface {
@@ -966,29 +956,23 @@ func startSwiftInstance(ctx context.Context, env *TestEnvironment, componentName
 		return fmt.Errorf("unable to get swift api forwarded port: %w", err)
 	}
 
-	closeIdleConns()
-
-	if err := retryOnTransient(ctx, 3, time.Second, func() error {
-		_, err := endpoints.Create(ctx, identityClient, endpoints.CreateOpts{
-			Name:         CKeystoneSwiftEndpointName,
-			Availability: gophercloud.AvailabilityInternal,
-			URL:          fmt.Sprintf(CKeystoneSwiftEndpointURLTemplate, containerHost, forwardedPort.Num()),
-			ServiceID:    swiftService.ID,
-		}).Extract()
-		return err
-	}); err != nil {
+	_, err = endpoints.Create(ctx, identityClient, endpoints.CreateOpts{
+		Name:         CKeystoneSwiftEndpointName,
+		Availability: gophercloud.AvailabilityInternal,
+		URL:          fmt.Sprintf(CKeystoneSwiftEndpointURLTemplate, containerHost, forwardedPort.Num()),
+		ServiceID:    swiftService.ID,
+	}).Extract()
+	if err != nil {
 		return fmt.Errorf("unable to create internal swift endpoint: %w", err)
 	}
 
-	if err := retryOnTransient(ctx, 3, time.Second, func() error {
-		_, err := endpoints.Create(ctx, identityClient, endpoints.CreateOpts{
-			Name:         CKeystoneSwiftEndpointName,
-			Availability: gophercloud.AvailabilityPublic,
-			URL:          fmt.Sprintf(CKeystoneSwiftEndpointURLTemplate, containerHost, forwardedPort.Num()),
-			ServiceID:    swiftService.ID,
-		}).Extract()
-		return err
-	}); err != nil {
+	_, err = endpoints.Create(ctx, identityClient, endpoints.CreateOpts{
+		Name:         CKeystoneSwiftEndpointName,
+		Availability: gophercloud.AvailabilityPublic,
+		URL:          fmt.Sprintf(CKeystoneSwiftEndpointURLTemplate, containerHost, forwardedPort.Num()),
+		ServiceID:    swiftService.ID,
+	}).Extract()
+	if err != nil {
 		return fmt.Errorf("unable to create public swift endpoint: %w", err)
 	}
 
@@ -1023,6 +1007,10 @@ func startKeystoneInstance(ctx context.Context, env *TestEnvironment, componentN
 			"ADMIN_TENANT_NAME": CKeystoneAdminTenantName,
 			"ADMIN_USERNAME":    CKeystoneAdminUsername,
 			"ADMIN_PASSWORD":    CKeystoneAdminPassword,
+			// uwsgi http-socket closes the connection after each response without
+			// saying so; clients that reuse it, like the Swift proxy validating
+			// tokens, fail with "Remote end closed connection without response".
+			"UWSGI_ADD_HEADER": "Connection: close",
 		},
 		ExposedPorts: []string{
 			adminNATPort,
@@ -2205,41 +2193,31 @@ func startCephInstanceWithKeystone(ctx context.Context, env *TestEnvironment, co
 		return fmt.Errorf("unable to get ceph api forwarded port: %w", err)
 	}
 
-	closeIdleConns()
-
-	var cephService *services.Service
-	if err := retryOnTransient(ctx, 3, time.Second, func() error {
-		var err error
-		cephService, err = services.Create(ctx, identityClient, services.CreateOpts{
-			Type: CKeystoneObjectStoreServiceType,
-			Name: CKeystoneCephServiceName,
-		}).Extract()
-		return err
-	}); err != nil {
+	cephService, err := services.Create(ctx, identityClient, services.CreateOpts{
+		Type: CKeystoneObjectStoreServiceType,
+		Name: CKeystoneCephServiceName,
+	}).Extract()
+	if err != nil {
 		return fmt.Errorf("unable to create ceph service: %w", err)
 	}
 
-	if err := retryOnTransient(ctx, 3, time.Second, func() error {
-		_, err := endpoints.Create(ctx, identityClient, endpoints.CreateOpts{
-			Name:         CKeystoneCephEndpointName,
-			Availability: gophercloud.AvailabilityInternal,
-			URL:          fmt.Sprintf(CKeystoneCephEndpointURLTemplate, containerHost, apiForwardedPort.Num()),
-			ServiceID:    cephService.ID,
-		}).Extract()
-		return err
-	}); err != nil {
+	_, err = endpoints.Create(ctx, identityClient, endpoints.CreateOpts{
+		Name:         CKeystoneCephEndpointName,
+		Availability: gophercloud.AvailabilityInternal,
+		URL:          fmt.Sprintf(CKeystoneCephEndpointURLTemplate, containerHost, apiForwardedPort.Num()),
+		ServiceID:    cephService.ID,
+	}).Extract()
+	if err != nil {
 		return fmt.Errorf("unable to create internal ceph endpoint: %w", err)
 	}
 
-	if err := retryOnTransient(ctx, 3, time.Second, func() error {
-		_, err := endpoints.Create(ctx, identityClient, endpoints.CreateOpts{
-			Name:         CKeystoneCephEndpointName,
-			Availability: gophercloud.AvailabilityPublic,
-			URL:          fmt.Sprintf(CKeystoneCephEndpointURLTemplate, containerHost, apiForwardedPort.Num()),
-			ServiceID:    cephService.ID,
-		}).Extract()
-		return err
-	}); err != nil {
+	_, err = endpoints.Create(ctx, identityClient, endpoints.CreateOpts{
+		Name:         CKeystoneCephEndpointName,
+		Availability: gophercloud.AvailabilityPublic,
+		URL:          fmt.Sprintf(CKeystoneCephEndpointURLTemplate, containerHost, apiForwardedPort.Num()),
+		ServiceID:    cephService.ID,
+	}).Extract()
+	if err != nil {
 		return fmt.Errorf("unable to create public ceph endpoint: %w", err)
 	}
 
@@ -2375,47 +2353,4 @@ func onlyContainerNotFound(err error) bool {
 	}
 
 	return true
-}
-
-// closeIdleConns closes idle HTTP connections in the default transport.
-// This prevents EOF errors caused by reusing connections that were closed
-// server-side (e.g., by uwsgi) during long container startup delays.
-func closeIdleConns() {
-	if t, ok := http.DefaultTransport.(*http.Transport); ok {
-		t.CloseIdleConnections()
-	}
-}
-
-func retryOnTransient(ctx context.Context, maxAttempts int, delay time.Duration, fn func() error) error {
-	var lastErr error
-	for i := 0; i < maxAttempts; i++ {
-		lastErr = fn()
-		if lastErr == nil {
-			return nil
-		}
-		if !isTransientErr(lastErr) {
-			return lastErr
-		}
-		if i < maxAttempts-1 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(delay):
-			}
-		}
-	}
-	return lastErr
-}
-
-func isTransientErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-	s := err.Error()
-	return strings.Contains(s, "EOF") ||
-		strings.Contains(s, "connection reset") ||
-		strings.Contains(s, "connection refused")
 }
