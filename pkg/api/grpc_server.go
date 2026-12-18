@@ -172,64 +172,42 @@ func convertApiError(ctx context.Context, err error) error {
 	}
 	details := []protoiface.MessageV1{&errdetails.RequestInfo{RequestId: xctx.GetTraceID(ctx)}}
 	var code codes.Code
-	var mappedErr error
+	var msg string
 	var retryErr *dom.ErrRateLimitExceeded
 	switch {
 	case errors.Is(err, dom.ErrCredentialsUnavailable):
-		code = codes.Unavailable
-		mappedErr = dom.ErrCredentialsUnavailable
+		code, msg = codes.Unavailable, dom.ErrCredentialsUnavailable.Error()
 	case errors.Is(err, dom.ErrStorageUnavailable):
-		code = codes.Unavailable
-		mappedErr = dom.ErrStorageUnavailable
+		code, msg = codes.Unavailable, dom.ErrStorageUnavailable.Error()
 	case errors.Is(err, dom.ErrInternal):
-		code = codes.Internal
-		mappedErr = dom.ErrInternal
+		code, msg = codes.Internal, dom.ErrInternal.Error()
 	case errors.Is(err, dom.ErrNotImplemented):
-		code = codes.Unimplemented
-		mappedErr = dom.ErrNotImplemented
-		details = append(details, &errdetails.ErrorInfo{
-			Reason: err.Error(),
-		})
+		code, msg = codes.Unimplemented, err.Error()
 	case errors.Is(err, dom.ErrInvalidArg):
-		code = codes.InvalidArgument
-		mappedErr = dom.ErrInvalidArg
-		details = append(details, &errdetails.ErrorInfo{
-			Reason: err.Error(),
-		})
+		code, msg = codes.InvalidArgument, err.Error()
 	case errors.Is(err, dom.ErrAuth):
-		code = codes.Unauthenticated
-		mappedErr = dom.ErrAuth
+		code, msg = codes.Unauthenticated, dom.ErrAuth.Error()
 	case errors.Is(err, dom.ErrInvalidStorageConfig):
-		code = codes.InvalidArgument
-		mappedErr = dom.ErrInvalidStorageConfig
-		details = append(details, &errdetails.ErrorInfo{
-			Reason: err.Error(),
-		})
+		code, msg = codes.InvalidArgument, err.Error()
 	case errors.Is(err, dom.ErrAlreadyExists):
-		code = codes.AlreadyExists
-		mappedErr = dom.ErrAlreadyExists
-		details = append(details, &errdetails.ErrorInfo{
-			Reason: err.Error(),
-		})
+		code, msg = codes.AlreadyExists, err.Error()
 	case errors.Is(err, dom.ErrNotFound):
-		code = codes.NotFound
-		mappedErr = dom.ErrNotFound
-		details = append(details, &errdetails.ErrorInfo{
-			Reason: err.Error(),
-		})
+		code, msg = codes.NotFound, err.Error()
 	case errors.As(err, &retryErr):
-		code = codes.ResourceExhausted
-		mappedErr = &dom.ErrRateLimitExceeded{}
+		code, msg = codes.ResourceExhausted, (&dom.ErrRateLimitExceeded{}).Error()
 		details = append(details, &errdetails.RetryInfo{
 			RetryDelay: durationpb.New(retryErr.RetryIn),
 		})
 	default:
-		code = codes.Internal
-		mappedErr = dom.ErrInternal
+		code, msg = codes.Internal, dom.ErrInternal.Error()
 	}
 	zerolog.Ctx(ctx).Err(err).Msg("api error returned")
 
-	st := status.New(code, mappedErr.Error())
+	// Clients that read the reason from ErrorInfo, not from the message, still get it.
+	if msg == err.Error() {
+		details = append(details, &errdetails.ErrorInfo{Reason: msg})
+	}
+	st := status.New(code, msg)
 	stInfo, wdErr := st.WithDetails(details...)
 	if wdErr != nil {
 		zerolog.Ctx(ctx).Err(wdErr).Msg("unable to build details for grpc error message")

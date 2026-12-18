@@ -160,3 +160,33 @@ func TestUnavailableStorageStatus(t *testing.T) {
 	r.Equal(codes.Unavailable, mapped.Code())
 	r.NotContains(mapped.Proto().String(), "private-endpoint")
 }
+
+func TestConvertApiErrorMessage(t *testing.T) {
+	tests := []struct {
+		name    string
+		err     error
+		code    codes.Code
+		message string
+		hidden  string
+	}{
+		{"invalid argument", fmt.Errorf("%w: replication is paused", dom.ErrInvalidArg), codes.InvalidArgument, "InvalidArg: replication is paused", ""},
+		{"not found", fmt.Errorf("%w: no replication", dom.ErrNotFound), codes.NotFound, "NotFound: no replication", ""},
+		{"already exists", fmt.Errorf("%w: bucket b", dom.ErrAlreadyExists), codes.AlreadyExists, "AlreadyExists: bucket b", ""},
+		{"not implemented", fmt.Errorf("%w: no proxy", dom.ErrNotImplemented), codes.Unimplemented, "NotImplemented: no proxy", ""},
+		{"invalid storage config", fmt.Errorf("%w: no address", dom.ErrInvalidStorageConfig), codes.InvalidArgument, "InvalidStorageConfig: no address", ""},
+		{"internal", fmt.Errorf("%w: redis at 10.0.0.1 down", dom.ErrInternal), codes.Internal, dom.ErrInternal.Error(), "10.0.0.1"},
+		{"unexpected", fmt.Errorf("redis at 10.0.0.1 down"), codes.Internal, dom.ErrInternal.Error(), "10.0.0.1"},
+		{"auth", fmt.Errorf("%w: bad key secret", dom.ErrAuth), codes.Unauthenticated, dom.ErrAuth.Error(), "secret"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := require.New(t)
+			st := status.Convert(convertApiError(t.Context(), tt.err))
+			r.Equal(tt.code, st.Code())
+			r.Equal(tt.message, st.Message())
+			if tt.hidden != "" {
+				r.NotContains(st.Proto().String(), tt.hidden, "internal details stay out of the reply")
+			}
+		})
+	}
+}
