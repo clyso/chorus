@@ -81,10 +81,21 @@ func Test_Version_e2e(t *testing.T) {
 			Version: "",
 		}
 
+		// Version 1 of obj must have independent counters from the object named obj1.
+		objVersion = dom.Object{
+			Bucket:  "bucket",
+			Name:    "obj",
+			Version: "1",
+		}
+
 		replsU = []entity.UniversalReplicationID{replU1, replU2}
 		replsB = []entity.UniversalReplicationID{replB1, replB2}
 		repls  = append(replsU, replsB...)
-		objs   = []dom.Object{obj1, obj2}
+		objs   = []dom.Object{
+			obj1,
+			obj2,
+			objVersion,
+		}
 
 		bucket = "bucket"
 
@@ -242,6 +253,24 @@ func Test_Version_e2e(t *testing.T) {
 		// set to version = from
 		err = s.UpdateBucketACLIfGreater(ctx, rID, bucket, dest, ver.From)
 		r.NoError(err)
+	}
+
+	t.Log("deleting version 2 of obj must preserve the counters of obj2 and version 1 of obj")
+	secondVersion := objVersion
+	secondVersion.Version = "2"
+	for _, rID := range repls {
+		dest := Destination{
+			Storage: rID.FromStorage(),
+			Bucket:  bucket,
+		}
+		counter, err := s.IncrementObj(ctx, rID, secondVersion, dest)
+		r.NoError(err)
+		r.Equal(1, counter)
+
+		r.NoError(s.DeleteObjAll(ctx, rID, secondVersion))
+		ver, err := s.GetObj(ctx, rID, secondVersion)
+		r.NoError(err)
+		r.Equal(emptyVer, ver)
 	}
 
 	// check from/to versions
