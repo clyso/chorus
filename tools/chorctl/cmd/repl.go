@@ -23,8 +23,6 @@ import (
 	"sort"
 	"text/tabwriter"
 
-	"github.com/sirupsen/logrus"
-
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/tools/chorctl/internal/api"
 
@@ -33,14 +31,15 @@ import (
 
 // Filters for `chorctl repl`.
 var (
-	replType        string
-	replUserFilter  string
-	replFromFilter  string
-	replToFilter    string
-	replFromBucket  string
-	replToBucket    string
-	replHasSwitch   bool
-	replEventSource string
+	replType           string
+	replUserFilter     string
+	replFromFilter     string
+	replToFilter       string
+	replFromBucket     string
+	replToBucket       string
+	replHasSwitch      bool
+	replEventSource    string
+	replEventSourceVal *pb.EventSource
 )
 
 // replCmd represents the repl command
@@ -63,6 +62,19 @@ Examples:
 
   # filter by user and from/to storages
   chorctl repl --user admin --from main --to follower`,
+	PreRunE: func(cmd *cobra.Command, args []string) error {
+		switch replType {
+		case "all", "", "bucket", "user":
+		default:
+			return fmt.Errorf("invalid --type %q: must be one of: all, bucket, user", replType)
+		}
+		if replEventSource != "" {
+			es, err := parseEventSource(replEventSource)
+			replEventSourceVal = &es
+			return err
+		}
+		return nil
+	},
 	Run: func(cmd *cobra.Command, args []string) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -81,8 +93,6 @@ Examples:
 			req.HideBucketReplications = true
 		case "all", "":
 			// default: no hiding
-		default:
-			logrus.Fatalf("invalid --type %q (must be one of: all, bucket, user)", replType)
 		}
 
 		anyFilter := false
@@ -111,13 +121,8 @@ Examples:
 			filter.HasSwitch = &v
 			anyFilter = true
 		}
-		if replEventSource != "" {
-			esVal, ok := pb.EventSource_value["EVENT_SOURCE_"+replEventSource]
-			if !ok {
-				logrus.Fatalf("invalid --event-source %q (must be one of: PROXY, S3_NOTIFICATION, WEBHOOK)", replEventSource)
-			}
-			es := pb.EventSource(esVal)
-			filter.EventSource = &es
+		if replEventSourceVal != nil {
+			filter.EventSource = replEventSourceVal
 			anyFilter = true
 		}
 		if anyFilter {
@@ -151,5 +156,5 @@ func init() {
 	replCmd.Flags().StringVarP(&replToFilter, "to", "t", "", "filter by destination storage")
 	replCmd.Flags().StringVarP(&replFromBucket, "from-bucket", "b", "", "filter by source bucket of bucket-level replication")
 	replCmd.Flags().StringVar(&replToBucket, "to-bucket", "", "filter by destination bucket of bucket-level replication")
-	replCmd.Flags().StringVar(&replEventSource, "event-source", "", "filter by event source: PROXY, S3_NOTIFICATION, WEBHOOK")
+	replCmd.Flags().StringVar(&replEventSource, "event-source", "", "filter by event source: "+eventSourceValues())
 }

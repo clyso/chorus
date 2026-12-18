@@ -52,22 +52,12 @@ chorctl diff check storage1:bucket1 storage2:bucket2 --user username --ignore-et
 chorctl diff check storage1:bucket1 storage2:bucket2 --user username --ignore-sizes
 # Check bucket contents by matching last versions of object
 chorctl diff check storage1:bucket1 storage2:bucket2 --user username --last-versions-only`,
-	Args: cobra.MinimumNArgs(2),
+	Args: cobra.MatchAll(cobra.MinimumNArgs(2), locationArgs),
 	Run: func(cmd *cobra.Command, args []string) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		locations := make([]*pb.MigrateLocation, 0, len(args))
-		for _, arg := range args {
-			storage, bucket, found := strings.Cut(arg, ":")
-			if !found {
-				logrus.WithField("arg", arg).Fatal("unable to get storage and bucket parts")
-			}
-			locations = append(locations, &pb.MigrateLocation{
-				Storage: storage,
-				Bucket:  bucket,
-			})
-		}
+		locations, _ := parseLocations(args...)
 
 		if ignoreSizes {
 			ignoreEtags = true
@@ -83,7 +73,7 @@ chorctl diff check storage1:bucket1 storage2:bucket2 --user username --last-vers
 
 		conn, err := api.Connect(ctx, address, insecureTLS)
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to connect to api")
+			api.Fatal(err.Error())
 		}
 		defer conn.Close()
 
@@ -91,7 +81,7 @@ chorctl diff check storage1:bucket1 storage2:bucket2 --user username --last-vers
 		if _, err = client.Start(ctx, request); err != nil {
 			if status.Code(err) == codes.AlreadyExists {
 				locations := strings.Join(args, " ")
-				logrus.WithError(err).Fatalf("a diff check already exists. View it with 'chorctl diff report %s' or refresh it with 'chorctl diff recheck %s'", locations, locations)
+				api.Fatalf("a diff check already exists. View it with 'chorctl diff report %s' or refresh it with 'chorctl diff recheck %s'", locations, locations)
 			}
 			api.PrintGrpcError(fmt.Errorf("unable to start diff check: %w", err))
 		}

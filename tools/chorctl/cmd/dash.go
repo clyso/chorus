@@ -18,10 +18,8 @@ package cmd
 
 import (
 	"context"
-	"fmt"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
@@ -39,7 +37,7 @@ var dashCmd = &cobra.Command{
 		defer cancel()
 		conn, err := api.Connect(ctx, address, insecureTLS)
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to connect to api")
+			api.Fatal(err.Error())
 		}
 		defer conn.Close()
 		client := pb.NewChorusClient(conn)
@@ -47,7 +45,7 @@ var dashCmd = &cobra.Command{
 		model := ui.New(ctx, policyClient, client)
 		p := tea.NewProgram(model, tea.WithAltScreen())
 		if _, err := p.Run(); err != nil {
-			fmt.Println("could not start program:", err)
+			api.Fatalf("could not start dashboard: %v", err)
 		}
 	},
 }

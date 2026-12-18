@@ -24,6 +24,8 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+
+	"github.com/clyso/chorus/tools/chorctl/internal/api"
 )
 
 var cfgFile string
@@ -43,14 +45,16 @@ performing live migrations and replication of s3 storages.`,
 	// Uncomment the following line if your bare application
 	// has an action associated with it:
 	// Run: func(cmd *cobra.Command, args []string) { },
+	SilenceErrors: true,
+	SilenceUsage:  true,
 }
 
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
-	err := rootCmd.Execute()
+	cmd, err := rootCmd.ExecuteC()
 	if err != nil {
-		os.Exit(1)
+		api.Fatalf("%v\nRun '%s --help' for usage.", err, cmd.CommandPath())
 	}
 }
 

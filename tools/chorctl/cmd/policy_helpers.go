@@ -18,8 +18,8 @@ package cmd
 
 import (
 	"context"
-
-	"github.com/sirupsen/logrus"
+	"fmt"
+	"strings"
 
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/tools/chorctl/internal/api"
@@ -30,7 +30,7 @@ import (
 func newPolicyClient(ctx context.Context) (*api.Conn, pb.PolicyClient) {
 	conn, err := api.Connect(ctx, address, insecureTLS)
 	if err != nil {
-		logrus.WithError(err).WithField("address", address).Fatal("unable to connect to api")
+		api.Fatal(err.Error())
 	}
 	return conn, pb.NewPolicyClient(conn)
 }
@@ -56,4 +56,38 @@ func buildReplicationID(user, from, to, fromBucket, toBucket string) *pb.Replica
 		id.ToBucket = &b
 	}
 	return id
+}
+
+var eventSources = []struct {
+	name  string
+	value pb.EventSource
+}{
+	{"proxy", pb.EventSource_EVENT_SOURCE_PROXY},
+	{"s3-notification", pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION},
+	{"webhook", pb.EventSource_EVENT_SOURCE_WEBHOOK},
+}
+
+func eventSourceValues() string {
+	names := make([]string, 0, len(eventSources))
+	for _, es := range eventSources {
+		names = append(names, es.name)
+	}
+	return strings.Join(names, ", ")
+}
+
+func parseEventSource(s string) (pb.EventSource, error) {
+	name := strings.ReplaceAll(strings.ToLower(s), "_", "-")
+	for _, es := range eventSources {
+		if es.name == name {
+			return es.value, nil
+		}
+	}
+	return 0, fmt.Errorf("invalid --event-source %q: must be one of: %s", s, eventSourceValues())
+}
+
+func routingName(user, bucket string) string {
+	if bucket == "" {
+		return fmt.Sprintf("user %q", user)
+	}
+	return fmt.Sprintf("user %q and bucket %q", user, bucket)
 }

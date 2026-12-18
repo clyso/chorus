@@ -131,7 +131,7 @@ func (c *Conn) Invoke(ctx context.Context, method string, args, reply any, _ ...
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return status.Error(transportErrCode(err), err.Error())
+		return status.Errorf(transportErrCode(err), "cannot reach chorus management API: %v", err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)

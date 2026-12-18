@@ -249,34 +249,16 @@ func (u *UI) updateTable(changeSelection bool) {
 	var columns []table.Column
 	var rows []table.Row
 	if u.selected == "" {
-		maxLen := make([]int, 7)
+		titles := api.ReplColumns[:api.DashColumnCount]
+		maxLen := make([]int, len(titles))
 		rows = make([]table.Row, len(u.data))
 		for i := range u.data {
-			d := u.data[i]
-			p := api.ToProgress(d)
-			objects := fmt.Sprintf("%d/%d", d.InitObjDone, d.InitObjListed)
-			events := fmt.Sprintf("%d/%d", d.EventsDone, d.Events)
-			lag := api.DurationToStr(d.EventLag.AsDuration())
-			from := d.Id.FromStorage
-			if d.Id.FromBucket != nil && *d.Id.FromBucket != "" {
-				from += ":" + *d.Id.FromBucket
-			}
-			to := d.Id.ToStorage
-			if d.Id.ToBucket != nil && *d.Id.ToBucket != "" {
-				to += ":" + *d.Id.ToBucket
-			}
-
-			rows[i] = table.Row{fmt.Sprintf("%s:%s->%s", d.Id.User, from, to), api.ToPercentage(p), objects, events, lag, fmt.Sprintf("%v", d.IsPaused), api.DateToAge(d.CreatedAt)}
+			rows[i] = api.ReplFields(u.data[i])[:len(titles)]
 			updateLen(maxLen, rows[i])
 		}
-		columns = []table.Column{
-			{Title: "Name", Width: maxLen[0]},
-			{Title: "Progress", Width: maxLen[1]},
-			{Title: "Objects", Width: maxLen[2]},
-			{Title: "Events", Width: maxLen[3]},
-			{Title: "Lag", Width: maxLen[4]},
-			{Title: "Paused", Width: maxLen[5]},
-			{Title: "Age", Width: maxLen[6]},
+		columns = make([]table.Column, len(titles))
+		for i, title := range titles {
+			columns[i] = table.Column{Title: title}
 		}
 		columnsLen(maxLen, columns)
 	} else {
@@ -366,7 +348,7 @@ func (u *UI) View() string {
 		tab = u.table.View()
 	}
 	if u.err != nil {
-		tab = u.err.Error()
+		tab = api.ErrorMessage(u.err)
 	}
 	return lipgloss.JoinVertical(lipgloss.Top, header, sh, tab)
 }

@@ -55,6 +55,10 @@ For an S3 caller using the admin replication policy
 For Swift storage type:
   chorctl set-user --storage main --user admin --type swift --swift-username user --swift-password pass --swift-domain default --swift-tenant tenant`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
+		// Cobra checks required flags only after PreRunE.
+		if err := cmd.ValidateRequiredFlags(); err != nil {
+			return err
+		}
 		if suType != "s3" && suType != "swift" {
 			return fmt.Errorf("--type must be either 's3' or 'swift'")
 		}
@@ -67,12 +71,26 @@ For Swift storage type:
 			}
 		}
 
+		changed := func(names ...string) bool {
+			for _, n := range names {
+				if cmd.Flags().Changed(n) {
+					return true
+				}
+			}
+			return false
+		}
 		if suType == "s3" {
+			if changed("swift-username", "swift-password", "swift-domain", "swift-tenant") {
+				return fmt.Errorf("--swift-* flags cannot be used with --type s3")
+			}
 			if suAccessKey == "" || suSecretKey == "" {
 				return fmt.Errorf("--access-key and --secret-key are required for S3 credentials")
 			}
 		}
 		if suType == "swift" {
+			if changed("access-key", "secret-key") {
+				return fmt.Errorf("--access-key and --secret-key cannot be used with --type swift")
+			}
 			if suSwiftUsername == "" || suSwiftPassword == "" {
 				return fmt.Errorf("--swift-username and --swift-password are required for Swift credentials")
 			}
@@ -84,7 +102,7 @@ For Swift storage type:
 		defer cancel()
 		conn, err := api.Connect(ctx, address, insecureTLS)
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to connect to api")
+			api.Fatal(err.Error())
 		}
 		defer conn.Close()
 		client := pb.NewChorusClient(conn)

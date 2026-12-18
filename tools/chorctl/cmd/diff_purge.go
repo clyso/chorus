@@ -21,8 +21,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sirupsen/logrus"
-
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/tools/chorctl/internal/api"
 
@@ -37,26 +35,16 @@ including storages that have been removed from the configuration.
 
 Example:
 chorctl diff purge oldstorage:bucket newstorage:altbucket`,
-	Args: cobra.MinimumNArgs(2),
+	Args: cobra.MatchAll(cobra.MinimumNArgs(2), locationArgs),
 	Run: func(cmd *cobra.Command, args []string) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		locations := make([]*pb.MigrateLocation, 0, len(args))
-		for _, arg := range args {
-			storage, bucket, found := strings.Cut(arg, ":")
-			if !found {
-				logrus.WithField("arg", arg).Fatal("unable to get storage and bucket parts")
-			}
-			locations = append(locations, &pb.MigrateLocation{
-				Storage: storage,
-				Bucket:  bucket,
-			})
-		}
+		locations, _ := parseLocations(args...)
 
 		conn, err := api.Connect(ctx, address, insecureTLS)
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to connect to api")
+			api.Fatal(err.Error())
 		}
 		defer conn.Close()
 

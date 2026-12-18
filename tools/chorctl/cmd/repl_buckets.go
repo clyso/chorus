@@ -44,8 +44,7 @@ var bucketsCmd = &cobra.Command{
 	Long: `List buckets available for replication for a given user and from/to storages.
 
 Example:
-  chorctl repl buckets --from main --to follower --user admin
-  chorctl repl buckets --from main --to follower --user admin --show-replicated`,
+  chorctl repl buckets --from main --to follower --user admin`,
 	Run: func(cmd *cobra.Command, args []string) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()

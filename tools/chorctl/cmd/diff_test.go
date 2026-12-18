@@ -58,7 +58,7 @@ const (
 	diffTestInternalMessage = "InternalError"
 )
 
-// Each invocation needs fresh Cobra state and may exit via logrus.Fatal.
+// Each invocation needs fresh Cobra state and may exit via os.Exit.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == testChorctlInvocation {
 		rootCmd.SetArgs(os.Args[2:])

@@ -63,6 +63,7 @@ Bucket-level policy:
 		if err != nil {
 			api.PrintGrpcError(err)
 		}
+		fmt.Printf("Replication %s resumed.\n", api.ReplIDToString(id))
 	},
 }
 

@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -65,5 +66,6 @@ Delete bucket-level routing policy:
 		if err != nil {
 			api.PrintGrpcError(err)
 		}
+		fmt.Printf("Routing policy for %s deleted.\n", routingName(routeDelFlagUser, routeDelFlagBucket))
 	},
 }

@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/types/known/emptypb"
 
@@ -36,16 +35,16 @@ var workersCmd = &cobra.Command{
 		defer cancel()
 		conn, err := api.Connect(ctx, address, insecureTLS)
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to connect to api")
+			api.Fatal(err.Error())
 		}
 		defer conn.Close()
 		client := pb.NewChorusClient(conn)
 		appVersion, err := client.GetAppVersion(ctx, &emptypb.Empty{})
 		if err != nil {
-			logrus.WithError(err).WithField("address", address).Fatal("unable to get app version")
+			api.PrintGrpcError(err)
 		}
 
-		fmt.Printf("%q (Built on %q from Git SHA %q)", appVersion.Version, appVersion.Date, appVersion.Commit)
+		fmt.Printf("%q (Built on %q from Git SHA %q)\n", appVersion.Version, appVersion.Date, appVersion.Commit)
 	},
 }
 
