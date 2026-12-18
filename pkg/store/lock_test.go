@@ -25,7 +25,66 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/clyso/chorus/pkg/dom"
+	"github.com/clyso/chorus/pkg/entity"
+	"github.com/clyso/chorus/pkg/testutil"
 )
+
+func TestReplicationStatusLockKeyFields(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	locker := NewReplicationStatusLocker(client, 0)
+	policy := entity.NewBucketReplicationPolicy("alice", "main", "tenant:photos", "east", "backup")
+	id := entity.UniversalFromBucketReplication(policy)
+
+	t.Log("holding a replication lock while another caller requests the same ID")
+	lock, err := locker.Lock(ctx, id)
+	r.NoError(err)
+
+	_, err = locker.Lock(ctx, id)
+	var contention *dom.ErrRateLimitExceeded
+	r.ErrorAs(err, &contention)
+
+	t.Log("locking a bucket whose name contains a literal percent escape")
+	policy.FromBucket = "tenant%3Aphotos"
+	percentLock, err := locker.Lock(ctx, entity.UniversalFromBucketReplication(policy))
+	r.NoError(err)
+
+	keys, err := client.Keys(ctx, "lk:repl:*").Result()
+	r.NoError(err)
+	r.ElementsMatch([]string{
+		"lk:repl:alice:main:east:tenant%3Aphotos:backup",
+		"lk:repl:alice:main:east:tenant%253Aphotos:backup",
+	}, keys)
+
+	lock.Release(ctx)
+	percentLock.Release(ctx)
+	keys, err = client.Keys(ctx, "lk:repl:*").Result()
+	r.NoError(err)
+	r.Empty(keys)
+}
+
+func TestReplicationStatusLockUserFields(t *testing.T) {
+	r := require.New(t)
+	locker := NewReplicationStatusLocker(testutil.SetupRedis(t), 0)
+	policy := entity.NewUserReplicationPolicy("alice", "main", "east")
+	key, err := locker.MakeKey(entity.UniversalFromUserReplication(policy))
+	r.NoError(err)
+	r.Equal("lk:repl:alice:main:east", key)
+
+	policy.User = "a+b %*"
+	id := entity.UniversalFromUserReplication(policy)
+	key, err = locker.MakeKey(id)
+	r.NoError(err)
+	r.Equal("lk:repl:a%2Bb+%25%2A:main:east", key)
+
+	restored, err := locker.RestoreID(key)
+	r.NoError(err)
+	r.Equal(id, restored)
+
+	_, err = locker.RestoreID("lk:repl:alice:main:east:photos")
+	r.ErrorIs(err, dom.ErrInternal)
+}
 
 func TestLock_DoWaitsForWorkAfterCancel(t *testing.T) {
 	r := require.New(t)

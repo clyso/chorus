@@ -41,6 +41,14 @@ func Test_toTaskID(t *testing.T) {
 	}
 }
 
+func TestEventQueueWithColonInUser(t *testing.T) {
+	r := require.New(t)
+	policy := entity.NewUserReplicationPolicy("tenant:alice", "main", "east")
+	id := entity.UniversalFromUserReplication(policy)
+
+	r.Equal("event:tenant%3Aalice:main:east", EventMigrationQueue(id))
+}
+
 func Test_encode_BucketCreate(t *testing.T) {
 	r := require.New(t)
 	expect := BucketCreatePayload{

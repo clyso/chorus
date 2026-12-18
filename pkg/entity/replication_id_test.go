@@ -84,6 +84,21 @@ func TestIDFromBucketReplication(t *testing.T) {
 	}
 }
 
+func TestUniversalReplicationIDEscaping(t *testing.T) {
+	r := require.New(t)
+	policy := NewBucketReplicationPolicy("alice", "main", "tenant:photos", "east", "backup")
+	id := UniversalFromBucketReplication(policy)
+	r.Equal("alice:main:east:tenant%3Aphotos:backup", id.AsString())
+
+	data, err := json.Marshal(id)
+	r.NoError(err)
+	r.Equal(`"alice:main:east:tenant%3Aphotos:backup"`, string(data))
+
+	var restored UniversalReplicationID
+	r.NoError(json.Unmarshal(data, &restored))
+	r.Equal(id, restored)
+}
+
 func Test_UniversalReplicationID_json(t *testing.T) {
 	r := require.New(t)
 	in := UniversalReplicationID{
