@@ -29,7 +29,6 @@ import (
 
 	"github.com/clyso/chorus/pkg/config"
 	"github.com/clyso/chorus/pkg/dom"
-	"github.com/clyso/chorus/pkg/util"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 )
 
@@ -132,8 +131,8 @@ func TestStandaloneStart(t *testing.T) {
 				cancel()
 				select {
 				case err := <-stopped:
-					if util.IsServerError(err) {
-						t.Errorf("unable to run standalone: %v", err)
+					if err != nil {
+						t.Errorf("standalone must stop without an error on a normal shutdown: %v", err)
 					}
 				case <-time.After(standaloneStopLimit):
 					t.Error("standalone did not stop in time")

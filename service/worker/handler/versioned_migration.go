@@ -199,7 +199,7 @@ func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replication
 				return r.copySvc.CopyObject(ctx, versionedObjectID.ReplicationID, fromFile, toFile, copy.ResumeVerified)
 			}); err != nil {
 				if errors.Is(err, dom.ErrNotFound) {
-					zerolog.Ctx(ctx).Warn().Str(log.ObjectVer, info.Version).Msg("versioned migration: skip object version copy: version missing in source")
+					zerolog.Ctx(ctx).Info().Str(log.ObjectVer, info.Version).Msg("versioned migration: skip object version copy: version missing in source")
 					continue
 				}
 				return fmt.Errorf("unable to copy object: %w", err)
