@@ -86,6 +86,38 @@ func TestReplicationStatusLockUserFields(t *testing.T) {
 	r.ErrorIs(err, dom.ErrInternal)
 }
 
+func TestSwiftMetaLockKey(t *testing.T) {
+	r := require.New(t)
+	client := testutil.SetupRedis(t)
+	userLocker := NewUserLocker(client, 0)
+	metaLocker := NewSwiftMetaLocker(client, 0)
+
+	userKey, err := userLocker.MakeKey("updbob")
+	r.NoError(err)
+	r.Equal("lk:user:updbob", userKey)
+
+	metaKey, err := metaLocker.MakeKey("bob")
+	r.NoError(err)
+	r.Equal("lk:swiftmeta:bob", metaKey)
+
+	t.Log("distinguishing a colon from the literal text of its escape")
+	colonKey, err := metaLocker.MakeKey("a:b")
+	r.NoError(err)
+	r.Equal("lk:swiftmeta:a%3Ab", colonKey)
+
+	percentKey, err := metaLocker.MakeKey("a%3Ab")
+	r.NoError(err)
+	r.Equal("lk:swiftmeta:a%253Ab", percentKey)
+
+	user, err := metaLocker.RestoreID(colonKey)
+	r.NoError(err)
+	r.Equal("a:b", user)
+
+	user, err = metaLocker.RestoreID(percentKey)
+	r.NoError(err)
+	r.Equal("a%3Ab", user)
+}
+
 func TestLock_DoWaitsForWorkAfterCancel(t *testing.T) {
 	r := require.New(t)
 	mr := miniredis.RunT(t)

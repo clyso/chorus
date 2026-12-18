@@ -33,13 +33,13 @@ type svc struct {
 	limit                ratelimit.RPM
 	objectLocker         *store.ObjectLocker
 	bucketLocker         *store.BucketLocker
-	userLocker           *store.UserLocker
+	metaLocker           *store.SwiftMetaLocker
 	conf                 *handler.Config
 }
 
 func New(conf *handler.Config, clients objstore.Clients, bucketListStateStore *store.MigrationBucketListStateStore,
 	objectListStateStore *store.MigrationObjectListStateStore, queueSvc tasks.QueueService,
-	limit ratelimit.RPM, objectLocker *store.ObjectLocker, userLocker *store.UserLocker,
+	limit ratelimit.RPM, objectLocker *store.ObjectLocker, metaLocker *store.SwiftMetaLocker,
 	bucketLocker *store.BucketLocker) *svc {
 	return &svc{
 		conf:                 conf,
@@ -48,7 +48,7 @@ func New(conf *handler.Config, clients objstore.Clients, bucketListStateStore *s
 		objectListStateStore: objectListStateStore,
 		queueSvc:             queueSvc,
 		limit:                limit,
-		userLocker:           userLocker,
+		metaLocker:           metaLocker,
 		objectLocker:         objectLocker,
 		bucketLocker:         bucketLocker,
 	}

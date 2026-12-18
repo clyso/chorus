@@ -119,6 +119,19 @@ func NewUserLocker(client redis.Cmdable, overlap time.Duration) *UserLocker {
 	}
 }
 
+type SwiftMetaLocker struct {
+	RedisIDKeyLocker[string]
+}
+
+func NewSwiftMetaLocker(client redis.Cmdable, overlap time.Duration) *SwiftMetaLocker {
+	return &SwiftMetaLocker{
+		*NewRedisIDKeyLocker[string](
+			client, "lk:swiftmeta",
+			StringToSingleTokenConverter, SingleTokenToStringConverter,
+			overlap),
+	}
+}
+
 func TokensToObjectLockIDConverter(tokens []string) (entity.ObjectLockID, error) {
 	return entity.ObjectLockID{
 		Storage: tokens[0],
