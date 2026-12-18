@@ -263,6 +263,77 @@ func TestNewUserReplicationPolicyStore_WithExec(t *testing.T) {
 
 }
 
+func TestBucketDestinationFields(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	store := NewBucketReplicationPolicyStore(client)
+
+	plain := entity.NewBucketReplicationPolicy("alice", "main", "inbox", "east", "photos")
+	colonInBucket := plain
+	colonInBucket.ToBucket = "tenant:photos"
+	colonInStorage := plain
+	colonInStorage.ToStorage = "east:tenant"
+	literalPercent := plain
+	literalPercent.ToBucket = "tenant%3Aphotos"
+
+	t.Log("reading a policy with a colon in the destination bucket")
+	r.NoError(store.AddOp(ctx, colonInBucket).Get())
+	policies, err := store.Get(ctx, plain.LookupID())
+	r.NoError(err)
+	r.Equal([]entity.BucketReplicationPolicy{colonInBucket}, policies)
+
+	remaining := []entity.BucketReplicationPolicy{
+		plain,
+		colonInStorage,
+		literalPercent,
+	}
+	for _, policy := range remaining {
+		r.NoError(store.AddOp(ctx, policy).Get())
+	}
+
+	// Both sets must distinguish the separator from a colon in either name.
+	for _, key := range []string{
+		"p:repl_bucket_to:alice:inbox",
+		"p:repl_bucket_to_dest_index:alice",
+	} {
+		members, err := client.SMembers(ctx, key).Result()
+		r.NoError(err)
+		r.ElementsMatch([]string{
+			"east:photos",
+			"east:tenant%3Aphotos",
+			"east%3Atenant:photos",
+			"east:tenant%253Aphotos",
+		}, members, key)
+	}
+
+	t.Log("removing one destination and checking the remaining policies and index")
+	r.NoError(store.RemoveOp(ctx, colonInBucket).Get())
+	inUse, err := store.IsDestinationInUse(ctx, colonInBucket)
+	r.NoError(err)
+	r.False(inUse)
+
+	policies, err = store.Get(ctx, plain.LookupID())
+	r.NoError(err)
+	r.ElementsMatch(remaining, policies)
+
+	for _, policy := range policies {
+		inUse, err := store.IsDestinationInUse(ctx, policy)
+		r.NoError(err)
+		r.True(inUse, "missing destination %v", policy.Destination())
+	}
+}
+
+func TestInvalidBucketDestinationEscapes(t *testing.T) {
+	r := require.New(t)
+
+	_, err := StringToBucketReplicationPolicyDestinationConverter("east%:photos")
+	r.ErrorContains(err, "destination storage")
+
+	_, err = StringToBucketReplicationPolicyDestinationConverter("east:photos%")
+	r.ErrorContains(err, "destination bucket")
+}
+
 func TestNewBucketReplicationPolicyStore(t *testing.T) {
 	r := require.New(t)
 	c := testutil.SetupRedis(t)

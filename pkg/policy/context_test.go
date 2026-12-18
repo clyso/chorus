@@ -1075,6 +1075,46 @@ func Test_ContextReplicationGenerations(t *testing.T) {
 	}
 }
 
+func TestDestinationContextGenerations(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	queues := &tasks.QueueServiceMock{}
+	tasks.Reset(queues)
+
+	policy := entity.NewBucketReplicationPolicy("alice", "main", "inbox", "east", "tenant:photos")
+	id := entity.UniversalFromBucketReplication(policy)
+	svc := newTestService(t, client, queues, policy.FromStorage, false)
+
+	generation, err := svc.AddBucketReplicationPolicy(ctx, policy, entity.ReplicationOptions{})
+	r.NoError(err)
+	r.EqualValues(1, generation)
+
+	t.Log("checking the retained generation after deleting the policy")
+	r.NoError(deleteBucketReplication(ctx, svc, policy))
+	generation, err = svc.GetReplicationGeneration(ctx, id)
+	r.NoError(err)
+	r.EqualValues(2, generation)
+
+	agent, err := svc.BuildAgentContext(ctx, policy.User, policy.FromBucket)
+	r.NoError(err)
+	r.Empty(xctx.GetReplicationGenerations(agent))
+
+	t.Log("checking that Agent and Proxy see the recreated destination")
+	generation, err = svc.AddBucketReplicationPolicy(ctx, policy, entity.ReplicationOptions{})
+	r.NoError(err)
+	r.EqualValues(3, generation)
+	want := map[entity.UniversalReplicationID]int64{id: generation}
+
+	agent, err = svc.BuildAgentContext(ctx, policy.User, policy.FromBucket)
+	r.NoError(err)
+	r.Equal(want, xctx.GetReplicationGenerations(agent))
+
+	proxy, err := svc.BuildProxyContext(ctx, policy.User, policy.FromBucket)
+	r.NoError(err)
+	r.Equal(want, xctx.GetReplicationGenerations(proxy))
+}
+
 func Test_ContextWithoutProxy(t *testing.T) {
 	r := require.New(t)
 	c := testutil.SetupRedis(t)

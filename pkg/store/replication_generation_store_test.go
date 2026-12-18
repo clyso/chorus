@@ -63,3 +63,43 @@ func TestReplicationGenerationStore(t *testing.T) {
 	r.NoError(err)
 	r.Empty(bucketGens)
 }
+
+func TestBucketDestinationGenerations(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	store := NewReplicationGenerationStore(client)
+
+	first := entity.NewBucketReplicationPolicy("alice", "main", "inbox", "east+1", "tenant:my photos")
+	second := entity.NewBucketReplicationPolicy("alice", "main", "inbox", "east+1:tenant", "my photos")
+	firstID := entity.UniversalFromBucketReplication(first)
+	secondID := entity.UniversalFromBucketReplication(second)
+
+	t.Log("advancing independent generations for two destinations of the same source")
+	_, err := store.IncrementOp(ctx, firstID).Get()
+	r.NoError(err)
+	_, err = store.IncrementOp(ctx, firstID).Get()
+	r.NoError(err)
+	generation, err := store.IncrementOp(ctx, secondID).Get()
+	r.NoError(err)
+	r.EqualValues(1, generation)
+
+	fields, err := client.HKeys(ctx, "p:repl_bucket_gen:alice:inbox").Result()
+	r.NoError(err)
+	r.ElementsMatch([]string{
+		"east%2B1:tenant%3Amy+photos",
+		"east%2B1%3Atenant:my+photos",
+	}, fields)
+
+	t.Log("checking exact and bulk generation lookups")
+	generation, err = store.Get(ctx, firstID)
+	r.NoError(err)
+	r.EqualValues(2, generation)
+
+	generations, err := store.GetBucketOp(ctx, first.LookupID()).Get()
+	r.NoError(err)
+	r.Equal(map[entity.BucketReplicationPolicyDestination]int64{
+		first.Destination():  2,
+		second.Destination(): 1,
+	}, generations)
+}

@@ -17,6 +17,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -36,21 +37,34 @@ func BucketReplicationPolicyIDToTokensConverter(id entity.BucketReplicationPolic
 	return []string{id.User, id.FromBucket}, nil
 }
 
+// Destinations are set members and generation hash fields, so they bypass the Redis key encoder.
 func BucketReplicationPolicyDestinationToStringConverter(value entity.BucketReplicationPolicyDestination) (string, error) {
-	return value.ToStorage + ":" + value.ToBucket, nil
+	return url.QueryEscape(value.ToStorage) + CKeyPartsDelimiter + url.QueryEscape(value.ToBucket), nil
 }
 
 func StringToBucketReplicationPolicyDestinationConverter(value string) (entity.BucketReplicationPolicyDestination, error) {
 	if value == "" {
 		return entity.BucketReplicationPolicyDestination{}, fmt.Errorf("empty bucket replication policy destination")
 	}
-	parts := strings.Split(value, ":")
+
+	parts := strings.Split(value, CKeyPartsDelimiter)
 	if len(parts) != 2 {
 		return entity.BucketReplicationPolicyDestination{}, fmt.Errorf("invalid bucket replication policy destination format")
 	}
+
+	storage, err := url.QueryUnescape(parts[0])
+	if err != nil {
+		return entity.BucketReplicationPolicyDestination{}, fmt.Errorf("unable to decode destination storage: %w", err)
+	}
+
+	bucket, err := url.QueryUnescape(parts[1])
+	if err != nil {
+		return entity.BucketReplicationPolicyDestination{}, fmt.Errorf("unable to decode destination bucket: %w", err)
+	}
+
 	return entity.BucketReplicationPolicyDestination{
-		ToStorage: parts[0],
-		ToBucket:  parts[1],
+		ToStorage: storage,
+		ToBucket:  bucket,
 	}, nil
 }
 
