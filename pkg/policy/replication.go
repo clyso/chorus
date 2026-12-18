@@ -113,6 +113,9 @@ func (r *policySvc) GetReplicationPolicyInfoExtended(ctx context.Context, id ent
 	switchRes := r.getSwitchInTx(ctx, tx, id)
 	_ = tx.Exec(ctx)
 	status, err := statusRes.Get()
+	if errors.Is(err, dom.ErrNotFound) {
+		return entity.ReplicationStatusExtended{}, errReplicationNotFound(id)
+	}
 	if err != nil {
 		return entity.ReplicationStatusExtended{}, err
 	}
@@ -243,7 +246,7 @@ func (r *policySvc) UpdateReplicationOptions(ctx context.Context, id entity.Univ
 	}
 	status, err := r.getReplicationStatus(ctx, id)
 	if err != nil {
-		return fmt.Errorf("unable to get replication status: %w", err)
+		return err
 	}
 	if status.IsArchived {
 		return fmt.Errorf("%w: archived replication cannot be updated", dom.ErrInvalidArg)
@@ -260,7 +263,26 @@ func (r *policySvc) getReplicationStatus(ctx context.Context, id entity.Universa
 	tx := r.bucketReplicationStatusStore.TxExecutor()
 	res := r.getReplicationStatusInTx(ctx, tx, id)
 	_ = tx.Exec(ctx)
-	return res.Get()
+	status, err := res.Get()
+	if errors.Is(err, dom.ErrNotFound) {
+		return entity.ReplicationStatus{}, errReplicationNotFound(id)
+	}
+	if err != nil {
+		return entity.ReplicationStatus{}, fmt.Errorf("unable to get replication status: %w", err)
+	}
+	return status, nil
+}
+
+func errReplicationNotFound(id entity.UniversalReplicationID) error {
+	return fmt.Errorf("%w: replication %s not found", dom.ErrNotFound, replicationName(id))
+}
+
+// replicationName formats as chorctl does: user:from[:bucket]->to[:bucket].
+func replicationName(id entity.UniversalReplicationID) string {
+	if p, ok := id.AsBucketID(); ok {
+		return fmt.Sprintf("%s:%s:%s->%s:%s", p.User, p.FromStorage, p.FromBucket, p.ToStorage, p.ToBucket)
+	}
+	return fmt.Sprintf("%s:%s->%s", id.User(), id.FromStorage(), id.ToStorage())
 }
 
 func (r *policySvc) getReplicationStatusInTx(ctx context.Context, tx store.Executor[redis.Pipeliner], policy entity.UniversalReplicationID) store.OperationResult[entity.ReplicationStatus] {

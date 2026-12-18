@@ -15,6 +15,12 @@ import (
 	"github.com/clyso/chorus/pkg/testutil"
 )
 
+func Test_replicationName(t *testing.T) {
+	r := require.New(t)
+	r.Equal("user:main->follower", replicationName(testUserReplID))
+	r.Equal("user:main:src->follower:dst", replicationName(entity.UniversalFromBucketReplication(entity.NewBucketReplicationPolicy("user", "main", "src", "follower", "dst"))))
+}
+
 func Test_AddUserReplicationPolicy(t *testing.T) {
 	c := testutil.SetupRedis(t)
 	type before struct {
@@ -1754,5 +1760,56 @@ func Test_RestartReplication(t *testing.T) {
 			r.EqualValues(1, info.EventsFailed, "restart keeps failed events")
 			r.False(info.CreatedAt.IsZero(), "restart keeps the other status fields")
 		})
+	}
+}
+
+func Test_MissingReplicationErrorMessage(t *testing.T) {
+	calls := map[string]func(ctx context.Context, svc *policySvc, id entity.UniversalReplicationID) error{
+		"get": func(ctx context.Context, svc *policySvc, id entity.UniversalReplicationID) error {
+			_, err := svc.GetReplicationPolicyInfoExtended(ctx, id)
+			return err
+		},
+		"restart": func(ctx context.Context, svc *policySvc, id entity.UniversalReplicationID) error {
+			return svc.RestartReplication(ctx, id)
+		},
+		"update options": func(ctx context.Context, svc *policySvc, id entity.UniversalReplicationID) error {
+			return svc.UpdateReplicationOptions(ctx, id, entity.ReplicationOptions{})
+		},
+		"downtime switch": func(ctx context.Context, svc *policySvc, id entity.UniversalReplicationID) error {
+			return svc.SetDowntimeReplicationSwitch(ctx, id, nil)
+		},
+		"zero downtime switch": func(ctx context.Context, svc *policySvc, id entity.UniversalReplicationID) error {
+			return svc.AddZeroDowntimeReplicationSwitch(ctx, id, &entity.ReplicationSwitchZeroDowntimeOpts{MultipartTTL: time.Hour})
+		},
+	}
+	switchCalls := map[string]func(ctx context.Context, svc *policySvc, id entity.UniversalReplicationID) error{
+		"get switch": func(ctx context.Context, svc *policySvc, id entity.UniversalReplicationID) error {
+			_, err := svc.GetReplicationSwitchInfo(ctx, id)
+			return err
+		},
+		"delete switch": func(ctx context.Context, svc *policySvc, id entity.UniversalReplicationID) error {
+			return svc.DeleteReplicationSwitch(ctx, id)
+		},
+	}
+	for _, id := range []entity.UniversalReplicationID{testUserReplID, testBucketReplID} {
+		for name, call := range calls {
+			t.Run(id.AsString()+"/"+name, func(t *testing.T) {
+				r := require.New(t)
+				svc := newTestService(t, testutil.SetupRedis(t), &tasks.QueueServiceMock{Queues: map[string]int{}, Paused: map[string]bool{}}, "main", false)
+				err := call(t.Context(), svc, id)
+				r.ErrorIs(err, dom.ErrNotFound)
+				r.EqualError(err, "NotFound: replication "+replicationName(id)+" not found")
+			})
+		}
+		for name, call := range switchCalls {
+			t.Run(id.AsString()+"/"+name, func(t *testing.T) {
+				r := require.New(t)
+				svc := newTestService(t, testutil.SetupRedis(t), &tasks.QueueServiceMock{Queues: map[string]int{}, Paused: map[string]bool{}}, "main", false)
+				addTestReplication(t, svc, id, entity.ReplicationOptions{})
+				err := call(t.Context(), svc, id)
+				r.ErrorIs(err, dom.ErrNotFound)
+				r.EqualError(err, "NotFound: switch of replication "+replicationName(id)+" not found")
+			})
+		}
 	}
 }

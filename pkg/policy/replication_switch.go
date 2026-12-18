@@ -91,7 +91,7 @@ func (r *policySvc) validateDowntimeSwitchCreation(ctx context.Context, requeste
 	}
 	policyInfo, err := r.GetReplicationPolicyInfoExtended(ctx, requestedPolicy)
 	if err != nil {
-		return fmt.Errorf("unable to get replication policy: %w", err)
+		return err
 	}
 	if policyInfo.AgentURL != "" {
 		return fmt.Errorf("%w: cannot create downtime switch: given replication is agent based", dom.ErrInvalidArg)
@@ -222,7 +222,7 @@ func (r *policySvc) validateZeroDowntimeSwitchCreation(ctx context.Context, requ
 	}
 	policyInfo, err := r.GetReplicationPolicyInfoExtended(ctx, requestedPolicy)
 	if err != nil {
-		return fmt.Errorf("unable to get replication policy: %w", err)
+		return err
 	}
 	if policyInfo.AgentURL != "" {
 		return fmt.Errorf("%w: cannot create zero downtime switch: given replication is agent based", dom.ErrInvalidArg)
@@ -283,6 +283,9 @@ func (r *policySvc) GetReplicationSwitchInfo(ctx context.Context, replID entity.
 		// should never happen
 		return entity.ReplicationSwitchInfo{}, fmt.Errorf("%w: unknown replication id type: %#v", dom.ErrInvalidArg, replID)
 	}
+	if errors.Is(err, dom.ErrNotFound) {
+		return entity.ReplicationSwitchInfo{}, fmt.Errorf("%w: switch of replication %s not found", dom.ErrNotFound, replicationName(replID))
+	}
 	if err != nil {
 		return entity.ReplicationSwitchInfo{}, fmt.Errorf("unable to get replication switch info from store: %w", err)
 	}
@@ -333,7 +336,7 @@ func (r *policySvc) UpdateDowntimeSwitchStatus(ctx context.Context, replID entit
 	if newStatus == entity.StatusDone && existing.ContinueReplication {
 		replStatus, err = r.getReplicationStatus(ctx, replID)
 		if err != nil {
-			return fmt.Errorf("unable to get replication status: %w", err)
+			return err
 		}
 	}
 
