@@ -147,6 +147,10 @@ func ToProgress(in *pb.Replication) float64 {
 	} else if in.IsInitDone {
 		p = 1.0
 	}
+	// counters can be all done before the init replication is, e.g. right after a restart
+	if !in.IsInitDone {
+		p = min(p, 0.99)
+	}
 	return p
 }
 

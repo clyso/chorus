@@ -41,8 +41,12 @@ var restartCmd = &cobra.Command{
 	Long: `Restart the initial replication of a replication policy.
 
 All source data is listed again. Objects missing or different on the
-destination are copied, identical ones are skipped. A user-level policy
-also picks up buckets created since it was added.
+destination are copied, identical ones are skipped. Objects deleted from
+the source stay on the destination. A user-level policy also picks up
+buckets created since it was added.
+
+A paused or archived policy, or one with a switch in progress, cannot be
+restarted; resume a paused policy first.
 
 User-level policy:
   chorctl repl restart --from main --to follower --user admin
