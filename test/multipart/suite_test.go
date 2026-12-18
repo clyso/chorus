@@ -90,24 +90,6 @@ func (s *multipartSuite) TestMinIOVersionedKeepsSourcePartsAndVersionIDs() {
 	s.migrateObjects(s.minioStorage(sourceStorage), s.minioStorage(destinationStorage), "buck", "buck", versionIDsKept)
 }
 
-func (s *multipartSuite) TestCephKeepsSourceParts() {
-	s.startEnvironment(map[string]env.ComponentCreationConfig{
-		sourceStorage:      env.AsCeph(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
-		destinationStorage: env.AsCeph(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
-	})
-	source, destination := s.cephStorages()
-	s.migrateObjects(source, destination, "buck1", "buck2", unversioned)
-}
-
-func (s *multipartSuite) TestCephVersionedKeepsSourcePartsAndVersionIDs() {
-	s.startEnvironment(map[string]env.ComponentCreationConfig{
-		sourceStorage:      env.AsCeph(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
-		destinationStorage: env.AsCeph(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
-	})
-	source, destination := s.cephStorages()
-	s.migrateObjects(source, destination, "buck1", "buck2", versionIDsKept)
-}
-
 func (s *multipartSuite) TestMinIOResumesSourceParts() {
 	t := s.T()
 	ctx := t.Context()
@@ -169,9 +151,12 @@ func withMiddleware(t *testing.T, storage s3.Storage, middleware func(http.Handl
 }
 
 func (s *multipartSuite) startEnvironment(components map[string]env.ComponentCreationConfig) {
-	t := s.T()
+	s.environment = startEnvironment(s.T(), components)
+}
+
+func startEnvironment(t *testing.T, components map[string]env.ComponentCreationConfig) *env.TestEnvironment {
 	t.Helper()
-	r := s.Require()
+	r := require.New(t)
 
 	// Keep containers alive until the Worker's test cleanup has drained its tasks.
 	ctx := context.WithoutCancel(t.Context())
@@ -181,7 +166,7 @@ func (s *multipartSuite) startEnvironment(components map[string]env.ComponentCre
 	t.Cleanup(func() {
 		r.NoError(environment.Terminate(ctx))
 	})
-	s.environment = environment
+	return environment
 }
 
 func (s *multipartSuite) minioStorage(instance string) s3.Storage {
@@ -211,11 +196,11 @@ func (s *multipartSuite) minioStorage(instance string) s3.Storage {
 
 // cephStorages uses a regular source user and the destination system user,
 // which RGW requires to keep the source version IDs.
-func (s *multipartSuite) cephStorages() (s3.Storage, s3.Storage) {
-	r := s.Require()
-	from, err := s.environment.GetCephAccessConfig(sourceStorage)
+func cephStorages(t *testing.T, environment *env.TestEnvironment) (s3.Storage, s3.Storage) {
+	r := require.New(t)
+	from, err := environment.GetCephAccessConfig(sourceStorage)
 	r.NoError(err)
-	to, err := s.environment.GetCephAccessConfig(destinationStorage)
+	to, err := environment.GetCephAccessConfig(destinationStorage)
 	r.NoError(err)
 
 	endpoint := url.URL{
@@ -224,7 +209,7 @@ func (s *multipartSuite) cephStorages() (s3.Storage, s3.Storage) {
 	}
 	admin, err := cadmin.New(endpoint.String(), from.SystemUser, from.SystemPassword, nil)
 	r.NoError(err)
-	_, err = admin.CreateUser(s.T().Context(), cadmin.User{
+	_, err = admin.CreateUser(t.Context(), cadmin.User{
 		ID:          storageUser,
 		DisplayName: storageUser,
 		Keys: []cadmin.UserKeySpec{{
