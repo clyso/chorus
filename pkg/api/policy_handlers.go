@@ -142,7 +142,7 @@ func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID e
 		if err == nil {
 			return
 		}
-		cleanupErr := h.deleteReplication(ctx, entity.UniversalFromUserReplication(replicationID))
+		_, cleanupErr := h.deleteReplication(ctx, entity.UniversalFromUserReplication(replicationID))
 		if cleanupErr != nil {
 			zerolog.Ctx(ctx).Err(cleanupErr).Msgf("unable to cleanup user replication policy for user %s", replicationID.User)
 		}
@@ -311,14 +311,19 @@ func (h *policyHandlers) DeleteReplication(ctx context.Context, req *pb.Replicat
 	if err != nil {
 		return nil, err
 	}
+	var cleanup *uploadCleanup
 	// lock order: user, then replication
 	err = h.inUserLock(ctx, req.User, func() error {
 		return h.inReplicationLock(ctx, uid, func() error {
-			return h.deleteReplication(ctx, uid)
+			cleanup, err = h.deleteReplication(ctx, uid)
+			return err
 		})
 	})
 	if err != nil {
 		return nil, err
+	}
+	if cleanup != nil {
+		h.abortUploads(ctx, cleanup)
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -341,20 +346,24 @@ func (h *policyHandlers) UpdateReplicationOptions(ctx context.Context, req *pb.U
 	return &emptypb.Empty{}, nil
 }
 
-func (h *policyHandlers) deleteReplication(ctx context.Context, uid entity.UniversalReplicationID) error {
+func (h *policyHandlers) deleteReplication(ctx context.Context, uid entity.UniversalReplicationID) (*uploadCleanup, error) {
 	existing, err := h.policySvc.GetReplicationPolicyInfoExtended(ctx, uid)
 	if err != nil && !errors.Is(err, dom.ErrNotFound) {
-		return err
+		return nil, err
 	}
 	// missing replication may have leftover queues, so policy delete still runs; metadata is kept because user replication cleanup also matches bucket replications
 	exists := err == nil
+	var cleanup *uploadCleanup
+	if exists {
+		cleanup = prepareUploadCleanup(uid, existing)
+	}
 	if userRepl, ok := uid.AsUserID(); ok {
 		if err := h.policySvc.DeleteUserReplication(ctx, userRepl); err != nil {
-			return err
+			return nil, err
 		}
 	} else if bucketRepl, ok := uid.AsBucketID(); ok {
 		if err := h.policySvc.DeleteBucketReplication(ctx, bucketRepl); err != nil {
-			return err
+			return nil, err
 		}
 		if exists && existing.AgentURL != "" {
 			err := h.notificationSvc.DeleteBucketNotification(ctx, bucketRepl.FromStorage, bucketRepl.User, bucketRepl.FromBucket)
@@ -363,16 +372,19 @@ func (h *policyHandlers) deleteReplication(ctx context.Context, uid entity.Unive
 			}
 		}
 	} else {
-		return fmt.Errorf("%w: invalid replication ID", dom.ErrInvalidArg)
+		return nil, fmt.Errorf("%w: invalid replication ID", dom.ErrInvalidArg)
 	}
 	if !exists {
-		return nil
+		return nil, nil
 	}
 	// queues are stopped, so canceled tasks cannot write metadata after it is deleted
 	if err := h.deleteReplicationMetadata(ctx, uid); err != nil {
-		return err
+		return nil, err
 	}
-	return h.policySvc.DeleteReplicationStatus(ctx, uid)
+	if err := h.policySvc.DeleteReplicationStatus(ctx, uid); err != nil {
+		return nil, err
+	}
+	return cleanup, nil
 }
 
 // removeLeftoversOfDeletedReplication must be called only after creation is validated:
@@ -809,7 +821,7 @@ func (h *policyHandlers) createAgentBucketNotification(ctx context.Context, repl
 	// create a topic and bucket notification for agent event source.
 	err := h.notificationSvc.SubscribeToBucketNotifications(ctx, replicationID.FromStorage, replicationID.User, replicationID.FromBucket, agentURL)
 	if err != nil {
-		cleanupErr := h.deleteReplication(context.Background(), entity.UniversalFromBucketReplication(replicationID))
+		_, cleanupErr := h.deleteReplication(context.Background(), entity.UniversalFromBucketReplication(replicationID))
 		if cleanupErr != nil {
 			zerolog.Ctx(ctx).Err(cleanupErr).Msgf("unable to cleanup replication policy for bucket %s", replicationID.FromBucket)
 		}

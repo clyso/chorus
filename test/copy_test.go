@@ -16,6 +16,7 @@ package test
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"io"
 	"net/http"
@@ -170,20 +171,23 @@ func TestCopy_RangeCopyStartsOverAfterFailure(t *testing.T) {
 	waitObject(t, e, e.F1Client, bucket, object, data)
 	r.EqualValues(3, cut.Done.Load(), "source responses closed early")
 	r.EqualValues(5, uploadParts.OK.Load(), "ranges 1 and 2 of the failed attempt are uploaded again")
+	uploads, err := listUploads(ctx, e.MpF1Client, bucket)
+	r.NoError(err)
+	r.Empty(uploads, "upload of the failed attempt")
 }
 
-func addBucketReplication(t *testing.T, e app.EmbeddedEnv, bucket string) {
+func addBucketReplication(t *testing.T, e app.EmbeddedEnv, bucket string) *pb.ReplicationID {
 	t.Helper()
-	_, err := e.PolicyClient.AddReplication(t.Context(), &pb.AddReplicationRequest{
-		Id: &pb.ReplicationID{
-			User:        copyUser,
-			FromStorage: "main",
-			ToStorage:   "f1",
-			FromBucket:  &bucket,
-			ToBucket:    &bucket,
-		},
-	})
+	id := &pb.ReplicationID{
+		User:        copyUser,
+		FromStorage: "main",
+		ToStorage:   "f1",
+		FromBucket:  &bucket,
+		ToBucket:    &bucket,
+	}
+	_, err := e.PolicyClient.AddReplication(t.Context(), &pb.AddReplicationRequest{Id: id})
 	require.NoError(t, err, "unable to add replication")
+	return id
 }
 
 func waitObject(t *testing.T, e app.EmbeddedEnv, client *mclient.Client, bucket, object string, data []byte) {
@@ -245,4 +249,69 @@ func (w *etagWriter) Write(p []byte) (int, error) {
 
 func (w *etagWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
+}
+
+func TestDeleteReplication_AbortsUploadsOfUnfinishedCopies(t *testing.T) {
+	// range 3 never copies, so the copy stays unfinished
+	cut := &app.CutResponses{Count: 1000, After: mib, Match: func(req *http.Request) bool {
+		return app.IsObjectGet(req) && strings.HasPrefix(req.Header.Get("Range"), "bytes=33554432-")
+	}}
+	source := func(next http.Handler) http.Handler {
+		return multipartETag(3, cut.Middleware(next))
+	}
+	e := app.SetupEmbedded(t, workerConf, proxyConf, app.WithStorageMiddleware("main", source))
+	ctx := t.Context()
+	r := require.New(t)
+
+	bucket, object := "delete-uploads", "obj"
+	r.NoError(e.MainClient.MakeBucket(ctx, bucket, mclient.MakeBucketOptions{}))
+	data := randomData(t, 40*mib)
+	_, err := e.MainClient.PutObject(ctx, bucket, object, bytes.NewReader(data), int64(len(data)), mclient.PutObjectOptions{})
+	r.NoError(err)
+
+	id := addBucketReplication(t, e, bucket)
+	r.Eventually(func() bool {
+		return cut.Done.Load() > 0
+	}, e.WaitLong, e.RetryLong, "copy did not fail")
+	// as left by a copy that was interrupted before it could abort its upload
+	_, err = e.MpF1Client.NewMultipartUpload(ctx, bucket, "leftover", mclient.PutObjectOptions{})
+	r.NoError(err)
+
+	_, err = e.PolicyClient.DeleteReplication(ctx, id)
+	r.NoError(err)
+	uploads, err := listUploads(ctx, e.MpF1Client, bucket)
+	r.NoError(err)
+	r.Empty(uploads, "uploads of the deleted replication")
+}
+
+func TestDeleteReplication_KeepsUploadsWithoutUnfinishedCopies(t *testing.T) {
+	e := app.SetupEmbedded(t, workerConf, proxyConf)
+	ctx := t.Context()
+	r := require.New(t)
+
+	bucket, object := "delete-keep-uploads", "obj"
+	r.NoError(e.MainClient.MakeBucket(ctx, bucket, mclient.MakeBucketOptions{}))
+	data := randomData(t, mib)
+	_, err := e.MainClient.PutObject(ctx, bucket, object, bytes.NewReader(data), int64(len(data)), mclient.PutObjectOptions{})
+	r.NoError(err)
+
+	id := addBucketReplication(t, e, bucket)
+	waitObject(t, e, e.F1Client, bucket, object, data)
+	r.Eventually(func() bool {
+		repl, err := e.PolicyClient.GetReplication(ctx, id)
+		return err == nil && repl.IsInitDone && repl.InitObjDone == repl.InitObjListed
+	}, e.WaitShort, e.RetryShort)
+	_, err = e.MpF1Client.NewMultipartUpload(ctx, bucket, "client-upload", mclient.PutObjectOptions{})
+	r.NoError(err)
+
+	_, err = e.PolicyClient.DeleteReplication(ctx, id)
+	r.NoError(err)
+	uploads, err := listUploads(ctx, e.MpF1Client, bucket)
+	r.NoError(err)
+	r.Len(uploads, 1, "upload of a client")
+}
+
+func listUploads(ctx context.Context, client *mclient.Core, bucket string) ([]mclient.ObjectMultipartInfo, error) {
+	res, err := client.ListMultipartUploads(ctx, bucket, "", "", "", "", 1000)
+	return res.Uploads, err
 }
