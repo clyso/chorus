@@ -15,12 +15,15 @@
 package api
 
 import (
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 )
@@ -63,6 +66,39 @@ func TestReplRow_HasOptionsColumn(t *testing.T) {
 	})
 	r.Regexp(`\ttagging=true$`, row)
 	r.Equal(strings.Count(ReplHeader(), "\t"), strings.Count(row, "\t"), "header and row column count")
+}
+
+func TestReplRow_FailedAndRestarted(t *testing.T) {
+	tests := []struct {
+		in            *pb.Replication
+		name          string
+		wantFailed    string
+		wantRestarted string
+	}{
+		{name: "no failures, never restarted", in: &pb.Replication{}, wantFailed: "-", wantRestarted: "-"},
+		{
+			name:          "all failure kinds, restarted",
+			in:            &pb.Replication{InitObjFailed: 2, InitListFailed: 1, EventsFailed: 3, RestartedAt: timestamppb.New(time.Now().Add(-5 * time.Minute))},
+			wantFailed:    "objects=2,listings=1,events=3",
+			wantRestarted: "5m",
+		},
+		{name: "only events failed", in: &pb.Replication{EventsFailed: 1}, wantFailed: "events=1", wantRestarted: "-"},
+	}
+	header := strings.Split(ReplHeader(), "\t")
+	failedCol := slices.Index(header, "FAILED")
+	restartedCol := slices.Index(header, "RESTARTED")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := require.New(t)
+			r.NotEqual(-1, failedCol, "FAILED column in header")
+			r.NotEqual(-1, restartedCol, "RESTARTED column in header")
+			tt.in.Id = &pb.ReplicationID{User: "u", FromStorage: "a", ToStorage: "b"}
+			row := strings.Split(ReplRow(tt.in), "\t")
+			r.Len(row, len(header), "header and row column count")
+			r.Equal(tt.wantFailed, row[failedCol])
+			r.Equal(tt.wantRestarted, row[restartedCol])
+		})
+	}
 }
 
 func TestReplOptions_CoverAllOptionalBoolFields(t *testing.T) {
