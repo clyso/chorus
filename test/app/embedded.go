@@ -17,6 +17,7 @@ package app
 import (
 	"crypto/rand"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -126,9 +127,17 @@ func (e *EmbeddedEnv) CreateMainFollowerUserReplications(t testing.TB) {
 // NewFakeS3Storage starts an in-memory S3 endpoint with a distinct key pair per user.
 func NewFakeS3Storage(t testing.TB, users ...string) s3.Storage {
 	t.Helper()
+	return newFakeS3Storage(t, nil, users...)
+}
 
-	backend := gofakes3.New(s3mem.New())
-	server := httptest.NewServer(backend.Server())
+func newFakeS3Storage(t testing.TB, middleware func(http.Handler) http.Handler, users ...string) s3.Storage {
+	t.Helper()
+
+	handler := gofakes3.New(s3mem.New()).Server()
+	if middleware != nil {
+		handler = middleware(handler)
+	}
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 
 	creds := make(map[string]s3.CredentialsV4, len(users))
@@ -148,10 +157,28 @@ func NewFakeS3Storage(t testing.TB, users ...string) s3.Storage {
 	}
 }
 
+type EmbeddedOption func(*embeddedOptions)
+
+type embeddedOptions struct {
+	middleware map[string]func(http.Handler) http.Handler
+}
+
+// WithStorageMiddleware wraps the fake S3 endpoint of the storage ("main", "f1" or "f2").
+func WithStorageMiddleware(storage string, middleware func(http.Handler) http.Handler) EmbeddedOption {
+	return func(o *embeddedOptions) {
+		o.middleware[storage] = middleware
+	}
+}
+
 // SetupEmbedded creates the same three storage bindings for Worker and Proxy.
-func SetupEmbedded(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Config) EmbeddedEnv {
+func SetupEmbedded(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Config, opts ...EmbeddedOption) EmbeddedEnv {
 	t.Helper()
 	r := require.New(t)
+
+	options := embeddedOptions{middleware: map[string]func(http.Handler) http.Handler{}}
+	for _, opt := range opts {
+		opt(&options)
+	}
 
 	e := EmbeddedEnv{
 		WaitShort:  waitShort,
@@ -170,9 +197,9 @@ func SetupEmbedded(t testing.TB, workerConf *worker.Config, proxyConf *proxy.Con
 	e.TaskClient = asynq.NewClient(util.NewRedisAsynq(workerConf.Redis, workerConf.Redis.QueueDB))
 	t.Cleanup(func() { r.NoError(e.TaskClient.Close(), "unable to close the task client") })
 
-	main := NewFakeS3Storage(t, user)
-	first := NewFakeS3Storage(t, user)
-	second := NewFakeS3Storage(t, user)
+	main := newFakeS3Storage(t, options.middleware[embeddedMain], user)
+	first := newFakeS3Storage(t, options.middleware[embeddedFirstFollower], user)
+	second := newFakeS3Storage(t, options.middleware[embeddedSecondFollower], user)
 
 	storages := map[string]s3.Storage{
 		embeddedMain:           main,
