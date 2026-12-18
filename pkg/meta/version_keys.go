@@ -36,6 +36,7 @@ var kinds = []versionKind{acl, payload, tags}
 //
 // Versions are stored in per-bucket Redis hashes, where:
 // Key: v:<user_id>:<from_storage>:<to_storage>:<from_bucket>:<to_bucket>
+// Each key component uses the escaping of a replication ID.
 // Fields:
 // {f|t}:[<obj_id>]:{p|a|t} -> <int_version>
 // ^from/to ^object    ^(payload|acl|tags)
@@ -69,23 +70,35 @@ type redisKeys struct {
 	toField   string
 }
 
+func versionHashKey(replID entity.UniversalReplicationID) string {
+	return "v:" + replID.AsString()
+}
+
 func toRedisKeys(replID entity.UniversalReplicationID, bucket, objectID string, kind versionKind) redisKeys {
 	fromBucket, toBucket := replID.FromToBuckets(bucket)
+	if _, ok := replID.AsBucketID(); !ok {
+		replID = entity.UniversalFromBucketReplication(entity.BucketReplicationPolicy{
+			User:        replID.User(),
+			FromStorage: replID.FromStorage(),
+			FromBucket:  fromBucket,
+			ToStorage:   replID.ToStorage(),
+			ToBucket:    toBucket,
+		})
+	}
+
 	return redisKeys{
-		hashKey:   fmt.Sprintf("v:%s:%s:%s:%s:%s", replID.User(), replID.FromStorage(), replID.ToStorage(), fromBucket, toBucket),
+		hashKey:   versionHashKey(replID),
 		fromField: fmt.Sprintf("f:%s:%s", objectID, kind),
 		toField:   fmt.Sprintf("t:%s:%s", objectID, kind),
 	}
 }
 
-// returns Redis MATCH key pattern
 func redisReplicationMATCH(replID entity.UniversalReplicationID) string {
-	if bucketID, ok := replID.AsBucketID(); ok {
-		// exact match for single HASH of bucket replication
-		return fmt.Sprintf("v:%s:%s:%s:%s:%s", replID.User(), replID.FromStorage(), replID.ToStorage(), bucketID.FromBucket, bucketID.ToBucket)
+	key := versionHashKey(replID)
+	if _, ok := replID.AsUserID(); ok {
+		return key + ":*"
 	}
-	// wildcard match for all HASHES of user replication
-	return fmt.Sprintf("v:%s:%s:%s:*", replID.User(), replID.FromStorage(), replID.ToStorage())
+	return key
 }
 
 func toRedisBucketKeys(replID entity.UniversalReplicationID, bucket string, kind versionKind) (redisKeys, error) {

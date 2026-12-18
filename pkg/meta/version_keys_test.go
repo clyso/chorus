@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 )
@@ -41,6 +43,13 @@ func Test_redisReplicationMATCH(t *testing.T) {
 			},
 			want: "v:user1:storage1:storage1:*",
 		},
+		{
+			name: "only the bucket suffix is a wildcard",
+			args: args{
+				replID: entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy("team:[a]?*%", "one", "two")),
+			},
+			want: "v:team%3A%5Ba%5D%3F%2A%25:one:two:*",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -49,6 +58,28 @@ func Test_redisReplicationMATCH(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVersionHashKeyDirection(t *testing.T) {
+	r := require.New(t)
+	policy := entity.NewBucketReplicationPolicy("alice", "one", "tenant:photos+1", "two", "archive%3Aphotos 1")
+	id := entity.UniversalFromBucketReplication(policy)
+
+	source, err := toRedisBucketKeys(id, policy.FromBucket, payload)
+	r.NoError(err)
+	r.Equal("v:alice:one:two:tenant%3Aphotos%2B1:archive%253Aphotos+1", source.hashKey)
+
+	target, err := toRedisObjKeys(id, dom.Object{
+		Bucket: policy.ToBucket,
+		Name:   "sample:1",
+	}, payload)
+	r.NoError(err)
+	r.Equal(source.hashKey, target.hashKey)
+	r.Equal("f:sample:1:p", target.fromField)
+	r.Equal(source.hashKey, redisReplicationMATCH(id))
+
+	reverse := toRedisKeys(id.Swap(), policy.ToBucket, "", payload)
+	r.Equal("v:alice:two:one:archive%253Aphotos+1:tenant%3Aphotos%2B1", reverse.hashKey)
 }
 
 func Test_toRedisKeys(t *testing.T) {
