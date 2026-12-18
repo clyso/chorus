@@ -45,7 +45,7 @@ func (s *svc) HandleObjectVersionList(ctx context.Context, t *asynq.Task) error 
 	user := listVersionsPayload.ID.User()
 	fromBucket, toBucket := listVersionsPayload.ID.FromToBuckets(listVersionsPayload.Bucket)
 
-	objectVersionID := entity.NewVersionedObjectID(listVersionsPayload.ID.FromStorage(), fromBucket, listVersionsPayload.Prefix)
+	objectVersionID := entity.NewVersionedObjectID(listVersionsPayload.ID, fromBucket, listVersionsPayload.Prefix)
 	replicationID := entity.NewBucketReplicationPolicy(user, listVersionsPayload.ID.FromStorage(), fromBucket, listVersionsPayload.ID.ToStorage(), toBucket)
 
 	if err := s.versionedSvc.ListVersions(ctx, objectVersionID, replicationID); err != nil {
@@ -81,9 +81,10 @@ func (s *svc) HandleVersionedObjectMigration(ctx context.Context, t *asynq.Task)
 
 	user := migratePayload.ID.User()
 	fromBucket, toBucket := migratePayload.ID.FromToBuckets(migratePayload.Bucket)
+	objectVersionID := entity.NewVersionedObjectID(migratePayload.ID, fromBucket, migratePayload.Prefix)
 	replicationID := entity.NewBucketReplicationPolicy(user, migratePayload.ID.FromStorage(), fromBucket, migratePayload.ID.ToStorage(), toBucket)
 
-	if err := s.versionedSvc.MigrateVersions(ctx, replicationID, migratePayload.Prefix); err != nil {
+	if err := s.versionedSvc.MigrateVersions(ctx, replicationID, objectVersionID); err != nil {
 		if isNonRetryableCopyErr(err) {
 			return fmt.Errorf("unable to migrate object version: %w: %w", err, asynq.SkipRetry)
 		}
@@ -109,7 +110,12 @@ func NewVersionedMigrationSvc(copySvc copy.CopySvc,
 }
 
 func (r *VersionedMigrationSvc) ListVersions(ctx context.Context, objectID entity.VersionedObjectID, replicationID entity.BucketReplicationPolicy) error {
-	toFile := copy.NewFile(objectID.Storage, objectID.Bucket, objectID.Name)
+	// An invalid list key queues no Redis commands, so the transaction alone cannot report it.
+	if err := objectID.ReplicationID.Validate(); err != nil {
+		return fmt.Errorf("invalid replication ID: %w", err)
+	}
+
+	toFile := copy.NewFile(replicationID.FromStorage, objectID.Bucket, objectID.Name)
 	versionInfoList, err := r.copySvc.GetVersionInfo(ctx, replicationID.User, toFile)
 	if err != nil {
 		return fmt.Errorf("unable to get version info: %w", err)
@@ -129,11 +135,11 @@ func (r *VersionedMigrationSvc) ListVersions(ctx context.Context, objectID entit
 	return nil
 }
 
-func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replicationID entity.BucketReplicationPolicy, prefix string) error {
+func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replicationID entity.BucketReplicationPolicy, versionedObjectID entity.VersionedObjectID) error {
 	toFile := copy.File{
 		Storage: replicationID.ToStorage,
 		Bucket:  replicationID.ToBucket,
-		Name:    prefix,
+		Name:    versionedObjectID.Name,
 	}
 
 	var destinationIsEmpty bool
@@ -149,7 +155,6 @@ func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replication
 	}
 
 	firstVersionToMigrateIdx := uint64(0)
-	versionedObjectID := entity.NewVersionedObjectID(replicationID.FromStorage, replicationID.FromBucket, prefix)
 	if !destinationIsEmpty {
 		if migratedObjectVersionInfo.Version == "" {
 			shouldClearDestination = true
@@ -172,7 +177,7 @@ func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replication
 	}
 
 	// Not providing version to lock id, since migration should be performed in particular order
-	objectLockID := entity.NewObjectLockID(replicationID.ToStorage, replicationID.ToBucket, prefix)
+	objectLockID := entity.NewObjectLockID(replicationID.ToStorage, replicationID.ToBucket, versionedObjectID.Name)
 	lock, err := r.objectLocker.Lock(ctx, objectLockID)
 	if err != nil {
 		return fmt.Errorf("unable to acquire object lock: %w", err)
@@ -187,8 +192,8 @@ func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replication
 		}
 
 		for _, info := range objectVersionInfoList {
-			fromFile := copy.NewVersionedFile(replicationID.FromStorage, replicationID.FromBucket, prefix, info.Version)
-			toFile := copy.NewVersionedFile(replicationID.ToStorage, replicationID.ToBucket, prefix, info.Version)
+			fromFile := copy.NewVersionedFile(replicationID.FromStorage, replicationID.FromBucket, versionedObjectID.Name, info.Version)
+			toFile := copy.NewVersionedFile(replicationID.ToStorage, replicationID.ToBucket, versionedObjectID.Name, info.Version)
 
 			if err = lock.Do(ctx, time.Second*2, func() error {
 				return r.copySvc.CopyObject(ctx, replicationID.User, fromFile, toFile)

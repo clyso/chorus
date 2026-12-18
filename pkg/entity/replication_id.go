@@ -17,6 +17,7 @@ package entity
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/clyso/chorus/pkg/dom"
@@ -159,12 +160,20 @@ func (r *UniversalReplicationID) AsString() string {
 	if r.IsEmpty() {
 		return ""
 	}
-	if r.fromBucket == "" {
-		// user replication
-		return strings.Join([]string{r.user, r.fromStorage, r.toStorage}, ":")
+
+	parts := []string{
+		r.user,
+		r.fromStorage,
+		r.toStorage,
 	}
-	// bucket replication
-	return strings.Join([]string{r.user, r.fromStorage, r.toStorage, r.fromBucket, r.toBucket}, ":")
+	if r.fromBucket != "" {
+		parts = append(parts, r.fromBucket, r.toBucket)
+	}
+
+	for i, part := range parts {
+		parts[i] = url.QueryEscape(part)
+	}
+	return strings.Join(parts, ":")
 }
 
 func UniversalIDFromString(s string) (UniversalReplicationID, error) {
@@ -172,6 +181,15 @@ func UniversalIDFromString(s string) (UniversalReplicationID, error) {
 	if len(parts) != 3 && len(parts) != 5 {
 		return UniversalReplicationID{}, fmt.Errorf("%w: invalid replication ID %q", dom.ErrInternal, s)
 	}
+
+	for i, part := range parts {
+		value, err := url.QueryUnescape(part)
+		if err != nil {
+			return UniversalReplicationID{}, fmt.Errorf("%w: unable to decode replication ID part %d: %w", dom.ErrInternal, i, err)
+		}
+		parts[i] = value
+	}
+
 	id := UniversalReplicationID{
 		user:        parts[0],
 		fromStorage: parts[1],

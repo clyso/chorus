@@ -15,13 +15,10 @@
 package store
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/redis/go-redis/v9"
 
@@ -70,24 +67,15 @@ func (r *DiffIDStore) WithExecutor(exec Executor[redis.Pipeliner]) *DiffIDStore 
 }
 
 func TokensToDiffIDConverter(tokens []string) (entity.DiffID, error) {
-	var result entity.DiffID
-	decoder := base64.NewDecoder(base64.StdEncoding, strings.NewReader(tokens[0]))
-	if err := json.NewDecoder(decoder).Decode(&result); err != nil {
-		return entity.DiffID{}, fmt.Errorf("unable to decode diff id: %w", err)
-	}
-	return result, nil
+	return StringToDiffIDConverter(tokens[0])
 }
 
 func DiffIDToTokensConverter(id entity.DiffID) ([]string, error) {
-	var buf bytes.Buffer
-	encoder := base64.NewEncoder(base64.StdEncoding, &buf)
-	if err := json.NewEncoder(encoder).Encode(&id); err != nil {
-		return nil, fmt.Errorf("unable to encode diff id: %w", err)
+	token, err := DiffIDToStringConverter(id)
+	if err != nil {
+		return nil, err
 	}
-	if err := encoder.Close(); err != nil {
-		return nil, fmt.Errorf("unable to finalize encoding of diff id: %w", err)
-	}
-	return []string{buf.String()}, nil
+	return StringToSingleTokenConverter(token)
 }
 
 func DiffSettingsToStringConverter(value entity.DiffSettings) (string, error) {
@@ -124,10 +112,11 @@ func (r *DiffSettingsStore) WithExecutor(exec Executor[redis.Pipeliner]) *DiffSe
 }
 
 func TokensToDiffObjectIDConverter(tokens []string) (entity.DiffObjectID, error) {
-	diffID, err := TokensToDiffIDConverter([]string{tokens[0]})
+	diffID, err := TokensToDiffIDConverter(tokens[:1])
 	if err != nil {
 		return entity.DiffObjectID{}, fmt.Errorf("unable to parse diff id: %w", err)
 	}
+
 	return entity.DiffObjectID{
 		DiffID:  diffID,
 		Storage: tokens[1],
@@ -141,6 +130,7 @@ func DiffObjectIDToTokensConverter(id entity.DiffObjectID) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("unable to get diff id tokens: %w", err)
 	}
+
 	return []string{tokens[0], id.Storage, id.Bucket, id.Prefix}, nil
 }
 
@@ -170,14 +160,9 @@ return 0`)
 )
 
 func TokensToDiffSetIDConverter(tokens []string) (entity.DiffSetID, error) {
-	diffID, err := TokensToDiffIDConverter([]string{tokens[0]})
+	diffID, err := TokensToDiffIDConverter(tokens[:1])
 	if err != nil {
 		return entity.DiffSetID{}, fmt.Errorf("unable to parse diff id: %w", err)
-	}
-
-	object, err := base64.StdEncoding.DecodeString(tokens[1])
-	if err != nil {
-		return entity.DiffSetID{}, fmt.Errorf("unable to decode object name: %w", err)
 	}
 
 	versionIdx, err := strconv.ParseUint(tokens[2], 10, 64)
@@ -192,7 +177,7 @@ func TokensToDiffSetIDConverter(tokens []string) (entity.DiffSetID, error) {
 
 	return entity.DiffSetID{
 		DiffID:       diffID,
-		Object:       string(object),
+		Object:       tokens[1],
 		VersionIndex: versionIdx,
 		Size:         size,
 		Etag:         tokens[4],
@@ -207,7 +192,7 @@ func DiffSetIDToTokensConverter(id entity.DiffSetID) ([]string, error) {
 
 	return []string{
 		tokens[0],
-		base64.StdEncoding.EncodeToString([]byte(id.Object)),
+		id.Object,
 		strconv.FormatUint(id.VersionIndex, 10),
 		strconv.FormatUint(id.Size, 10),
 		id.Etag,
@@ -275,7 +260,7 @@ func (r *DiffSetStore) Add(ctx context.Context, id entity.DiffSetID, entry entit
 }
 
 func TokensToDiffFixIDConverter(tokens []string) (entity.DiffFixID, error) {
-	diffID, err := TokensToDiffIDConverter([]string{tokens[0]})
+	diffID, err := TokensToDiffIDConverter(tokens[:1])
 	if err != nil {
 		return entity.DiffFixID{}, fmt.Errorf("unable to parse diff id: %w", err)
 	}

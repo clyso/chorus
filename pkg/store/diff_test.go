@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"net/url"
 	"testing"
 
 	"github.com/redis/go-redis/v9"
@@ -29,6 +30,7 @@ const (
 	diffSourceBucket      = "src-cb-test"
 	diffDestinationBucket = "dst-cb-test"
 	diffSharedBucket      = "restart1"
+	diffPhotoObject       = "photo.jpg"
 	diffObjectETag        = "900150983cd24fb0d6963f7d28e17f72"
 )
 
@@ -122,6 +124,7 @@ func (s *diffStoreSuite) TestDiffSetPreservesObjectNamesAndETags() {
 
 	ids := []entity.DiffSetID{
 		entity.NewVersionedEtagDiffSetID(diffID, "sample:1", 2, 3, diffObjectETag),
+		entity.NewVersionedEtagDiffSetID(diffID, "sample%3A1", 2, 3, diffObjectETag),
 		entity.NewVersionedEtagDiffSetID(diffID, "sample", 2, 3, diffObjectETag),
 		entity.NewVersionedNameDiffSetID(diffID, ":photos/λ::", 0),
 	}
@@ -153,7 +156,7 @@ func (s *diffStoreSuite) TestDiffSetKeyEncoding() {
 		entity.NewDiffLocation(diffMainStorage, diffSourceBucket),
 		entity.NewDiffLocation(diffSecondaryStorage, diffDestinationBucket),
 	)
-	prefix, err := DiffIDToTokensConverter(diffID)
+	report, err := DiffIDToStringConverter(diffID)
 	r.NoError(err)
 
 	id := entity.NewVersionedEtagDiffSetID(diffID, "sample:1", 2, 3, diffObjectETag)
@@ -161,16 +164,21 @@ func (s *diffStoreSuite) TestDiffSetKeyEncoding() {
 	r.NoError(err)
 
 	r.Equal([]string{
-		prefix[0],
-		"c2FtcGxlOjE=",
+		report,
+		id.Object,
 		"2",
 		"3",
 		id.Etag,
 	}, tokens)
 
-	tokens[1] = "!"
-	_, err = TokensToDiffSetIDConverter(tokens)
-	r.Error(err, "invalid Base64 object name")
+	sets := NewDiffSetStore(s.client)
+	key, err := sets.MakeKey(id)
+	r.NoError(err)
+	r.Equal(fmt.Sprintf("cc:set:%s:%s:2:3:%s", url.QueryEscape(report), "sample%3A1", id.Etag), key)
+
+	restored, err := sets.RestoreID(key)
+	r.NoError(err)
+	r.Equal(id, restored)
 }
 
 func (s *diffStoreSuite) TestDiffObjectIDRoundTripsWithDifferentBucketsOnSameStorage() {
@@ -196,6 +204,12 @@ func (s *diffStoreSuite) TestDiffObjectIDRoundTripsWithPrefix() {
 	id := entity.NewDiffObjectID(diffID, diffMainStorage, diffSharedBucket, "photo/")
 	tokens, err := DiffObjectIDToTokensConverter(id)
 	r.NoError(err)
+	r.Equal([]string{
+		id.Storage,
+		id.Bucket,
+		id.Prefix,
+	}, tokens[1:])
+
 	decoded, err := TokensToDiffObjectIDConverter(tokens)
 	r.NoError(err)
 	r.Equal(id, decoded)
@@ -212,6 +226,39 @@ func (s *diffStoreSuite) TestDiffObjectIDDistinguishesBucketsOnSameStorage() {
 	dst, err := DiffObjectIDToTokensConverter(entity.NewDiffObjectID(diffID, diffMainStorage, diffDestinationBucket, ""))
 	r.NoError(err)
 	r.NotEqual(src, dst, "locations on the same storage must not share a listing cursor")
+}
+
+func (s *diffStoreSuite) TestDiffLocationKeysWithColons() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	first := entity.NewDiffLocation("main:archive", "photos")
+	second := entity.NewDiffLocation(diffMainStorage, "archive:photos")
+	report := entity.NewDiffID(first, second)
+	cursors := NewDiffListStateStore(s.client)
+
+	t.Log("advancing one listing without changing the other location's cursor")
+	start := entity.NewDiffObjectID(report, first.Storage, first.Bucket, "")
+	other := entity.NewDiffObjectID(report, second.Storage, second.Bucket, "")
+	r.NoError(cursors.Set(ctx, start, diffPhotoObject))
+	removed, err := cursors.Drop(ctx, other)
+	r.NoError(err)
+	r.Zero(removed)
+
+	stored, err := cursors.GetAllIDs(ctx)
+	r.NoError(err)
+	r.Equal([]entity.DiffObjectID{start}, stored)
+
+	t.Log("recovering each location from its stored key")
+	for _, location := range report.Locations {
+		listing := entity.NewDiffObjectID(report, location.Storage, location.Bucket, "photos/")
+		key, err := cursors.MakeKey(listing)
+		r.NoError(err)
+		restored, err := cursors.RestoreID(key)
+		r.NoError(err)
+		r.Equal(listing, restored)
+	}
 }
 
 func (s *diffStoreSuite) TestDiffIDRoundTripsWithSameBucketOnDifferentStorages() {

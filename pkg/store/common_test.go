@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"net/url"
 	"strconv"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/clyso/chorus/pkg/dom"
+	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/test/env"
 	"github.com/clyso/chorus/test/gen"
 )
@@ -56,6 +58,88 @@ func (s *commonStoreSuite) SetupSuite() {
 func (s *commonStoreSuite) SetupTest() {
 	r := s.Require()
 	r.NoError(s.client.FlushDB(s.T().Context()).Err())
+}
+
+func (s *commonStoreSuite) TestKeyParts() {
+	r := s.Require()
+	store := NewRedisCommonStore(s.client, "test:keys")
+
+	r.Equal("test:keys", store.MakeKey())
+	parts, err := store.SplitKey("test:keys")
+	r.NoError(err)
+	r.Empty(parts)
+
+	r.Equal("test:keys:", store.MakeKey(""))
+	parts, err = store.SplitKey("test:keys:")
+	r.NoError(err)
+	r.Equal([]string{""}, parts)
+
+	input := []string{
+		"tenant:photos",
+		"monthly report",
+		"photos/2026+archive",
+		"100%",
+		"sample%3A1",
+		"",
+	}
+	key := store.MakeKey(input...)
+	r.Equal("test:keys:tenant%3Aphotos:monthly+report:photos%2F2026%2Barchive:100%25:sample%253A1:", key)
+
+	parts, err = store.SplitKey(key)
+	r.NoError(err)
+	r.Equal(input, parts)
+}
+
+func (s *commonStoreSuite) TestRestoreIDRejectsInvalidEscape() {
+	r := s.Require()
+	store := newStringStore(s.client)
+
+	_, err := store.RestoreID("strings:100%")
+	r.ErrorIs(err, url.EscapeError("%"))
+}
+
+func (s *commonStoreSuite) TestMigrationCursorSelectors() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+	cursors := NewMigrationObjectListStateStore(s.client)
+
+	t.Log("saving cursors for album[1] and album1, which Redis would match with an unescaped pattern")
+	id := entity.NewMigrationObjectID("alice", "main", "tenant:photos", "backup", "album[1]", "photos/")
+	neighbor := id
+	neighbor.ToBucket = "album1"
+	r.NoError(cursors.Set(ctx, id, "first.jpg"))
+	r.NoError(cursors.Set(ctx, neighbor, "second.jpg"))
+
+	t.Log("scanning and purging only the cursor for album[1]")
+	parts := []string{
+		id.User,
+		id.FromStorage,
+		id.ToStorage,
+		id.FromBucket,
+		id.ToBucket,
+	}
+	r.Equal("m:objectlist:alice:main:backup:tenant%3Aphotos:album%5B1%5D:*", cursors.MakeWildcardSelector(parts...))
+
+	ids, err := cursors.GetAllIDs(ctx, parts...)
+	r.NoError(err)
+	r.Equal([]entity.MigrationObjectID{id}, ids)
+
+	found, err := cursors.HasIDs(ctx, parts...)
+	r.NoError(err)
+	r.True(found)
+
+	removed, err := cursors.DropIDs(ctx, parts...)
+	r.NoError(err)
+	r.EqualValues(1, removed)
+
+	found, err = cursors.HasIDs(ctx, parts...)
+	r.NoError(err)
+	r.False(found, "album1 must not match the selector for album[1]")
+
+	ids, err = cursors.GetAllIDs(ctx)
+	r.NoError(err)
+	r.Equal([]entity.MigrationObjectID{neighbor}, ids)
 }
 
 func (s *commonStoreSuite) TestDropIDs() {

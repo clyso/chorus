@@ -1708,7 +1708,7 @@ func (s *diffSuite) TestVersionedPurgeLargeReport() {
 	cursor := entity.NewDiffObjectID(id, source.Storage, source.Bucket, "purge/")
 	r.NoError(cursors.Set(ctx, cursor, purgeCursor))
 	// Historical listing cursors omit the bucket field.
-	legacyCursor := "cc:listed:" + tokens[0] + ":" + source.Storage + ":purge/"
+	legacyCursor := cursors.RedisCommonStore.MakeKey(tokens[0], source.Storage, cursor.Prefix)
 	r.NoError(configDB.Set(ctx, legacyCursor, purgeCursor, 0).Err())
 	fix := entity.NewDiffFixID(id, target.Storage)
 	copies := store.NewDiffFixCopySetStore(configDB)

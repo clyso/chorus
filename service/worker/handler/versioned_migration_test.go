@@ -44,8 +44,8 @@ func TestVersionedMigrationSvc_ListVersionsReplacesStoredList(t *testing.T) {
 	versionStore := store.NewObjectVersionInfoStore(client)
 	copySvc := &versionInfoCopySvc{versions: []entity.ObjectVersionInfo{{Version: "v2", Size: 2}, {Version: "v1", Size: 1}}}
 	svc := NewVersionedMigrationSvc(copySvc, versionStore, nil)
-	objectID := entity.NewVersionedObjectID("src", "bucket", "obj")
 	replicationID := entity.NewBucketReplicationPolicy("user", "src", "bucket", "dst", "bucket")
+	objectID := entity.NewVersionedObjectID(entity.UniversalFromBucketReplication(replicationID), replicationID.FromBucket, "obj")
 
 	r.NoError(svc.ListVersions(t.Context(), objectID, replicationID))
 	r.NoError(svc.ListVersions(t.Context(), objectID, replicationID))
@@ -68,8 +68,9 @@ func TestVersionedMigrationSvc_ListVersionsWithoutSourceVersionsDropsStoredList(
 	versionStore := store.NewObjectVersionInfoStore(client)
 	copySvc := &versionInfoCopySvc{versions: []entity.ObjectVersionInfo{{Version: "v1", Size: 1}}}
 	svc := NewVersionedMigrationSvc(copySvc, versionStore, nil)
-	objectID := entity.NewVersionedObjectID("src", "bucket", "obj")
 	replicationID := entity.NewBucketReplicationPolicy("user", "src", "bucket", "dst", "bucket")
+	objectID := entity.NewVersionedObjectID(entity.UniversalFromBucketReplication(replicationID), replicationID.FromBucket, "obj")
+
 	r.NoError(svc.ListVersions(t.Context(), objectID, replicationID))
 
 	copySvc.versions = []entity.ObjectVersionInfo{}

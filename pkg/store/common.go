@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -419,10 +420,14 @@ func (r *RedisIDCommonStore[ID]) MakeKey(id ID) (string, error) {
 }
 
 func (r *RedisIDCommonStore[ID]) RestoreID(key string) (ID, error) {
-	idTokens := r.SplitKey(key)
+	var noVal ID
+	idTokens, err := r.SplitKey(key)
+	if err != nil {
+		return noVal, fmt.Errorf("unable to split key: %w", err)
+	}
+
 	id, err := r.restoreID(idTokens)
 	if err != nil {
-		var noVal ID
 		return noVal, fmt.Errorf("unable to restore id: %w", err)
 	}
 	return id, nil
@@ -445,21 +450,34 @@ func (r *RedisCommonStore) JoinParts(keyParts ...string) string {
 }
 
 func (r *RedisCommonStore) MakeKey(keyParts ...string) string {
-	return r.JoinParts(append([]string{r.keyPrefix}, keyParts...)...)
+	// Escape ID fields so delimiters and SCAN wildcards in the data stay literal.
+	parts := make([]string, len(keyParts)+1)
+	parts[0] = r.keyPrefix
+	for i, part := range keyParts {
+		parts[i+1] = url.QueryEscape(part)
+	}
+	return r.JoinParts(parts...)
 }
 
-func (r *RedisCommonStore) SplitKey(key string) []string {
+func (r *RedisCommonStore) SplitKey(key string) ([]string, error) {
+	if key == r.keyPrefix {
+		return []string{}, nil
+	}
+
 	trimmedKey := strings.TrimPrefix(key, r.keyPrefix+CKeyPartsDelimiter)
-	return strings.Split(trimmedKey, CKeyPartsDelimiter)
+	parts := strings.Split(trimmedKey, CKeyPartsDelimiter)
+	for i, part := range parts {
+		value, err := url.QueryUnescape(part)
+		if err != nil {
+			return nil, fmt.Errorf("unable to decode key part %d: %w", i, err)
+		}
+		parts[i] = value
+	}
+	return parts, nil
 }
 
 func (r *RedisCommonStore) MakeWildcardSelector(keyParts ...string) string {
-	if len(keyParts) == 0 {
-		return r.JoinParts(r.keyPrefix, CWildcardSelector)
-	}
-	parts := append([]string{r.keyPrefix}, keyParts...)
-	parts = append(parts, CWildcardSelector)
-	return r.JoinParts(parts...)
+	return r.JoinParts(r.MakeKey(keyParts...), CWildcardSelector)
 }
 
 func (r *RedisCommonStore) GroupExecutor() *RedisExecutor {
