@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/redis/go-redis/v9"
 
@@ -38,6 +39,11 @@ type ReplicationSvc interface {
 	// IncrementReplicationFailed counts a task of the given replication queue that was dropped after its last failed attempt.
 	// Returns dom.ErrNotFound if the replication status does not exist.
 	IncrementReplicationFailed(ctx context.Context, id entity.UniversalReplicationID, queue tasks.Queue) error
+	// RestartReplication sets the restart time and resets the failed counters of the initial replication.
+	// The caller then restarts the listing and must hold the user and replication locks.
+	// Returns dom.ErrNotFound if the replication or its policy does not exist,
+	// and dom.ErrInvalidArg if it is archived, paused or has a switch in progress.
+	RestartReplication(ctx context.Context, id entity.UniversalReplicationID) error
 	// UpdateReplicationOptions replaces the options of an existing replication. AgentURL and EventSource of opts are ignored.
 	// The caller must hold the user and replication locks.
 	UpdateReplicationOptions(ctx context.Context, id entity.UniversalReplicationID, opts entity.ReplicationOptions) error
@@ -173,6 +179,62 @@ func (r *policySvc) IncrementReplicationFailed(ctx context.Context, id entity.Un
 		return fmt.Errorf("unable to increment %s: %w", field, err)
 	}
 	return nil
+}
+
+func (r *policySvc) RestartReplication(ctx context.Context, id entity.UniversalReplicationID) error {
+	info, err := r.GetReplicationPolicyInfoExtended(ctx, id)
+	if err != nil {
+		return err
+	}
+	if info.IsArchived {
+		return fmt.Errorf("%w: archived replication cannot be restarted", dom.ErrInvalidArg)
+	}
+	exists, err := r.replicationPolicyExists(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("%w: replication policy does not exist: delete of the replication is not complete", dom.ErrNotFound)
+	}
+	if info.Switch != nil && (info.Switch.LastStatus == entity.StatusInProgress || info.Switch.LastStatus == entity.StatusCheckInProgress) {
+		return fmt.Errorf("%w: replication with a switch in progress cannot be restarted", dom.ErrInvalidArg)
+	}
+	if info.IsPaused {
+		return fmt.Errorf("%w: paused replication cannot be restarted, resume it first", dom.ErrInvalidArg)
+	}
+	tx := r.bucketReplicationStatusStore.TxExecutor()
+	var res store.OperationStatus
+	if bucketPolicy, ok := id.AsBucketID(); ok {
+		res = r.bucketReplicationStatusStore.WithExecutor(tx).MarkRestartedOp(ctx, bucketPolicy)
+	} else if userPolicy, ok := id.AsUserID(); ok {
+		res = r.userReplicationStatusStore.WithExecutor(tx).MarkRestartedOp(ctx, userPolicy)
+	}
+	_ = tx.Exec(ctx) // errors are reported by res
+	if err := res.Get(); err != nil {
+		return fmt.Errorf("unable to mark replication restarted: %w", err)
+	}
+	return nil
+}
+
+func (r *policySvc) replicationPolicyExists(ctx context.Context, id entity.UniversalReplicationID) (bool, error) {
+	var exists bool
+	var err error
+	if bucketPolicy, ok := id.AsBucketID(); ok {
+		var policies []entity.BucketReplicationPolicy
+		policies, err = r.bucketReplicationPolicyStore.Get(ctx, bucketPolicy.LookupID())
+		exists = slices.Contains(policies, bucketPolicy)
+	} else if userPolicy, ok := id.AsUserID(); ok {
+		var policies []entity.UserReplicationPolicy
+		policies, err = r.userReplicationPolicyStore.Get(ctx, userPolicy.User)
+		exists = slices.Contains(policies, userPolicy)
+	}
+	if errors.Is(err, dom.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("unable to get replication policy: %w", err)
+	}
+	return exists, nil
 }
 
 func (r *policySvc) UpdateReplicationOptions(ctx context.Context, id entity.UniversalReplicationID, opts entity.ReplicationOptions) error {

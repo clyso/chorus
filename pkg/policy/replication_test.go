@@ -1635,3 +1635,124 @@ func Test_IncrementReplicationFailed_OtherReplicationsUnchanged(t *testing.T) {
 	r.NoError(err)
 	r.EqualValues(1, info.InitObjFailed)
 }
+
+func Test_RestartReplication_Validation(t *testing.T) {
+	userPolicy := entity.NewUserReplicationPolicy("user", "main", "follower")
+	bucketPolicy := entity.NewBucketReplicationPolicy("user", "main", "bucket", "follower", "bucket")
+	type setup func(r *require.Assertions, svc *policySvc, qs *tasks.QueueServiceMock, id entity.UniversalReplicationID)
+	setDowntimeSwitchStatus := func(statuses ...entity.ReplicationSwitchStatus) setup {
+		return func(r *require.Assertions, svc *policySvc, _ *tasks.QueueServiceMock, id entity.UniversalReplicationID) {
+			r.NoError(svc.SetDowntimeReplicationSwitch(t.Context(), id, nil))
+			for _, status := range statuses {
+				r.NoError(svc.UpdateDowntimeSwitchStatus(t.Context(), id, status, ""))
+			}
+		}
+	}
+	tests := []struct {
+		setup   setup
+		wantErr error
+		name    string
+		noAdd   bool
+	}{
+		{name: "ok"},
+		{name: "init replication running", setup: func(_ *require.Assertions, _ *policySvc, qs *tasks.QueueServiceMock, id entity.UniversalReplicationID) {
+			qs.InitReplicationInProgress(id)
+		}},
+		{name: "unknown replication", noAdd: true, wantErr: dom.ErrNotFound},
+		{name: "delete not complete", wantErr: dom.ErrNotFound, setup: func(r *require.Assertions, svc *policySvc, _ *tasks.QueueServiceMock, id entity.UniversalReplicationID) {
+			if p, ok := id.AsUserID(); ok {
+				r.NoError(svc.DeleteUserReplication(t.Context(), p))
+			} else if p, ok := id.AsBucketID(); ok {
+				r.NoError(svc.DeleteBucketReplication(t.Context(), p))
+			}
+		}},
+		{name: "paused", wantErr: dom.ErrInvalidArg, setup: func(r *require.Assertions, svc *policySvc, qs *tasks.QueueServiceMock, id entity.UniversalReplicationID) {
+			qs.InitReplicationDone(id)
+			r.NoError(svc.PauseReplication(t.Context(), id))
+		}},
+		{name: "archived by zero downtime switch", wantErr: dom.ErrInvalidArg, setup: func(r *require.Assertions, svc *policySvc, _ *tasks.QueueServiceMock, id entity.UniversalReplicationID) {
+			r.NoError(svc.AddZeroDowntimeReplicationSwitch(t.Context(), id, &entity.ReplicationSwitchZeroDowntimeOpts{MultipartTTL: time.Hour}))
+		}},
+		{name: "archived by downtime switch", wantErr: dom.ErrInvalidArg, setup: setDowntimeSwitchStatus(entity.StatusInProgress, entity.StatusCheckInProgress, entity.StatusDone)},
+		{name: "downtime switch in progress", wantErr: dom.ErrInvalidArg, setup: setDowntimeSwitchStatus(entity.StatusInProgress)},
+		{name: "downtime switch check in progress", wantErr: dom.ErrInvalidArg, setup: setDowntimeSwitchStatus(entity.StatusInProgress, entity.StatusCheckInProgress)},
+		{name: "downtime switch not started", setup: setDowntimeSwitchStatus()},
+		{name: "downtime switch failed", setup: setDowntimeSwitchStatus(entity.StatusInProgress, entity.StatusError)},
+	}
+	for _, id := range []entity.UniversalReplicationID{entity.UniversalFromUserReplication(userPolicy), entity.UniversalFromBucketReplication(bucketPolicy)} {
+		for _, tt := range tests {
+			t.Run(id.AsString()+"/"+tt.name, func(t *testing.T) {
+				r := require.New(t)
+				ctx := t.Context()
+				c := testutil.SetupRedis(t)
+				qs := &tasks.QueueServiceMock{Queues: map[string]int{}, Paused: map[string]bool{}}
+				svc := newTestService(t, c, qs, "main", false)
+				if !tt.noAdd {
+					var err error
+					if p, ok := id.AsUserID(); ok {
+						_, err = svc.AddUserReplicationPolicy(ctx, p, entity.ReplicationOptions{})
+					} else if p, ok := id.AsBucketID(); ok {
+						_, err = svc.AddBucketReplicationPolicy(ctx, p, entity.ReplicationOptions{})
+					}
+					r.NoError(err)
+				}
+				if tt.setup != nil {
+					tt.setup(r, svc, qs, id)
+				}
+				err := svc.RestartReplication(ctx, id)
+				if tt.wantErr != nil {
+					r.ErrorIs(err, tt.wantErr)
+				} else {
+					r.NoError(err)
+				}
+				if tt.noAdd {
+					return
+				}
+				info, err := svc.GetReplicationPolicyInfoExtended(ctx, id)
+				r.NoError(err)
+				r.Equal(tt.wantErr == nil, info.RestartedAt != nil, "restart time is set only if restart is allowed")
+			})
+		}
+	}
+}
+
+func Test_RestartReplication(t *testing.T) {
+	userPolicy := entity.NewUserReplicationPolicy("user", "main", "follower")
+	bucketPolicy := entity.NewBucketReplicationPolicy("user", "main", "bucket", "follower", "bucket")
+	for _, id := range []entity.UniversalReplicationID{entity.UniversalFromUserReplication(userPolicy), entity.UniversalFromBucketReplication(bucketPolicy)} {
+		t.Run(id.AsString(), func(t *testing.T) {
+			r := require.New(t)
+			ctx := t.Context()
+			c := testutil.SetupRedis(t)
+			svc := newTestService(t, c, &tasks.QueueServiceMock{Queues: map[string]int{}, Paused: map[string]bool{}}, "main", false)
+			r.ErrorIs(svc.RestartReplication(ctx, id), dom.ErrNotFound)
+			keys, err := c.Keys(ctx, "p:repl_status_*").Result()
+			r.NoError(err)
+			r.Empty(keys, "status of missing replication must not be created")
+			if p, ok := id.AsUserID(); ok {
+				_, err = svc.AddUserReplicationPolicy(ctx, p, entity.ReplicationOptions{})
+			} else if p, ok := id.AsBucketID(); ok {
+				_, err = svc.AddBucketReplicationPolicy(ctx, p, entity.ReplicationOptions{})
+			}
+			r.NoError(err)
+			info, err := svc.GetReplicationPolicyInfoExtended(ctx, id)
+			r.NoError(err)
+			r.Nil(info.RestartedAt, "replication that was never restarted has no restart time")
+			for _, q := range []tasks.Queue{tasks.QueueMigrateListObjectsPrefix, tasks.QueueMigrateCopyObjectPrefix, tasks.QueueEventsPrefix} {
+				r.NoError(svc.IncrementReplicationFailed(ctx, id, q))
+			}
+
+			before := time.Now()
+			r.NoError(svc.RestartReplication(ctx, id))
+
+			info, err = svc.GetReplicationPolicyInfoExtended(ctx, id)
+			r.NoError(err)
+			r.NotNil(info.RestartedAt)
+			r.WithinRange(*info.RestartedAt, before.Add(-time.Second), time.Now().Add(time.Second))
+			r.Zero(info.InitObjFailed)
+			r.Zero(info.InitListFailed)
+			r.EqualValues(1, info.EventsFailed, "restart keeps failed events")
+			r.False(info.CreatedAt.IsZero(), "restart keeps the other status fields")
+		})
+	}
+}

@@ -596,23 +596,23 @@ type Replication struct {
 	IsPaused bool `protobuf:"varint,4,opt,name=is_paused,json=isPaused,proto3" json:"is_paused,omitempty"`
 	// true if initial replication phase is done.
 	// Initial phase copies all data existing in source at the moment of
-	// replication creation.
-	// A task that failed permanently counts as finished: the phase can be done
-	// while init_obj_failed or init_list_failed is not 0.
+	// replication creation or of the last RestartReplication call.
+	// Can be true while init_obj_failed or init_list_failed is not 0.
 	IsInitDone bool `protobuf:"varint,5,opt,name=is_init_done,json=isInitDone,proto3" json:"is_init_done,omitempty"`
 	// Approximate number of objects listed during initial replication.
 	// Corresponds to total number of tasks created for initial replication queue.
+	// Objects listed again by RestartReplication are counted again.
 	InitObjListed int64 `protobuf:"varint,6,opt,name=init_obj_listed,json=initObjListed,proto3" json:"init_obj_listed,omitempty"`
 	// Approximate number of objects processed during initial replication.
 	// Corresponds to total number of tasks completed from initial replication
-	// queue, including failed ones counted in init_obj_failed.
+	// queue. Includes init_obj_failed.
 	InitObjDone int64 `protobuf:"varint,7,opt,name=init_obj_done,json=initObjDone,proto3" json:"init_obj_done,omitempty"`
 	// Number of source data change events captured and queued for replication.
 	// Corresponds to total number of tasks created for event replication queue.
 	Events int64 `protobuf:"varint,8,opt,name=events,proto3" json:"events,omitempty"`
 	// Number of source data change events processed.
 	// Corresponds to total number of tasks completed from event replication
-	// queue, including failed ones counted in events_failed.
+	// queue. Includes events_failed.
 	EventsDone int64 `protobuf:"varint,9,opt,name=events_done,json=eventsDone,proto3" json:"events_done,omitempty"`
 	// Approximate time lag for syncing events to destination.
 	// Corresponds to age of the oldest unprocessed task in event replication
@@ -634,18 +634,19 @@ type Replication struct {
 	WebhookUrl string `protobuf:"bytes,16,opt,name=webhook_url,json=webhookUrl,proto3" json:"webhook_url,omitempty"`
 	// true if replication was created with storage.disableProxy.
 	DisableProxy bool `protobuf:"varint,17,opt,name=disable_proxy,json=disableProxy,proto3" json:"disable_proxy,omitempty"`
-	// Number of objects of the initial replication that failed permanently and
-	// were not copied. A task fails permanently when all its retries fail or
-	// when it fails with an error that a retry cannot fix. The worker then
-	// drops it and logs it at error level with its bucket and object.
+	// Number of objects initial replication could not copy. Errors are in the
+	// worker logs. Reset to 0 by RestartReplication.
 	InitObjFailed int64 `protobuf:"varint,18,opt,name=init_obj_failed,json=initObjFailed,proto3" json:"init_obj_failed,omitempty"`
-	// Number of bucket creation and listing tasks of the initial replication
-	// that failed permanently, see init_obj_failed. Objects they would have
-	// listed are not copied.
+	// Number of buckets initial replication could not create and object
+	// listings it could not complete. Objects in them are not copied. Errors are
+	// in the worker logs. Reset to 0 by RestartReplication.
 	InitListFailed int64 `protobuf:"varint,19,opt,name=init_list_failed,json=initListFailed,proto3" json:"init_list_failed,omitempty"`
-	// Number of source data change events that failed permanently and were not
-	// synced, see init_obj_failed.
-	EventsFailed  int64 `protobuf:"varint,20,opt,name=events_failed,json=eventsFailed,proto3" json:"events_failed,omitempty"`
+	// Number of source data change events that could not be synced to
+	// destination. Errors are in the worker logs. Not reset by
+	// RestartReplication.
+	EventsFailed int64 `protobuf:"varint,20,opt,name=events_failed,json=eventsFailed,proto3" json:"events_failed,omitempty"`
+	// Time of the last RestartReplication call.
+	RestartedAt   *timestamppb.Timestamp `protobuf:"bytes,21,opt,name=restarted_at,json=restartedAt,proto3,oneof" json:"restarted_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -818,6 +819,13 @@ func (x *Replication) GetEventsFailed() int64 {
 		return x.EventsFailed
 	}
 	return 0
+}
+
+func (x *Replication) GetRestartedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.RestartedAt
+	}
+	return nil
 }
 
 // Request list of bucket available for replication for given user and from/to
@@ -2203,7 +2211,7 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\r_event_sourceJ\x04\b\n" +
 	"\x10\v\"S\n" +
 	"\x18ListReplicationsResponse\x127\n" +
-	"\freplications\x18\x01 \x03(\v2\x13.chorus.ReplicationR\freplications\"\xdb\x06\n" +
+	"\freplications\x18\x01 \x03(\v2\x13.chorus.ReplicationR\freplications\"\xb0\a\n" +
 	"\vReplication\x12%\n" +
 	"\x02id\x18\x01 \x01(\v2\x15.chorus.ReplicationIDR\x02id\x12+\n" +
 	"\x04opts\x18\x02 \x01(\v2\x17.chorus.ReplicationOptsR\x04opts\x129\n" +
@@ -2233,8 +2241,10 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\rdisable_proxy\x18\x11 \x01(\bR\fdisableProxy\x12&\n" +
 	"\x0finit_obj_failed\x18\x12 \x01(\x03R\rinitObjFailed\x12(\n" +
 	"\x10init_list_failed\x18\x13 \x01(\x03R\x0einitListFailed\x12#\n" +
-	"\revents_failed\x18\x14 \x01(\x03R\feventsFailedB\x0e\n" +
-	"\f_switch_info\"\x98\x01\n" +
+	"\revents_failed\x18\x14 \x01(\x03R\feventsFailed\x12B\n" +
+	"\frestarted_at\x18\x15 \x01(\v2\x1a.google.protobuf.TimestampH\x01R\vrestartedAt\x88\x01\x01B\x0e\n" +
+	"\f_switch_infoB\x0f\n" +
+	"\r_restarted_at\"\x98\x01\n" +
 	"\x17AvailableBucketsRequest\x12\x12\n" +
 	"\x04user\x18\x01 \x01(\tR\x04user\x12!\n" +
 	"\ffrom_storage\x18\x02 \x01(\tR\vfromStorage\x12\x1d\n" +
@@ -2351,8 +2361,7 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\vEventSource\x12\x16\n" +
 	"\x12EVENT_SOURCE_PROXY\x10\x00\x12 \n" +
 	"\x1cEVENT_SOURCE_S3_NOTIFICATION\x10\x01\x12\x18\n" +
-	"\x14EVENT_SOURCE_WEBHOOK\x10\x022\xc8\n" +
-	"\n" +
+	"\x14EVENT_SOURCE_WEBHOOK\x10\x022\x8d\v\n" +
 	"\x06Policy\x12U\n" +
 	"\x10AvailableBuckets\x12\x1f.chorus.AvailableBucketsRequest\x1a .chorus.AvailableBucketsResponse\x12G\n" +
 	"\x0eAddReplication\x12\x1d.chorus.AddReplicationRequest\x1a\x16.google.protobuf.Empty\x12<\n" +
@@ -2360,7 +2369,8 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\x10ListReplications\x12\x1f.chorus.ListReplicationsRequest\x1a .chorus.ListReplicationsResponse\x12A\n" +
 	"\x11StreamReplication\x12\x15.chorus.ReplicationID\x1a\x13.chorus.Replication0\x01\x12A\n" +
 	"\x10PauseReplication\x12\x15.chorus.ReplicationID\x1a\x16.google.protobuf.Empty\x12B\n" +
-	"\x11ResumeReplication\x12\x15.chorus.ReplicationID\x1a\x16.google.protobuf.Empty\x12B\n" +
+	"\x11ResumeReplication\x12\x15.chorus.ReplicationID\x1a\x16.google.protobuf.Empty\x12C\n" +
+	"\x12RestartReplication\x12\x15.chorus.ReplicationID\x1a\x16.google.protobuf.Empty\x12B\n" +
 	"\x11DeleteReplication\x12\x15.chorus.ReplicationID\x1a\x16.google.protobuf.Empty\x12[\n" +
 	"\x18UpdateReplicationOptions\x12'.chorus.UpdateReplicationOptionsRequest\x1a\x16.google.protobuf.Empty\x12S\n" +
 	"\x16SwitchWithZeroDowntime\x12!.chorus.SwitchZeroDowntimeRequest\x1a\x16.google.protobuf.Empty\x12K\n" +
@@ -2436,67 +2446,70 @@ var file_chorus_policy_proto_depIdxs = []int32{
 	27, // 11: chorus.Replication.archived_at:type_name -> google.protobuf.Timestamp
 	16, // 12: chorus.Replication.switch_info:type_name -> chorus.ReplicationSwitch
 	0,  // 13: chorus.Replication.event_source:type_name -> chorus.EventSource
-	2,  // 14: chorus.CompareBucketRequest.target:type_name -> chorus.ReplicationID
-	2,  // 15: chorus.SwitchZeroDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
-	28, // 16: chorus.SwitchZeroDowntimeRequest.multipart_ttl:type_name -> google.protobuf.Duration
-	2,  // 17: chorus.SwitchDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
-	15, // 18: chorus.SwitchDowntimeRequest.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
-	27, // 19: chorus.SwitchDowntimeOpts.start_at:type_name -> google.protobuf.Timestamp
-	28, // 20: chorus.SwitchDowntimeOpts.max_duration:type_name -> google.protobuf.Duration
-	1,  // 21: chorus.ReplicationSwitch.last_status:type_name -> chorus.ReplicationSwitch.Status
-	28, // 22: chorus.ReplicationSwitch.multipart_ttl:type_name -> google.protobuf.Duration
-	15, // 23: chorus.ReplicationSwitch.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
-	27, // 24: chorus.ReplicationSwitch.last_started_at:type_name -> google.protobuf.Timestamp
-	27, // 25: chorus.ReplicationSwitch.done_at:type_name -> google.protobuf.Timestamp
-	2,  // 26: chorus.ReplicationSwitch.replication_id:type_name -> chorus.ReplicationID
-	26, // 27: chorus.RoutingsRequest.filter:type_name -> chorus.RoutingsRequest.Filter
-	19, // 28: chorus.RoutingsResponse.user_routings:type_name -> chorus.UserRouting
-	20, // 29: chorus.RoutingsResponse.bucket_routings:type_name -> chorus.BucketRouting
-	2,  // 30: chorus.TestProxyResponse.replications:type_name -> chorus.ReplicationID
-	0,  // 31: chorus.ListReplicationsRequest.Filter.event_source:type_name -> chorus.EventSource
-	9,  // 32: chorus.Policy.AvailableBuckets:input_type -> chorus.AvailableBucketsRequest
-	3,  // 33: chorus.Policy.AddReplication:input_type -> chorus.AddReplicationRequest
-	2,  // 34: chorus.Policy.GetReplication:input_type -> chorus.ReplicationID
-	6,  // 35: chorus.Policy.ListReplications:input_type -> chorus.ListReplicationsRequest
-	2,  // 36: chorus.Policy.StreamReplication:input_type -> chorus.ReplicationID
-	2,  // 37: chorus.Policy.PauseReplication:input_type -> chorus.ReplicationID
-	2,  // 38: chorus.Policy.ResumeReplication:input_type -> chorus.ReplicationID
-	2,  // 39: chorus.Policy.DeleteReplication:input_type -> chorus.ReplicationID
-	4,  // 40: chorus.Policy.UpdateReplicationOptions:input_type -> chorus.UpdateReplicationOptionsRequest
-	13, // 41: chorus.Policy.SwitchWithZeroDowntime:input_type -> chorus.SwitchZeroDowntimeRequest
-	14, // 42: chorus.Policy.SwitchWithDowntime:input_type -> chorus.SwitchDowntimeRequest
-	2,  // 43: chorus.Policy.DeleteSwitch:input_type -> chorus.ReplicationID
-	2,  // 44: chorus.Policy.GetSwitchStatus:input_type -> chorus.ReplicationID
-	17, // 45: chorus.Policy.ListRoutings:input_type -> chorus.RoutingsRequest
-	21, // 46: chorus.Policy.AddRouting:input_type -> chorus.AddRoutingRequest
-	22, // 47: chorus.Policy.DeleteRouting:input_type -> chorus.RoutingID
-	22, // 48: chorus.Policy.BlockRouting:input_type -> chorus.RoutingID
-	22, // 49: chorus.Policy.UnblockRouting:input_type -> chorus.RoutingID
-	23, // 50: chorus.Policy.TestProxy:input_type -> chorus.TestProxyRequest
-	10, // 51: chorus.Policy.AvailableBuckets:output_type -> chorus.AvailableBucketsResponse
-	29, // 52: chorus.Policy.AddReplication:output_type -> google.protobuf.Empty
-	8,  // 53: chorus.Policy.GetReplication:output_type -> chorus.Replication
-	7,  // 54: chorus.Policy.ListReplications:output_type -> chorus.ListReplicationsResponse
-	8,  // 55: chorus.Policy.StreamReplication:output_type -> chorus.Replication
-	29, // 56: chorus.Policy.PauseReplication:output_type -> google.protobuf.Empty
-	29, // 57: chorus.Policy.ResumeReplication:output_type -> google.protobuf.Empty
-	29, // 58: chorus.Policy.DeleteReplication:output_type -> google.protobuf.Empty
-	29, // 59: chorus.Policy.UpdateReplicationOptions:output_type -> google.protobuf.Empty
-	29, // 60: chorus.Policy.SwitchWithZeroDowntime:output_type -> google.protobuf.Empty
-	29, // 61: chorus.Policy.SwitchWithDowntime:output_type -> google.protobuf.Empty
-	29, // 62: chorus.Policy.DeleteSwitch:output_type -> google.protobuf.Empty
-	16, // 63: chorus.Policy.GetSwitchStatus:output_type -> chorus.ReplicationSwitch
-	18, // 64: chorus.Policy.ListRoutings:output_type -> chorus.RoutingsResponse
-	29, // 65: chorus.Policy.AddRouting:output_type -> google.protobuf.Empty
-	29, // 66: chorus.Policy.DeleteRouting:output_type -> google.protobuf.Empty
-	29, // 67: chorus.Policy.BlockRouting:output_type -> google.protobuf.Empty
-	29, // 68: chorus.Policy.UnblockRouting:output_type -> google.protobuf.Empty
-	24, // 69: chorus.Policy.TestProxy:output_type -> chorus.TestProxyResponse
-	51, // [51:70] is the sub-list for method output_type
-	32, // [32:51] is the sub-list for method input_type
-	32, // [32:32] is the sub-list for extension type_name
-	32, // [32:32] is the sub-list for extension extendee
-	0,  // [0:32] is the sub-list for field type_name
+	27, // 14: chorus.Replication.restarted_at:type_name -> google.protobuf.Timestamp
+	2,  // 15: chorus.CompareBucketRequest.target:type_name -> chorus.ReplicationID
+	2,  // 16: chorus.SwitchZeroDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
+	28, // 17: chorus.SwitchZeroDowntimeRequest.multipart_ttl:type_name -> google.protobuf.Duration
+	2,  // 18: chorus.SwitchDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
+	15, // 19: chorus.SwitchDowntimeRequest.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
+	27, // 20: chorus.SwitchDowntimeOpts.start_at:type_name -> google.protobuf.Timestamp
+	28, // 21: chorus.SwitchDowntimeOpts.max_duration:type_name -> google.protobuf.Duration
+	1,  // 22: chorus.ReplicationSwitch.last_status:type_name -> chorus.ReplicationSwitch.Status
+	28, // 23: chorus.ReplicationSwitch.multipart_ttl:type_name -> google.protobuf.Duration
+	15, // 24: chorus.ReplicationSwitch.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
+	27, // 25: chorus.ReplicationSwitch.last_started_at:type_name -> google.protobuf.Timestamp
+	27, // 26: chorus.ReplicationSwitch.done_at:type_name -> google.protobuf.Timestamp
+	2,  // 27: chorus.ReplicationSwitch.replication_id:type_name -> chorus.ReplicationID
+	26, // 28: chorus.RoutingsRequest.filter:type_name -> chorus.RoutingsRequest.Filter
+	19, // 29: chorus.RoutingsResponse.user_routings:type_name -> chorus.UserRouting
+	20, // 30: chorus.RoutingsResponse.bucket_routings:type_name -> chorus.BucketRouting
+	2,  // 31: chorus.TestProxyResponse.replications:type_name -> chorus.ReplicationID
+	0,  // 32: chorus.ListReplicationsRequest.Filter.event_source:type_name -> chorus.EventSource
+	9,  // 33: chorus.Policy.AvailableBuckets:input_type -> chorus.AvailableBucketsRequest
+	3,  // 34: chorus.Policy.AddReplication:input_type -> chorus.AddReplicationRequest
+	2,  // 35: chorus.Policy.GetReplication:input_type -> chorus.ReplicationID
+	6,  // 36: chorus.Policy.ListReplications:input_type -> chorus.ListReplicationsRequest
+	2,  // 37: chorus.Policy.StreamReplication:input_type -> chorus.ReplicationID
+	2,  // 38: chorus.Policy.PauseReplication:input_type -> chorus.ReplicationID
+	2,  // 39: chorus.Policy.ResumeReplication:input_type -> chorus.ReplicationID
+	2,  // 40: chorus.Policy.RestartReplication:input_type -> chorus.ReplicationID
+	2,  // 41: chorus.Policy.DeleteReplication:input_type -> chorus.ReplicationID
+	4,  // 42: chorus.Policy.UpdateReplicationOptions:input_type -> chorus.UpdateReplicationOptionsRequest
+	13, // 43: chorus.Policy.SwitchWithZeroDowntime:input_type -> chorus.SwitchZeroDowntimeRequest
+	14, // 44: chorus.Policy.SwitchWithDowntime:input_type -> chorus.SwitchDowntimeRequest
+	2,  // 45: chorus.Policy.DeleteSwitch:input_type -> chorus.ReplicationID
+	2,  // 46: chorus.Policy.GetSwitchStatus:input_type -> chorus.ReplicationID
+	17, // 47: chorus.Policy.ListRoutings:input_type -> chorus.RoutingsRequest
+	21, // 48: chorus.Policy.AddRouting:input_type -> chorus.AddRoutingRequest
+	22, // 49: chorus.Policy.DeleteRouting:input_type -> chorus.RoutingID
+	22, // 50: chorus.Policy.BlockRouting:input_type -> chorus.RoutingID
+	22, // 51: chorus.Policy.UnblockRouting:input_type -> chorus.RoutingID
+	23, // 52: chorus.Policy.TestProxy:input_type -> chorus.TestProxyRequest
+	10, // 53: chorus.Policy.AvailableBuckets:output_type -> chorus.AvailableBucketsResponse
+	29, // 54: chorus.Policy.AddReplication:output_type -> google.protobuf.Empty
+	8,  // 55: chorus.Policy.GetReplication:output_type -> chorus.Replication
+	7,  // 56: chorus.Policy.ListReplications:output_type -> chorus.ListReplicationsResponse
+	8,  // 57: chorus.Policy.StreamReplication:output_type -> chorus.Replication
+	29, // 58: chorus.Policy.PauseReplication:output_type -> google.protobuf.Empty
+	29, // 59: chorus.Policy.ResumeReplication:output_type -> google.protobuf.Empty
+	29, // 60: chorus.Policy.RestartReplication:output_type -> google.protobuf.Empty
+	29, // 61: chorus.Policy.DeleteReplication:output_type -> google.protobuf.Empty
+	29, // 62: chorus.Policy.UpdateReplicationOptions:output_type -> google.protobuf.Empty
+	29, // 63: chorus.Policy.SwitchWithZeroDowntime:output_type -> google.protobuf.Empty
+	29, // 64: chorus.Policy.SwitchWithDowntime:output_type -> google.protobuf.Empty
+	29, // 65: chorus.Policy.DeleteSwitch:output_type -> google.protobuf.Empty
+	16, // 66: chorus.Policy.GetSwitchStatus:output_type -> chorus.ReplicationSwitch
+	18, // 67: chorus.Policy.ListRoutings:output_type -> chorus.RoutingsResponse
+	29, // 68: chorus.Policy.AddRouting:output_type -> google.protobuf.Empty
+	29, // 69: chorus.Policy.DeleteRouting:output_type -> google.protobuf.Empty
+	29, // 70: chorus.Policy.BlockRouting:output_type -> google.protobuf.Empty
+	29, // 71: chorus.Policy.UnblockRouting:output_type -> google.protobuf.Empty
+	24, // 72: chorus.Policy.TestProxy:output_type -> chorus.TestProxyResponse
+	53, // [53:73] is the sub-list for method output_type
+	33, // [33:53] is the sub-list for method input_type
+	33, // [33:33] is the sub-list for extension type_name
+	33, // [33:33] is the sub-list for extension extendee
+	0,  // [0:33] is the sub-list for field type_name
 }
 
 func init() { file_chorus_policy_proto_init() }

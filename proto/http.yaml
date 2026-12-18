@@ -53,6 +53,9 @@ http:
     - selector: chorus.Policy.ResumeReplication
       put: /replication/resume
       body: "*"
+    - selector: chorus.Policy.RestartReplication
+      put: /replication/restart
+      body: "*"
     - selector: chorus.Policy.DeleteReplication
       put: /replication/delete
       body: "*"

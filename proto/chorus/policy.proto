@@ -32,6 +32,18 @@ service Policy {
   rpc PauseReplication(ReplicationID) returns (google.protobuf.Empty);
   // Resumes given replication
   rpc ResumeReplication(ReplicationID) returns (google.protobuf.Empty);
+  // Restarts initial replication of given replication: copies source objects
+  // that are missing on the destination or differ in ETag or size. Use it when
+  // destination objects are missing or different, e.g. after fixing the cause
+  // of init_obj_failed or init_list_failed. Does not delete destination
+  // objects deleted from the source. A user-level replication also replicates
+  // buckets created on the source without the Chorus proxy.
+  // If the call fails, call it again.
+  // Errors:
+  //   - NOT_FOUND: the replication does not exist.
+  //   - INVALID_ARGUMENT: the replication is paused, archived or has a switch
+  //   in progress.
+  rpc RestartReplication(ReplicationID) returns (google.protobuf.Empty);
   // Deletes given replication
   rpc DeleteReplication(ReplicationID) returns (google.protobuf.Empty);
 
@@ -276,17 +288,17 @@ message Replication {
   bool is_paused = 4;
   // true if initial replication phase is done.
   // Initial phase copies all data existing in source at the moment of
-  // replication creation.
-  // A task that failed permanently counts as finished: the phase can be done
-  // while init_obj_failed or init_list_failed is not 0.
+  // replication creation or of the last RestartReplication call.
+  // Can be true while init_obj_failed or init_list_failed is not 0.
   bool is_init_done = 5;
 
   // Approximate number of objects listed during initial replication.
   // Corresponds to total number of tasks created for initial replication queue.
+  // Objects listed again by RestartReplication are counted again.
   int64 init_obj_listed = 6;
   // Approximate number of objects processed during initial replication.
   // Corresponds to total number of tasks completed from initial replication
-  // queue, including failed ones counted in init_obj_failed.
+  // queue. Includes init_obj_failed.
   int64 init_obj_done = 7;
 
   // Number of source data change events captured and queued for replication.
@@ -294,7 +306,7 @@ message Replication {
   int64 events = 8;
   // Number of source data change events processed.
   // Corresponds to total number of tasks completed from event replication
-  // queue, including failed ones counted in events_failed.
+  // queue. Includes events_failed.
   int64 events_done = 9;
 
   // Approximate time lag for syncing events to destination.
@@ -319,18 +331,19 @@ message Replication {
   // true if replication was created with storage.disableProxy.
   bool disable_proxy = 17;
 
-  // Number of objects of the initial replication that failed permanently and
-  // were not copied. A task fails permanently when all its retries fail or
-  // when it fails with an error that a retry cannot fix. The worker then
-  // drops it and logs it at error level with its bucket and object.
+  // Number of objects initial replication could not copy. Errors are in the
+  // worker logs. Reset to 0 by RestartReplication.
   int64 init_obj_failed = 18;
-  // Number of bucket creation and listing tasks of the initial replication
-  // that failed permanently, see init_obj_failed. Objects they would have
-  // listed are not copied.
+  // Number of buckets initial replication could not create and object
+  // listings it could not complete. Objects in them are not copied. Errors are
+  // in the worker logs. Reset to 0 by RestartReplication.
   int64 init_list_failed = 19;
-  // Number of source data change events that failed permanently and were not
-  // synced, see init_obj_failed.
+  // Number of source data change events that could not be synced to
+  // destination. Errors are in the worker logs. Not reset by
+  // RestartReplication.
   int64 events_failed = 20;
+  // Time of the last RestartReplication call.
+  optional google.protobuf.Timestamp restarted_at = 21;
 }
 
 // Request list of bucket available for replication for given user and from/to

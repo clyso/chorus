@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,6 +39,9 @@ type QueueService interface {
 	Stop(ctx context.Context, queues ...string) error
 	// Purge requires stopped queues: asynq refuses to delete a queue with active tasks.
 	Purge(ctx context.Context, queues ...string) error
+	// RemoveTasks deletes all tasks of the queue without pausing it: it cancels active tasks and deletes the others,
+	// repeating until none is active or a timeout. Returns the number of tasks still active after the timeout.
+	RemoveTasks(ctx context.Context, queueName string) (int, error)
 	Stats(ctx context.Context, queueName string) (*QueueStats, error)
 	EnqueueTask(ctx context.Context, task any) error
 }
@@ -148,6 +152,54 @@ func (q *queueService) Stop(ctx context.Context, queues ...string) error {
 		case <-time.After(stopPollInterval):
 		}
 	}
+}
+
+func (q *queueService) RemoveTasks(ctx context.Context, queue string) (int, error) {
+	queues, err := q.inspector.Queues()
+	if err != nil {
+		return 0, fmt.Errorf("unable to list queues: %w", err)
+	}
+	if !slices.Contains(queues, queue) {
+		return 0, nil
+	}
+	deadline := time.Now().Add(stopTimeout)
+	for {
+		// cancel before delete: when no task is active, the ones canceled before are already retry or archived tasks
+		active, err := q.cancelActive([]string{queue})
+		if err != nil {
+			return 0, err
+		}
+		if err := q.deleteInactive(queue); err != nil {
+			return 0, err
+		}
+		if active == 0 || time.Now().After(deadline) {
+			return active, nil
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(stopPollInterval):
+		}
+	}
+}
+
+func (q *queueService) deleteInactive(queue string) error {
+	// pending last: the forwarder moves due scheduled and retry tasks to pending
+	deleteFuncs := []struct {
+		deleteAll func(string) (int, error)
+		state     string
+	}{
+		{q.inspector.DeleteAllScheduledTasks, "scheduled"},
+		{q.inspector.DeleteAllRetryTasks, "retry"},
+		{q.inspector.DeleteAllArchivedTasks, "archived"},
+		{q.inspector.DeleteAllPendingTasks, "pending"},
+	}
+	for _, f := range deleteFuncs {
+		if _, err := f.deleteAll(queue); err != nil {
+			return fmt.Errorf("unable to delete %s tasks of queue %s: %w", f.state, queue, err)
+		}
+	}
+	return nil
 }
 
 func (q *queueService) cancelActive(queues []string) (int, error) {

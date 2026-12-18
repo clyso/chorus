@@ -1,16 +1,88 @@
+// Copyright 2026 Clyso GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package migration
 
 import (
 	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/alicebob/miniredis/v2/server"
+	"github.com/hibiken/asynq"
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/clyso/chorus/pkg/entity"
+	"github.com/clyso/chorus/pkg/s3"
+	"github.com/clyso/chorus/pkg/store"
+	"github.com/clyso/chorus/pkg/tasks"
+	"github.com/clyso/chorus/pkg/util"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/test/app"
 )
+
+func putObj(t *testing.T, c *mclient.Client, bucket, name, content string) {
+	t.Helper()
+	_, err := c.PutObject(t.Context(), bucket, name, strings.NewReader(content), int64(len(content)), mclient.PutObjectOptions{})
+	require.NoError(t, err)
+}
+
+func objContent(t *testing.T, c *mclient.Client, bucket, name string) string {
+	t.Helper()
+	obj, err := c.GetObject(t.Context(), bucket, name, mclient.GetObjectOptions{})
+	require.NoError(t, err)
+	defer obj.Close()
+	data, err := io.ReadAll(obj)
+	require.NoError(t, err, "read %s/%s", bucket, name)
+	return string(data)
+}
+
+func requireBucketsEqual(t *testing.T, e app.EmbeddedEnv, bucket string) {
+	t.Helper()
+	r := require.New(t)
+	src, err := listObjects(e.MainClient, bucket, "")
+	r.NoError(err)
+	dst, err := listObjects(e.F1Client, bucket, "")
+	r.NoError(err)
+	r.ElementsMatch(src, dst, "bucket %s", bucket)
+	for _, name := range src {
+		r.Equal(objContent(t, e.MainClient, bucket, name), objContent(t, e.F1Client, bucket, name), "object %s/%s", bucket, name)
+	}
+}
+
+func waitInitDone(t *testing.T, e app.EmbeddedEnv, id *pb.ReplicationID) *pb.Replication {
+	t.Helper()
+	var repl *pb.Replication
+	require.Eventually(t, func() bool {
+		var err error
+		repl, err = e.PolicyClient.GetReplication(t.Context(), id)
+		return err == nil && repl.IsInitDone
+	}, e.WaitLong, e.RetryShort, "initial replication must be done")
+	return repl
+}
 
 func Test_Restart_Bucket_Replication(t *testing.T) {
 	e := app.SetupEmbedded(t, workerConf, proxyConf)
@@ -276,4 +348,523 @@ func Test_Restart_User_Replication(t *testing.T) {
 		r.Empty(diff.MissFrom)
 		r.Empty(diff.MissTo)
 	}
+}
+
+func TestRestartReplication_BucketAfterInitDone(t *testing.T) {
+	r := require.New(t)
+	e := app.SetupEmbedded(t, workerConf, proxyConf)
+	ctx := t.Context()
+
+	const bucket = "restart-done"
+	fillBucket(t, e.MainClient, bucket, 3, 64)
+	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: new(bucket), ToBucket: new(bucket)}
+	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+	r.NoError(err)
+	waitInitDone(t, e, id)
+	putObj(t, e.ProxyClient, bucket, "event", "event")
+	var repl *pb.Replication
+	r.Eventually(func() bool {
+		repl, err = e.PolicyClient.GetReplication(ctx, id)
+		return err == nil && repl.Events == 1 && repl.EventsDone == 1
+	}, e.WaitLong, e.RetryShort)
+	r.Nil(repl.RestartedAt, "replication that was never restarted has no restart time")
+	r.EqualValues(3, repl.InitObjListed)
+
+	putObj(t, e.MainClient, bucket, "obj-000000", "changed on source")
+	putObj(t, e.MainClient, bucket, "added", "added on source")
+	putObj(t, e.F1Client, bucket, "obj-000001", "changed on destination")
+	putObj(t, e.F1Client, bucket, "event", "changed on destination")
+	r.NoError(e.F1Client.RemoveObject(ctx, bucket, "obj-000002", mclient.RemoveObjectOptions{}))
+
+	beforeRestart := time.Now()
+	_, err = e.PolicyClient.RestartReplication(ctx, id)
+	r.NoError(err)
+	repl, err = e.PolicyClient.GetReplication(ctx, id)
+	r.NoError(err)
+	r.False(repl.IsInitDone, "restarted initial replication is not done")
+	r.NotNil(repl.RestartedAt)
+	r.WithinRange(repl.RestartedAt.AsTime(), beforeRestart.Add(-time.Second), time.Now().Add(time.Second))
+
+	r.Eventually(func() bool {
+		repl, err = e.PolicyClient.GetReplication(ctx, id)
+		return err == nil && repl.IsInitDone && repl.InitObjListed == 3+5
+	}, e.WaitLong, e.RetryShort, "all source objects must be listed again")
+	r.Equal(repl.InitObjListed, repl.InitObjDone)
+	r.Zero(repl.InitObjFailed + repl.InitListFailed)
+	requireBucketsEqual(t, e, bucket)
+	r.False(repl.IsPaused)
+}
+
+func TestRestartReplication_UserAfterInitDone(t *testing.T) {
+	r := require.New(t)
+	e := app.SetupEmbedded(t, workerConf, proxyConf)
+	insp := newInspector(t)
+	ctx := t.Context()
+
+	const bucket, laterBucket = "restart-user", "restart-later"
+	fillBucket(t, e.MainClient, bucket, 2, 64)
+	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1"}
+	uid := entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy(user, "main", "f1"))
+	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+	r.NoError(err)
+	waitInitDone(t, e, id)
+
+	// bucket created on the source only: its copy fails until restart creates it on the destination
+	r.NoError(e.MainClient.MakeBucket(ctx, laterBucket, mclient.MakeBucketOptions{}))
+	putObj(t, e.MainClient, laterBucket, "obj", "later")
+	putObj(t, e.MainClient, bucket, "obj-000000", "changed on source")
+
+	configDB := util.NewRedis(workerConf.Redis, workerConf.Redis.ConfigDB)
+	t.Cleanup(func() { r.NoError(configDB.Close()) })
+	generation, err := store.NewReplicationGenerationStore(configDB).Get(ctx, uid)
+	r.NoError(err)
+	queueSvc := tasks.NewQueueService(e.TaskClient, insp)
+	copyTask := tasks.MigrateObjCopyPayload{Bucket: laterBucket, Obj: tasks.ObjPayload{Name: "obj"}}
+	copyTask.SetReplicationID(uid, generation)
+	r.NoError(queueSvc.EnqueueTask(ctx, copyTask))
+	listTask := tasks.MigrateBucketListObjectsPayload{Bucket: "no-src"}
+	listTask.SetReplicationID(uid, generation)
+	r.NoError(queueSvc.EnqueueTask(ctx, listTask))
+	var repl *pb.Replication
+	r.Eventually(func() bool {
+		repl, err = e.PolicyClient.GetReplication(ctx, id)
+		return err == nil && repl.IsInitDone && repl.InitObjFailed == 1 && repl.InitListFailed == 1
+	}, e.WaitLong, e.RetryLong, "failed tasks must be counted")
+
+	_, err = e.PolicyClient.RestartReplication(ctx, id)
+	r.NoError(err)
+	repl, err = e.PolicyClient.GetReplication(ctx, id)
+	r.NoError(err)
+	r.Zero(repl.InitObjFailed, "restart resets failed init counters")
+	r.Zero(repl.InitListFailed, "restart resets failed init counters")
+	r.NotNil(repl.RestartedAt)
+
+	waitInitDone(t, e, id)
+	for _, b := range []string{bucket, laterBucket} {
+		requireBucketsEqual(t, e, b)
+	}
+	repl, err = e.PolicyClient.GetReplication(ctx, id)
+	r.NoError(err)
+	r.Zero(repl.InitObjFailed + repl.InitListFailed)
+	r.Equal(repl.InitObjListed, repl.InitObjDone)
+
+	putObj(t, e.ProxyClient, laterBucket, "event", "event")
+	r.Eventually(func() bool {
+		return countObjs(e.F1Client, laterBucket) == 2
+	}, e.WaitLong, e.RetryShort, "events are replicated after restart")
+}
+
+func TestRestartReplication_WhileListing(t *testing.T) {
+	r := require.New(t)
+	e := app.SetupEmbedded(t, workerConf, proxyConf)
+	insp := newInspector(t)
+	ctx := t.Context()
+
+	const n = 3000
+	const bucket = "restart-listing"
+	fillBucket(t, e.MainClient, bucket, n, 64)
+	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: new(bucket), ToBucket: new(bucket)}
+	uid := entity.UniversalFromBucketReplication(entity.NewBucketReplicationPolicy(user, "main", bucket, "f1", bucket))
+	listQ := tasks.InitMigrationListQueue(uid)
+	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+	r.NoError(err)
+
+	r.Eventually(func() bool { return queueState(t, insp, listQ).active == 1 }, e.WaitLong, time.Millisecond)
+	restart := func() {
+		t.Helper()
+		_, err := e.PolicyClient.RestartReplication(ctx, id)
+		r.NoError(err)
+		r.False(queueState(t, insp, listQ).paused, "restart must not pause the list queue")
+	}
+	restart()
+
+	const first = "obj-000000"
+	r.Eventually(func() bool {
+		_, err := e.F1Client.StatObject(ctx, bucket, first, mclient.StatObjectOptions{})
+		return err == nil
+	}, e.WaitLong, time.Millisecond)
+	// already copied: only a listing that starts over copies the change
+	putObj(t, e.MainClient, bucket, first, "changed on source")
+	t.Logf("list tasks active at second restart: %d", queueState(t, insp, listQ).active)
+	restart()
+	restart()
+
+	repl := waitInitDone(t, e, id)
+	r.Equal(n, countObjs(e.F1Client, bucket))
+	r.Equal("changed on source", objContent(t, e.F1Client, bucket, first))
+	r.Equal(repl.InitObjListed, repl.InitObjDone)
+	r.GreaterOrEqual(repl.InitObjListed, int64(n))
+	r.Zero(repl.InitObjFailed + repl.InitListFailed)
+	r.False(repl.IsPaused)
+}
+
+func TestRestartReplication_Rejected(t *testing.T) {
+	r := require.New(t)
+	e := app.SetupEmbedded(t, workerConf, proxyConf)
+	ctx := t.Context()
+
+	unknown := "unknown"
+	_, err := e.PolicyClient.RestartReplication(ctx, &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: &unknown, ToBucket: &unknown})
+	r.Equal(codes.NotFound, status.Code(err), "unknown replication")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, e.UrlHttpApi+"/replication/restart",
+		strings.NewReader(`{"user":"`+user+`","fromStorage":"main","toStorage":"f1"}`))
+	r.NoError(err)
+	resp, err := http.DefaultClient.Do(req)
+	r.NoError(err)
+	r.NoError(resp.Body.Close())
+	r.Equal(http.StatusNotFound, resp.StatusCode, "unknown replication over REST")
+
+	const paused, archived = "paused", "archived"
+	ids := map[string]*pb.ReplicationID{}
+	for _, b := range []string{paused, archived} {
+		r.NoError(e.MainClient.MakeBucket(ctx, b, mclient.MakeBucketOptions{}))
+		ids[b] = &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: new(b), ToBucket: new(b)}
+		_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: ids[b]})
+		r.NoError(err)
+		waitInitDone(t, e, ids[b])
+	}
+
+	_, err = e.PolicyClient.PauseReplication(ctx, ids[paused])
+	r.NoError(err)
+	_, err = e.PolicyClient.RestartReplication(ctx, ids[paused])
+	r.Equal(codes.InvalidArgument, status.Code(err), "paused replication")
+	repl, err := e.PolicyClient.GetReplication(ctx, ids[paused])
+	r.NoError(err)
+	r.True(repl.IsPaused, "rejected restart keeps replication paused")
+	r.Nil(repl.RestartedAt)
+	_, err = e.PolicyClient.ResumeReplication(ctx, ids[paused])
+	r.NoError(err)
+	_, err = e.PolicyClient.RestartReplication(ctx, ids[paused])
+	r.NoError(err, "resumed replication can be restarted")
+
+	_, err = e.PolicyClient.SwitchWithZeroDowntime(ctx, &pb.SwitchZeroDowntimeRequest{ReplicationId: ids[archived], MultipartTtl: durationpb.New(time.Minute)})
+	r.NoError(err)
+	_, err = e.PolicyClient.RestartReplication(ctx, ids[archived])
+	r.Equal(codes.InvalidArgument, status.Code(err), "archived replication")
+}
+
+func TestRestartReplication_CustomDestinationBucketDeleted(t *testing.T) {
+	r := require.New(t)
+	e := app.SetupEmbedded(t, workerConf, proxyConf)
+	ctx := t.Context()
+
+	const src, dst = "restart-src", "restart-dst"
+	fillBucket(t, e.MainClient, src, 3, 64)
+	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: new(src), ToBucket: new(dst)}
+	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+	r.NoError(err)
+	waitInitDone(t, e, id)
+	r.NoError(rmBucket(e.F1Client, dst))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, e.UrlHttpApi+"/replication/restart",
+		strings.NewReader(`{"user":"`+user+`","fromStorage":"main","toStorage":"f1","fromBucket":"`+src+`","toBucket":"`+dst+`"}`))
+	r.NoError(err)
+	resp, err := http.DefaultClient.Do(req)
+	r.NoError(err)
+	r.NoError(resp.Body.Close())
+	r.Equal(http.StatusOK, resp.StatusCode, "restart over REST")
+
+	repl := waitInitDone(t, e, id)
+	r.NotNil(repl.RestartedAt)
+	r.Equal(3, countObjs(e.F1Client, dst), "deleted destination bucket must be created again with all objects")
+	for _, name := range []string{"obj-000000", "obj-000001", "obj-000002"} {
+		r.Equal(objContent(t, e.MainClient, src, name), objContent(t, e.F1Client, dst, name), "object %s", name)
+	}
+	exists, err := e.F1Client.BucketExists(ctx, src)
+	r.NoError(err)
+	r.False(exists, "source bucket name must not be created on the destination")
+	r.Equal(repl.InitObjListed, repl.InitObjDone)
+	r.EqualValues(6, repl.InitObjListed)
+}
+
+func TestRestartReplication_OtherReplicationsUntouched(t *testing.T) {
+	r := require.New(t)
+	e := app.SetupEmbedded(t, workerConf, proxyConf)
+	insp := newInspector(t)
+	ctx := t.Context()
+	appDB := util.NewRedis(workerConf.Redis, workerConf.Redis.MetaDB)
+	t.Cleanup(func() { r.NoError(appDB.Close()) })
+	configDB := util.NewRedis(workerConf.Redis, workerConf.Redis.ConfigDB)
+	t.Cleanup(func() { r.NoError(configDB.Close()) })
+	objListStore := store.NewMigrationObjectListStateStore(appDB)
+	bucketListStore := store.NewMigrationBucketListStateStore(appDB)
+	queueSvc := tasks.NewQueueService(e.TaskClient, insp)
+
+	const b1, b2 = "restart-b1", "restart-b2"
+	fillBucket(t, e.MainClient, b1, 3, 64)
+	fillBucket(t, e.MainClient, b2, 3, 64)
+	type repl struct {
+		id  *pb.ReplicationID
+		uid entity.UniversalReplicationID
+	}
+	newRepl := func(bucket, to string) repl {
+		return repl{
+			id:  &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: to, FromBucket: new(bucket), ToBucket: new(bucket)},
+			uid: entity.UniversalFromBucketReplication(entity.NewBucketReplicationPolicy(user, "main", bucket, to, bucket)),
+		}
+	}
+	restarted := newRepl(b1, "f1")
+	others := []repl{newRepl(b1, "f2"), newRepl(b2, "f1")}
+	for _, rp := range append(others, restarted) {
+		_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: rp.id})
+		r.NoError(err)
+		waitInitDone(t, e, rp.id)
+	}
+
+	before := map[string]*pb.Replication{}
+	for _, o := range others {
+		_, err := e.PolicyClient.PauseReplication(ctx, o.id)
+		r.NoError(err)
+		generation, err := store.NewReplicationGenerationStore(configDB).Get(ctx, o.uid)
+		r.NoError(err)
+		listTask := tasks.MigrateBucketListObjectsPayload{Bucket: *o.id.FromBucket}
+		listTask.SetReplicationID(o.uid, generation)
+		r.NoError(queueSvc.EnqueueTask(ctx, listTask))
+		r.NoError(objListStore.Set(ctx, entity.NewMigrationObjectIDFromUniversalReplicationID(o.uid, *o.id.FromBucket, ""), "obj-000000"))
+		r.NoError(bucketListStore.Set(ctx, entity.NewMigrationBucketIDFromUniversalReplicationID(o.uid), *o.id.FromBucket))
+		before[o.uid.AsString()], err = e.PolicyClient.GetReplication(ctx, o.id)
+		r.NoError(err)
+	}
+	for _, q := range []string{tasks.InitMigrationCopyQueue(restarted.uid), tasks.EventMigrationQueue(restarted.uid)} {
+		_, err := e.TaskClient.EnqueueContext(ctx, asynq.NewTask("probe", nil), asynq.Queue(q), asynq.TaskID("probe"), asynq.ProcessIn(time.Hour))
+		r.NoError(err)
+	}
+
+	_, err := e.PolicyClient.RestartReplication(ctx, restarted.id)
+	r.NoError(err)
+
+	for _, q := range []string{tasks.InitMigrationCopyQueue(restarted.uid), tasks.EventMigrationQueue(restarted.uid)} {
+		_, err := insp.GetTaskInfo(q, "probe")
+		r.NoError(err, "restart must keep tasks of queue %s", q)
+		r.NoError(insp.DeleteTask(q, "probe"))
+	}
+	for _, o := range others {
+		listQ := tasks.InitMigrationListQueue(o.uid)
+		st := queueState(t, insp, listQ)
+		r.Equal(1, st.pending, "list task of %s must stay", o.uid.AsString())
+		r.True(st.paused)
+		last, err := objListStore.Get(ctx, entity.NewMigrationObjectIDFromUniversalReplicationID(o.uid, *o.id.FromBucket, ""))
+		r.NoError(err, "object list checkpoint of %s must stay", o.uid.AsString())
+		r.Equal("obj-000000", last)
+		_, err = bucketListStore.Get(ctx, entity.NewMigrationBucketIDFromUniversalReplicationID(o.uid))
+		r.NoError(err, "bucket list checkpoint of %s must stay", o.uid.AsString())
+		after, err := e.PolicyClient.GetReplication(ctx, o.id)
+		r.NoError(err)
+		r.Nil(after.RestartedAt)
+		r.Equal(before[o.uid.AsString()].String(), after.String(), "status of %s must not change", o.uid.AsString())
+	}
+
+	waitInitDone(t, e, restarted.id)
+	for _, o := range others {
+		_, err := e.PolicyClient.ResumeReplication(ctx, o.id)
+		r.NoError(err)
+		waitInitDone(t, e, o.id)
+	}
+	requireBucketsEqual(t, e, b1)
+	requireBucketsEqual(t, e, b2)
+}
+
+func TestRestartReplication_RedisFailure(t *testing.T) {
+	const bucket = "restart-redis-fail"
+	uid := entity.UniversalFromBucketReplication(entity.NewBucketReplicationPolicy(user, "main", bucket, "f1", bucket))
+	listQ := tasks.InitMigrationListQueue(uid)
+	isEval := func(cmd string) bool { return cmd == "EVALSHA" || cmd == "EVAL" }
+	tests := []struct {
+		fail func(cmd string, args []string) bool
+		name string
+	}{
+		{
+			name: "restart time",
+			fail: func(cmd string, args []string) bool {
+				return isEval(cmd) && slices.Contains(args, "restarted_at")
+			},
+		},
+		{
+			name: "list task removal",
+			fail: func(cmd string, args []string) bool {
+				return isEval(cmd) && len(args) > 2 && args[1] == "1" && args[2] == "asynq:{"+listQ+"}:pending"
+			},
+		},
+		{
+			name: "list checkpoint removal",
+			fail: func(cmd string, args []string) bool {
+				return isEval(cmd) && len(args) > 2 && strings.HasPrefix(args[2], "m:objectlist:"+uid.AsString())
+			},
+		},
+		{
+			name: "root task enqueue",
+			fail: func(cmd string, args []string) bool {
+				return isEval(cmd) && len(args) > 2 && args[1] == "3" && strings.HasPrefix(args[2], "asynq:{"+listQ+"}:t:")
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := require.New(t)
+			e := app.SetupEmbedded(t, workerConf, proxyConf)
+			if e.Redis == nil {
+				t.Skip("requires miniredis")
+			}
+			insp := newInspector(t)
+			ctx := t.Context()
+
+			const n = 1000
+			fillBucket(t, e.MainClient, bucket, n, 64)
+			id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: new(bucket), ToBucket: new(bucket)}
+			_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+			r.NoError(err)
+			r.Eventually(func() bool { return queueState(t, insp, listQ).active == 1 }, e.WaitLong, time.Millisecond)
+
+			var failed atomic.Bool
+			e.Redis.Server().SetPreHook(func(c *server.Peer, cmd string, args ...string) bool {
+				if tt.fail(strings.ToUpper(cmd), args) {
+					failed.Store(true)
+					c.WriteError("LOADING Redis is loading the dataset in memory")
+					return true
+				}
+				return false
+			})
+			_, err = e.PolicyClient.RestartReplication(ctx, id)
+			e.Redis.Server().SetPreHook(nil)
+			r.True(failed.Load(), "restart must reach the failing step")
+			r.Error(err, "restart must fail while Redis is failing")
+
+			repl, err := e.PolicyClient.GetReplication(ctx, id)
+			r.NoError(err)
+			r.False(repl.IsPaused, "failed restart must not pause the replication")
+			r.False(queueState(t, insp, listQ).paused)
+
+			_, err = e.PolicyClient.RestartReplication(ctx, id)
+			r.NoError(err, "retried restart must succeed")
+			repl = waitInitDone(t, e, id)
+			r.NotNil(repl.RestartedAt)
+			r.Equal(n, countObjs(e.F1Client, bucket))
+			r.Equal(repl.InitObjListed, repl.InitObjDone)
+			r.Zero(repl.InitObjFailed + repl.InitListFailed)
+		})
+	}
+}
+
+func TestRestartReplication_ConcurrentWithPauseEventsAndDelete(t *testing.T) {
+	r := require.New(t)
+	e := app.SetupEmbedded(t, workerConf, proxyConf)
+	insp := newInspector(t)
+	ctx := t.Context()
+
+	const n, events = 1000, 20
+	const bucket = "restart-concurrent"
+	fillBucket(t, e.MainClient, bucket, n, 64)
+	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: new(bucket), ToBucket: new(bucket)}
+	uid := entity.UniversalFromBucketReplication(entity.NewBucketReplicationPolicy(user, "main", bucket, "f1", bucket))
+	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+	r.NoError(err)
+	r.Eventually(func() bool { return queueState(t, insp, tasks.InitMigrationListQueue(uid)).active == 1 }, e.WaitLong, time.Millisecond)
+
+	var wg sync.WaitGroup
+	restartErrs := make(chan error, 10)
+	for range 5 {
+		wg.Go(func() {
+			_, err := e.PolicyClient.RestartReplication(ctx, id)
+			restartErrs <- err
+		})
+	}
+	var putErr, pauseErr, resumeErr error
+	wg.Go(func() {
+		for i := range events {
+			name := fmt.Sprintf("event-%d", i)
+			if _, putErr = e.ProxyClient.PutObject(ctx, bucket, name, strings.NewReader(name), int64(len(name)), mclient.PutObjectOptions{}); putErr != nil {
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		_, pauseErr = e.PolicyClient.PauseReplication(ctx, id)
+		_, resumeErr = e.PolicyClient.ResumeReplication(ctx, id)
+	})
+	wg.Wait()
+	r.NoError(putErr)
+	r.NoError(pauseErr)
+	r.NoError(resumeErr)
+	close(restartErrs)
+	for err := range restartErrs {
+		if err != nil {
+			r.Equal(codes.InvalidArgument, status.Code(err), "restart may only be rejected while paused: %v", err)
+		}
+	}
+
+	repl := waitInitDone(t, e, id)
+	r.False(repl.IsPaused)
+	r.Eventually(func() bool {
+		repl, err = e.PolicyClient.GetReplication(ctx, id)
+		return err == nil && repl.Events == events && repl.EventsDone == events
+	}, e.WaitLong, e.RetryShort, "events must be replicated")
+	r.Equal(n+events, countObjs(e.F1Client, bucket))
+	requireBucketsEqual(t, e, bucket)
+	r.Equal(repl.InitObjListed, repl.InitObjDone)
+	r.Zero(repl.InitObjFailed + repl.InitListFailed + repl.EventsFailed)
+
+	var restartErr, deleteErr error
+	wg.Go(func() { _, restartErr = e.PolicyClient.RestartReplication(ctx, id) })
+	wg.Go(func() { _, deleteErr = e.PolicyClient.DeleteReplication(ctx, id) })
+	wg.Wait()
+	r.NoError(deleteErr)
+	if restartErr != nil {
+		r.Equal(codes.NotFound, status.Code(restartErr), "restart after delete: %v", restartErr)
+	}
+	r.Eventually(func() bool {
+		all, err := insp.Queues()
+		r.NoError(err)
+		for _, q := range tasks.AllReplicationQueues(uid) {
+			if slices.Contains(all, q) {
+				return false
+			}
+		}
+		return true
+	}, e.WaitShort, e.RetryShort, "queues of deleted replication must be removed")
+	_, err = e.PolicyClient.RestartReplication(ctx, id)
+	r.Equal(codes.NotFound, status.Code(err), "deleted replication")
+	reps, err := e.PolicyClient.ListReplications(ctx, &pb.ListReplicationsRequest{})
+	r.NoError(err)
+	r.Empty(reps.Replications)
+}
+
+func TestRestartReplication_WorkerRestarted(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	storages := map[string]s3.Storage{"main": app.NewFakeS3Storage(t, user), "f1": app.NewFakeS3Storage(t, user)}
+	conf, err := app.DeepCopyStruct(workerConf)
+	r.NoError(err)
+	conf.Storage = app.WorkerS3Config("main", storages)
+	conf.Api.HttpPort = 0
+	mainClient, _ := app.CreateClient(t, storages["main"].StorageAddress, storages["main"].Credentials[user])
+	f1Client, _ := app.CreateClient(t, storages["f1"].StorageAddress, storages["f1"].Credentials[user])
+	e := app.SetupChorus(t, conf, nil)
+	insp := asynq.NewInspector(asynq.RedisClientOpt{Addr: e.RedisAddr, DB: conf.Redis.QueueDB})
+	t.Cleanup(func() { r.NoError(insp.Close()) })
+
+	const n = 3000
+	const bucket = "restart-worker"
+	fillBucket(t, mainClient, bucket, n, 64)
+	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: new(bucket), ToBucket: new(bucket)}
+	uid := entity.UniversalFromBucketReplication(entity.NewBucketReplicationPolicy(user, "main", bucket, "f1", bucket))
+	_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+	r.NoError(err)
+	r.Eventually(func() bool { return queueState(t, insp, tasks.InitMigrationListQueue(uid)).active == 1 }, e.WaitLong, time.Millisecond)
+	_, err = e.PolicyClient.RestartReplication(ctx, id)
+	r.NoError(err)
+	r.Eventually(func() bool { return countObjs(f1Client, bucket) > 0 }, e.WaitLong, time.Millisecond)
+	e.StopServices()
+
+	e = app.SetupChorusWithRedis(t, e.RedisAddr, conf, nil)
+	_, err = e.PolicyClient.RestartReplication(ctx, id)
+	r.NoError(err, "restart after the worker restarted")
+	var repl *pb.Replication
+	r.Eventually(func() bool {
+		repl, err = e.PolicyClient.GetReplication(ctx, id)
+		return err == nil && repl.IsInitDone
+	}, e.WaitLong, e.RetryShort)
+	r.Equal(n, countObjs(f1Client, bucket))
+	r.Equal(repl.InitObjListed, repl.InitObjDone)
+	r.Zero(repl.InitObjFailed + repl.InitListFailed)
+	r.False(repl.IsPaused)
 }
