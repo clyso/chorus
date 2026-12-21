@@ -414,7 +414,7 @@ var (
 			for _, location := range p.Locations {
 				locationTokens = append(locationTokens, location.Storage, location.Bucket)
 			}
-			return toTaskID(append([]string{"diff:fixremove"}, locationTokens...)...)
+			return toTaskID(append(append([]string{"diff:fixremove"}, locationTokens...), strconv.Itoa(p.RemoveIndex))...)
 		},
 		queue: func(p DiffFixRemoveObjectsPayload) string {
 			locations := make([]entity.DiffLocation, 0, len(p.Locations))
@@ -432,7 +432,7 @@ var (
 			for _, location := range p.Locations {
 				locationTokens = append(locationTokens, location.Storage, location.Bucket)
 			}
-			return toTaskID(append([]string{"diff:fixensure"}, locationTokens...)...)
+			return toTaskID(append(append([]string{"diff:fixensure"}, locationTokens...), strconv.Itoa(p.RemoveIndex))...)
 		},
 		queue: func(p DiffFixEnsureObjectsRemovedPayload) string {
 			locations := make([]entity.DiffLocation, 0, len(p.Locations))

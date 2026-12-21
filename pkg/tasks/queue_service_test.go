@@ -2,6 +2,7 @@ package tasks
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -14,6 +15,8 @@ import (
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/testutil"
 )
+
+const diffFixBucket = "multiple"
 
 func Test_queueService_UnprocessedCount(t *testing.T) {
 	ctx := t.Context()
@@ -332,6 +335,91 @@ func Test_queueService_Enqueue(t *testing.T) {
 	r.NoError(err, "expected no error when replication ID is set")
 	err = qs.EnqueueTask(ctx, &payload)
 	r.NoError(err, "expected no error when replication ID is set")
+}
+
+func Test_queueService_DiffFixDestinations(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	redisClient := testutil.SetupRedis(t)
+	inspector := asynq.NewInspectorFromRedisClient(redisClient)
+	qs := NewQueueService(asynq.NewClientFromRedisClient(redisClient), inspector)
+
+	id := entity.NewDiffID(
+		entity.NewDiffLocation("east", diffFixBucket),
+		entity.NewDiffLocation("main", diffFixBucket),
+		entity.NewDiffLocation("west", diffFixBucket),
+	)
+	collect := DiffFixCollectObjectsPayload{
+		StorageType: dom.S3,
+		User:        "admin",
+		SourceIndex: 1,
+	}
+	for _, location := range id.Locations {
+		collect.Locations = append(collect.Locations, MigrateLocation(location))
+	}
+
+	t.Log("retrying the collector while it is still pending")
+	for range 2 {
+		r.NoError(qs.EnqueueTask(ctx, collect))
+	}
+
+	t.Log("queueing both stages for east and west, then retrying east")
+	targets := []int{
+		0,
+		2,
+		0,
+	}
+	for _, target := range targets {
+		remove := DiffFixRemoveObjectsPayload{
+			StorageType: collect.StorageType,
+			User:        collect.User,
+			Locations:   collect.Locations,
+			SourceIndex: collect.SourceIndex,
+			RemoveIndex: target,
+		}
+		r.NoError(qs.EnqueueTask(ctx, remove))
+		r.NoError(qs.EnqueueTask(ctx, DiffFixEnsureObjectsRemovedPayload(remove)))
+	}
+
+	pending, err := inspector.ListPendingTasks(DiffFixQueue(id))
+	r.NoError(err)
+
+	var collectors []string
+	removals := make(map[string]int)
+	verifications := make(map[string]int)
+	for _, task := range pending {
+		switch task.Type {
+		case TypeDiffFixCollectObjects:
+			var payload DiffFixCollectObjectsPayload
+			r.NoError(json.Unmarshal(task.Payload, &payload))
+			r.Equal(collect, payload)
+			collectors = append(collectors, task.ID)
+		case TypeDiffFixRemoveObjects:
+			var payload DiffFixRemoveObjectsPayload
+			r.NoError(json.Unmarshal(task.Payload, &payload))
+			r.Equal(collect.Locations, payload.Locations)
+			r.Equal(collect.SourceIndex, payload.SourceIndex)
+			removals[task.ID] = payload.RemoveIndex
+		case TypeDiffFixEnsureRemove:
+			var payload DiffFixEnsureObjectsRemovedPayload
+			r.NoError(json.Unmarshal(task.Payload, &payload))
+			r.Equal(collect.Locations, payload.Locations)
+			r.Equal(collect.SourceIndex, payload.SourceIndex)
+			verifications[task.ID] = payload.RemoveIndex
+		default:
+			t.Fatalf("unexpected repair task %q", task.Type)
+		}
+	}
+
+	r.Equal([]string{"diff:fixcollect:east:multiple:main:multiple:west:multiple"}, collectors)
+	r.Equal(map[string]int{
+		"diff:fixremove:east:multiple:main:multiple:west:multiple:0": 0,
+		"diff:fixremove:east:multiple:main:multiple:west:multiple:2": 2,
+	}, removals)
+	r.Equal(map[string]int{
+		"diff:fixensure:east:multiple:main:multiple:west:multiple:0": 0,
+		"diff:fixensure:east:multiple:main:multiple:west:multiple:2": 2,
+	}, verifications)
 }
 
 func Test_queueService_StopPurge(t *testing.T) {
