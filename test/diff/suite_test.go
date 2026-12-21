@@ -77,6 +77,7 @@ const (
 
 	CStorage1Key = "storage1"
 	CStorage2Key = "storage2"
+	CStorage3Key = "storage3"
 	CSyncUserKey = "syncuser"
 
 	CKeystoneUrlTemplate = "http://%s:%d/v3"
@@ -100,6 +101,8 @@ const (
 
 	sourceOnlyKey          = "source-only"
 	sourceOnlyContents     = "a"
+	notesKey               = "notes.txt"
+	notesContents          = "needed on each target"
 	colonObjectKey         = "sample:1"
 	neighborBucketSuffix   = "-neighbor"
 	missingSettingsReason  = "diff settings are missing"
@@ -612,7 +615,11 @@ func (s *diffSuite) SetupSuite() {
 	t.Cleanup(func() { r.NoError(fixture.Terminate(fixtureCtx)) })
 	testDependencies, err := setup(fixtureCtx, fixture, s.tree, gen.NewCredentialsGenerator(rnd))
 	r.NoError(err)
+
+	storages := testDependencies.ObjStoreConfig.Storages
+	storages[CStorage3Key] = storages[CStorage2Key]
 	r.NoError(testDependencies.ObjStoreConfig.Validate())
+
 	s.redisConfig = testDependencies.RedisConfig
 	s.storeClient = testDependencies.ObjStoreClient
 	s.filler = testDependencies.Filler
@@ -1466,6 +1473,61 @@ func (s *diffSuite) TestUnversionedMissingObject() {
 	r.False(check.IgnoreEtags)
 	r.False(check.IgnoreSizes)
 	r.False(check.Versioned)
+}
+
+func (s *diffSuite) TestRepairMultipleDestinations() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.testLocations()
+	locations = append(locations, &pb.MigrateLocation{
+		Storage: CStorage3Key,
+		Bucket:  locations[1].Bucket + neighborBucketSuffix,
+	})
+	s.purgeOnCleanup(locations)
+	source := locations[0]
+
+	t.Log("writing an object missing from both destinations")
+	for _, location := range locations {
+		r.NoError(s.storeClient.CreateBucket(ctx, location.Bucket))
+	}
+
+	contents := strings.NewReader(notesContents)
+	r.NoError(s.storeClient.PutObject(ctx, source.Bucket, notesKey, contents, uint64(contents.Len())))
+	s.waitForObject(notesKey, true, source.Bucket)
+	s.waitForObject(notesKey, false, locations[1].Bucket, locations[2].Bucket)
+
+	t.Log("checking the source is the only location in the report entry")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.Versioned)
+
+	entries := s.reportEntries(locations, smallReportPageSize)
+	r.Len(entries, 1)
+	r.Equal(notesKey, entries[0].Object)
+	r.Len(entries[0].StorageEntries, 1)
+	r.Equal(source.Storage, entries[0].StorageEntries[0].Storage)
+	r.Equal(source.Bucket, entries[0].StorageEntries[0].Bucket)
+
+	t.Log("repairing both destinations and checking the contents of each copy")
+	s.fixFromSource(locations)
+
+	for _, target := range locations[1:] {
+		s.waitForObject(notesKey, true, target.Bucket)
+		body, err := s.storeClient.GetObject(ctx, target.Bucket, notesKey)
+		r.NoError(err, "getting %s/%s", target.Bucket, notesKey)
+
+		data, err := io.ReadAll(body)
+		if closer, ok := body.(io.Closer); ok {
+			r.NoError(closer.Close(), "closing %s/%s", target.Bucket, notesKey)
+		}
+		r.NoError(err, "reading %s/%s", target.Bucket, notesKey)
+		r.Equal(notesContents, string(data), "contents of %s/%s", target.Bucket, notesKey)
+	}
+
+	t.Log("rechecking all three buckets for consistency")
+	r.True(s.recheck(locations).Consistent)
 }
 
 func (s *diffSuite) TestRepairObjectWithColon() {
