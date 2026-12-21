@@ -218,11 +218,11 @@ type ObjectVersionInfo struct {
 }
 
 type DiffFixID struct {
-	Destination string
+	Destination DiffLocation
 	DiffID      DiffID
 }
 
-func NewDiffFixID(diffID DiffID, destination string) DiffFixID {
+func NewDiffFixID(diffID DiffID, destination DiffLocation) DiffFixID {
 	return DiffFixID{
 		DiffID:      diffID,
 		Destination: destination,

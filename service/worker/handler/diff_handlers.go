@@ -126,15 +126,14 @@ func (r *DiffCtrl) HandleDiffCollectObjects(ctx context.Context, t *asynq.Task) 
 	}
 
 	diffID := r.diffIDFromMigrateLocations(payload.Locations)
-	sourceStorage := payload.Locations[payload.SourceIndex].Storage
-	for idx := range payload.Locations {
+	source := entity.DiffLocation(payload.Locations[payload.SourceIndex])
+	for idx, destination := range payload.Locations {
 		if idx == payload.SourceIndex {
 			continue
 		}
 
-		destinationStorage := payload.Locations[idx].Storage
-		diffFixID := entity.NewDiffFixID(diffID, destinationStorage)
-		if err := r.diffSvc.CollectObjectsToFix(ctx, diffFixID, sourceStorage, payload.Versioned); err != nil {
+		diffFixID := entity.NewDiffFixID(diffID, entity.DiffLocation(destination))
+		if err := r.diffSvc.CollectObjectsToFix(ctx, diffFixID, source, payload.Versioned); err != nil {
 			return fmt.Errorf("unable to collect objects to fix: %w", err)
 		}
 
@@ -160,9 +159,9 @@ func (r *DiffCtrl) HandleDiffRemoveObjects(ctx context.Context, t *asynq.Task) e
 	}
 
 	diffID := r.diffIDFromMigrateLocations(payload.Locations)
-	toLocation := entity.NewDiffLocation(payload.Locations[payload.RemoveIndex].Storage, payload.Locations[payload.RemoveIndex].Bucket)
-	diffFixID := entity.NewDiffFixID(diffID, toLocation.Storage)
-	if err := r.diffSvc.RemoveDiffObjects(ctx, diffFixID, toLocation, payload.User, payload.Versioned); err != nil {
+	toLocation := entity.DiffLocation(payload.Locations[payload.RemoveIndex])
+	diffFixID := entity.NewDiffFixID(diffID, toLocation)
+	if err := r.diffSvc.RemoveDiffObjects(ctx, diffFixID, payload.User, payload.Versioned); err != nil {
 		return fmt.Errorf("unable to remove diff objects: %w", err)
 	}
 
@@ -180,11 +179,11 @@ func (r *DiffCtrl) HandleDiffEnsureObjectsRemoved(ctx context.Context, t *asynq.
 	}
 
 	diffID := r.diffIDFromMigrateLocations(payload.Locations)
-	fromLocation := entity.NewDiffLocation(payload.Locations[payload.SourceIndex].Storage, payload.Locations[payload.SourceIndex].Bucket)
-	toLocation := entity.NewDiffLocation(payload.Locations[payload.RemoveIndex].Storage, payload.Locations[payload.RemoveIndex].Bucket)
+	fromLocation := entity.DiffLocation(payload.Locations[payload.SourceIndex])
+	toLocation := entity.DiffLocation(payload.Locations[payload.RemoveIndex])
 	bucketReplID := entity.NewBucketReplicationPolicy(payload.User, fromLocation.Storage, fromLocation.Bucket, toLocation.Storage, toLocation.Bucket)
 	universalReplID := entity.UniversalFromBucketReplication(bucketReplID)
-	diffFixID := entity.NewDiffFixID(diffID, toLocation.Storage)
+	diffFixID := entity.NewDiffFixID(diffID, toLocation)
 
 	// diff fix queue is not generation-checked, so generation is 0
 	payloadMaker := func(object string, isDir bool) (any, error) {
@@ -230,7 +229,7 @@ func (r *DiffCtrl) HandleDiffEnsureObjectsRemoved(ctx context.Context, t *asynq.
 		}
 	}
 
-	if err := r.diffSvc.EnsureObjectsDeleted(ctx, diffFixID, toLocation, payload.User, payload.Versioned, payloadMaker); err != nil {
+	if err := r.diffSvc.EnsureObjectsDeleted(ctx, diffFixID, payload.User, payload.Versioned, payloadMaker); err != nil {
 		return fmt.Errorf("unable to ensure that objects are deleted: %w", err)
 	}
 
@@ -723,7 +722,7 @@ type diffObjectPresence struct {
 	currentReported bool
 }
 
-func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.DiffFixID, source string, versioned bool) error {
+func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.DiffFixID, source entity.DiffLocation, versioned bool) error {
 	tokens, err := store.DiffIDToTokensConverter(diffFixID.DiffID)
 	if err != nil {
 		return fmt.Errorf("unable to make tokens out of diff id: %w", err)
@@ -761,7 +760,7 @@ func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.Diff
 			}
 			entrySet, _ := opResults[idx].Get()
 			for _, entry := range entrySet {
-				switch entry.Location.Storage {
+				switch entry.Location {
 				case source:
 					isHit = true
 					present.inSource = true
@@ -835,7 +834,7 @@ func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.Diff
 }
 
 // TODO add option to move conflicting objects rather than removing them?
-func (r *DiffSvc) RemoveDiffObjects(ctx context.Context, id entity.DiffFixID, location entity.DiffLocation, user string, versioned bool) error {
+func (r *DiffSvc) RemoveDiffObjects(ctx context.Context, id entity.DiffFixID, user string, versioned bool) error {
 	objectNames, err := r.fixRemoveSetStore.Get(ctx, id)
 	if err != nil {
 		return fmt.Errorf("unable to get objects to remove: %w", err)
@@ -845,6 +844,7 @@ func (r *DiffSvc) RemoveDiffObjects(ctx context.Context, id entity.DiffFixID, lo
 		return nil
 	}
 
+	location := id.Destination
 	client, err := r.clients.AsCommon(ctx, location.Storage, user)
 	if err != nil {
 		return fmt.Errorf("unable to obtain client: %w", err)
@@ -887,13 +887,15 @@ func (r *DiffSvc) RemoveDiffObjects(ctx context.Context, id entity.DiffFixID, lo
 	return nil
 }
 
-func (r *DiffSvc) EnsureObjectsDeleted(ctx context.Context, id entity.DiffFixID, location entity.DiffLocation, user string, versioned bool, makePayload func(object string, isDir bool) (any, error)) error {
+func (r *DiffSvc) EnsureObjectsDeleted(ctx context.Context, id entity.DiffFixID, user string, versioned bool, makePayload func(object string, isDir bool) (any, error)) error {
 	objectsToRemove, err := r.fixRemoveSetStore.Get(ctx, id)
 	if err != nil {
 		return fmt.Errorf("unable to get objects to remove: %w", err)
 	}
 
 	zerolog.Ctx(ctx).Info().Int("count", len(objectsToRemove)).Msg("EnsureObjectsDeleted: checking objects to remove")
+
+	location := id.Destination
 	client, err := r.clients.AsCommon(ctx, location.Storage, user)
 	if err != nil {
 		return fmt.Errorf("unable to obtain client: %w", err)

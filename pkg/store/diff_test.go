@@ -8,6 +8,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/test/env"
 	"github.com/clyso/chorus/test/gen"
@@ -31,6 +32,7 @@ const (
 	diffDestinationBucket = "dst-cb-test"
 	diffSharedBucket      = "restart1"
 	diffPhotoObject       = "photo.jpg"
+	diffNotesObject       = "notes.txt"
 	diffObjectETag        = "900150983cd24fb0d6963f7d28e17f72"
 )
 
@@ -226,6 +228,133 @@ func (s *diffStoreSuite) TestDiffObjectIDDistinguishesBucketsOnSameStorage() {
 	dst, err := DiffObjectIDToTokensConverter(entity.NewDiffObjectID(diffID, diffMainStorage, diffDestinationBucket, ""))
 	r.NoError(err)
 	r.NotEqual(src, dst, "locations on the same storage must not share a listing cursor")
+}
+
+func (s *diffStoreSuite) TestDiffFixSetsDistinguishBucketsOnSameStorage() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	source := entity.NewDiffLocation(diffMainStorage, diffSourceBucket)
+	backup := entity.NewDiffLocation(diffSecondaryStorage, diffDestinationBucket)
+	mirror := entity.NewDiffLocation(diffSecondaryStorage, diffSharedBucket)
+	report := entity.NewDiffID(source, backup, mirror)
+
+	backupFix := entity.NewDiffFixID(report, backup)
+	mirrorFix := entity.NewDiffFixID(report, mirror)
+	copies := NewDiffFixCopySetStore(s.client)
+	removals := NewDiffFixRemoveSetStore(s.client)
+
+	t.Log("planning different copies and removals for two destinations on one storage")
+	photo := entity.NewDiffFixCopyObject(diffPhotoObject, false)
+	notes := entity.NewDiffFixCopyObject(diffNotesObject, false)
+
+	_, err := copies.Add(ctx, backupFix, photo)
+	r.NoError(err)
+	_, err = copies.Add(ctx, mirrorFix, notes)
+	r.NoError(err)
+
+	_, err = removals.Add(ctx, backupFix, diffNotesObject)
+	r.NoError(err)
+	_, err = removals.Add(ctx, mirrorFix, diffPhotoObject)
+	r.NoError(err)
+
+	t.Log("retrying the backup plan and checking its members")
+	added, err := copies.Add(ctx, backupFix, photo)
+	r.NoError(err)
+	r.Zero(added)
+	added, err = removals.Add(ctx, backupFix, diffNotesObject)
+	r.NoError(err)
+	r.Zero(added)
+
+	toCopy, err := copies.Get(ctx, backupFix)
+	r.NoError(err)
+	r.Equal([]entity.DiffFixCopyObject{photo}, toCopy)
+	toRemove, err := removals.Get(ctx, backupFix)
+	r.NoError(err)
+	r.Equal([]string{diffNotesObject}, toRemove)
+
+	t.Log("dropping the backup sets and checking the mirror plan is intact")
+	dropped, err := copies.Drop(ctx, backupFix)
+	r.NoError(err)
+	r.Equal(uint64(1), dropped)
+	dropped, err = removals.Drop(ctx, backupFix)
+	r.NoError(err)
+	r.Equal(uint64(1), dropped)
+
+	toCopy, err = copies.Get(ctx, mirrorFix)
+	r.NoError(err)
+	r.Equal([]entity.DiffFixCopyObject{notes}, toCopy)
+	toRemove, err = removals.Get(ctx, mirrorFix)
+	r.NoError(err)
+	r.Equal([]string{diffPhotoObject}, toRemove)
+}
+
+func (s *diffStoreSuite) TestDiffFixKeyEncoding() {
+	r := s.Require()
+	source := entity.NewDiffLocation(diffMainStorage, diffSourceBucket)
+	target := entity.NewDiffLocation("main:archive", "photos:current")
+	report := entity.NewDiffID(source, target)
+	token, err := DiffIDToStringConverter(report)
+	r.NoError(err)
+
+	fix := entity.NewDiffFixID(report, target)
+	tokens, err := DiffFixIDToTokensConverter(fix)
+	r.NoError(err)
+	r.Equal([]string{
+		token,
+		target.Storage,
+		target.Bucket,
+	}, tokens)
+
+	copies := NewDiffFixCopySetStore(s.client)
+	copyKey, err := copies.MakeKey(fix)
+	r.NoError(err)
+	r.Equal("cc:fixcopyset:"+url.QueryEscape(token)+":main%3Aarchive:photos%3Acurrent", copyKey)
+	restored, err := copies.RestoreID(copyKey)
+	r.NoError(err)
+	r.Equal(fix, restored)
+
+	removals := NewDiffFixRemoveSetStore(s.client)
+	removeKey, err := removals.MakeKey(fix)
+	r.NoError(err)
+	r.Equal("cc:fixremoveset:"+url.QueryEscape(token)+":main%3Aarchive:photos%3Acurrent", removeKey)
+	restored, err = removals.RestoreID(removeKey)
+	r.NoError(err)
+	r.Equal(fix, restored)
+
+	_, err = removals.RestoreID(removeKey + ":extra")
+	r.ErrorIs(err, dom.ErrInternal)
+}
+
+func (s *diffStoreSuite) TestDiffFixIgnoresStorageOnlyKey() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	backup := entity.NewDiffLocation("1", "backup")
+	mirror := entity.NewDiffLocation("east", "mirror")
+	source := entity.NewDiffLocation(diffMainStorage, diffSourceBucket)
+	report := entity.NewDiffID(source, backup, mirror)
+	token, err := DiffIDToStringConverter(report)
+	r.NoError(err)
+
+	t.Log("seeding a storage-only removal set whose suffix matches the mirror's index")
+	removals := NewDiffFixRemoveSetStore(s.client)
+	legacyKey := removals.RedisCommonStore.MakeKey(token, backup.Storage)
+	r.NoError(s.client.SAdd(ctx, legacyKey, diffPhotoObject).Err())
+
+	for _, target := range []entity.DiffLocation{
+		backup,
+		mirror,
+	} {
+		members, err := removals.Get(ctx, entity.NewDiffFixID(report, target))
+		r.NoError(err)
+		r.Empty(members, "removals for %s/%s", target.Storage, target.Bucket)
+	}
+
+	_, err = removals.RestoreID(legacyKey)
+	r.ErrorIs(err, dom.ErrInternal)
 }
 
 func (s *diffStoreSuite) TestDiffLocationKeysWithColons() {
