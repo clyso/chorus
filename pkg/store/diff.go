@@ -22,6 +22,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 )
 
@@ -260,14 +261,16 @@ func (r *DiffSetStore) Add(ctx context.Context, id entity.DiffSetID, entry entit
 }
 
 func TokensToDiffFixIDConverter(tokens []string) (entity.DiffFixID, error) {
+	if len(tokens) != 3 {
+		return entity.DiffFixID{}, fmt.Errorf("%w: expected 3 diff fix ID fields, got %d", dom.ErrInternal, len(tokens))
+	}
+
 	diffID, err := TokensToDiffIDConverter(tokens[:1])
 	if err != nil {
 		return entity.DiffFixID{}, fmt.Errorf("unable to parse diff id: %w", err)
 	}
-	return entity.DiffFixID{
-		DiffID:      diffID,
-		Destination: tokens[1],
-	}, nil
+
+	return entity.NewDiffFixID(diffID, entity.NewDiffLocation(tokens[1], tokens[2])), nil
 }
 
 func DiffFixIDToTokensConverter(id entity.DiffFixID) ([]string, error) {
@@ -275,7 +278,12 @@ func DiffFixIDToTokensConverter(id entity.DiffFixID) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("unable to get diff id tokens: %w", err)
 	}
-	return []string{tokens[0], id.Destination}, nil
+
+	return []string{
+		tokens[0],
+		id.Destination.Storage,
+		id.Destination.Bucket,
+	}, nil
 }
 
 func DiffFixCopyObjectToStringConverter(value entity.DiffFixCopyObject) (string, error) {

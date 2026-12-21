@@ -103,7 +103,11 @@ const (
 	sourceOnlyContents     = "a"
 	notesKey               = "notes.txt"
 	notesContents          = "needed on each target"
+	sharedKey              = "same"
+	sharedContents         = "agrees"
 	photoKey               = "photo.jpg"
+	backupContents         = "only in backup"
+	mirrorContents         = "written after the check"
 	olderContents          = "old"
 	currentContents        = "current"
 	colonObjectKey         = "sample:1"
@@ -796,6 +800,19 @@ func (s *diffSuite) reportEntries(locations []*pb.MigrateLocation, pageSize uint
 		}
 		request.Cursor = page.Cursor
 	}
+}
+
+func (s *diffSuite) requireOnlyDifference(locations []*pb.MigrateLocation, key string, want *pb.MigrateLocation) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+
+	entries := s.reportEntries(locations, smallReportPageSize)
+	r.Len(entries, 1)
+	r.Equal(key, entries[0].Object)
+	r.Len(entries[0].StorageEntries, 1)
+	r.Equal(want.Storage, entries[0].StorageEntries[0].Storage)
+	r.Equal(want.Bucket, entries[0].StorageEntries[0].Bucket)
 }
 
 func (s *diffSuite) waitForObject(key string, want bool, buckets ...string) {
@@ -1635,6 +1652,90 @@ func (s *diffSuite) TestRepairMultipleDestinations() {
 	r.True(s.recheck(locations).Consistent)
 }
 
+func (s *diffSuite) TestRepairBucketsOnSameStorage() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.testLocations()
+	source := locations[0]
+	target := locations[1]
+	target.Storage = source.Storage
+	s.purgeOnCleanup(locations)
+
+	t.Log("writing identical data to both buckets and an extra object to the destination")
+	for _, location := range locations {
+		r.NoError(s.storeClient.CreateBucket(ctx, location.Bucket))
+		contents := strings.NewReader(sharedContents)
+		r.NoError(s.storeClient.PutObject(ctx, location.Bucket, sharedKey, contents, uint64(contents.Len())))
+	}
+	s.waitForObject(sharedKey, true, source.Bucket, target.Bucket)
+
+	notes := strings.NewReader(notesContents)
+	r.NoError(s.storeClient.PutObject(ctx, target.Bucket, notesKey, notes, uint64(notes.Len())))
+	s.waitForObject(notesKey, true, target.Bucket)
+
+	t.Log("checking the report names only the destination bucket")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.Versioned)
+	s.requireOnlyDifference(locations, notesKey, target)
+
+	t.Log("removing the extra object and preserving both copies of the shared object")
+	s.fixFromSource(locations)
+	s.waitForObject(notesKey, false, source.Bucket, target.Bucket)
+	s.requireObjectContents(source.Bucket, sharedKey, sharedContents)
+	s.requireObjectContents(target.Bucket, sharedKey, sharedContents)
+	r.True(s.recheck(locations).Consistent)
+}
+
+func (s *diffSuite) TestRepairDestinationsOnSameStorage() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.testLocations()
+	source := locations[0]
+	source.Storage = CStorage3Key
+
+	backup := locations[1]
+	mirror := &pb.MigrateLocation{
+		Storage: backup.Storage,
+		Bucket:  backup.Bucket + neighborBucketSuffix,
+	}
+	locations = append(locations, mirror)
+	s.purgeOnCleanup(locations)
+
+	t.Log("saving a comparison with an extra object only in the backup bucket")
+	for _, location := range locations {
+		r.NoError(s.storeClient.CreateBucket(ctx, location.Bucket))
+	}
+
+	photo := strings.NewReader(backupContents)
+	r.NoError(s.storeClient.PutObject(ctx, backup.Bucket, photoKey, photo, uint64(photo.Len())))
+	s.waitForObject(photoKey, true, backup.Bucket)
+	s.waitForObject(photoKey, false, source.Bucket, mirror.Bucket)
+
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.False(check.Consistent)
+	r.False(check.Versioned)
+	s.requireOnlyDifference(locations, photoKey, backup)
+
+	t.Log("writing a different object with the same name to the mirror after the check")
+	newPhoto := strings.NewReader(mirrorContents)
+	r.NoError(s.storeClient.PutObject(ctx, mirror.Bucket, photoKey, newPhoto, uint64(newPhoto.Len())))
+	s.waitForObject(photoKey, true, mirror.Bucket)
+
+	t.Log("repairing the saved difference without deleting the mirror object")
+	s.fixFromSource(locations)
+	s.waitForObject(photoKey, false, source.Bucket, backup.Bucket)
+	s.requireObjectContents(mirror.Bucket, photoKey, mirrorContents)
+
+	t.Log("checking that only the mirror now differs from the source")
+	r.False(s.recheck(locations).Consistent)
+	s.requireOnlyDifference(locations, photoKey, mirror)
+}
+
 func (s *diffSuite) TestRepairObjectWithColon() {
 	t := s.T()
 	r := s.Require()
@@ -1877,13 +1978,18 @@ func (s *diffSuite) TestVersionedPurgeLargeReport() {
 	// Historical listing cursors omit the bucket field.
 	legacyCursor := cursors.RedisCommonStore.MakeKey(tokens[0], source.Storage, cursor.Prefix)
 	r.NoError(configDB.Set(ctx, legacyCursor, purgeCursor, 0).Err())
-	fix := entity.NewDiffFixID(id, target.Storage)
+
+	fix := entity.NewDiffFixID(id, target)
 	copies := store.NewDiffFixCopySetStore(configDB)
 	_, err = copies.Add(ctx, fix, entity.NewDiffFixCopyObject("copy", false))
 	r.NoError(err)
+
 	removes := store.NewDiffFixRemoveSetStore(configDB)
 	_, err = removes.Add(ctx, fix, "remove")
 	r.NoError(err)
+
+	legacyRemovals := removes.RedisCommonStore.MakeKey(tokens[0], target.Storage)
+	r.NoError(configDB.SAdd(ctx, legacyRemovals, notesKey).Err())
 
 	neighbor := entity.NewDiffID(source, entity.NewDiffLocation(target.Storage, source.Bucket))
 	neighborObject := entity.NewVersionedNameDiffSetID(neighbor, "purge:"+tokens[0]+":object", 0)
@@ -1911,12 +2017,17 @@ func (s *diffSuite) TestVersionedPurgeLargeReport() {
 	exists, err := configDB.Exists(ctx, legacyCursor).Result()
 	r.NoError(err)
 	r.Zero(exists)
+
 	copyEntries, err := copies.Get(ctx, fix)
 	r.NoError(err)
 	r.Empty(copyEntries)
 	removals, err := removes.Get(ctx, fix)
 	r.NoError(err)
 	r.Empty(removals)
+	exists, err = configDB.Exists(ctx, legacyRemovals).Result()
+	r.NoError(err)
+	r.Zero(exists)
+
 	neighborEntries, err := sets.Get(ctx, neighborObject)
 	r.NoError(err)
 	r.Equal([]entity.DiffSetEntry{entry}, neighborEntries)
