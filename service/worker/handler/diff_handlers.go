@@ -692,6 +692,13 @@ func (r *DiffSvc) FixDiff(ctx context.Context, id entity.DiffID, source entity.D
 	return nil
 }
 
+type diffObjectPresence struct {
+	inSource        bool
+	inDest          bool
+	isDir           bool
+	currentReported bool
+}
+
 func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.DiffFixID, source string, versioned bool) error {
 	tokens, err := store.DiffIDToTokensConverter(diffFixID.DiffID)
 	if err != nil {
@@ -700,12 +707,7 @@ func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.Diff
 
 	destination := diffFixID.Destination
 	// TODO use redis map to persist presence?
-	type presence struct {
-		inSource bool
-		inDest   bool
-		isDir    bool
-	}
-	objectPresence := map[string]*presence{}
+	objectPresence := map[string]*diffObjectPresence{}
 	pager := store.NewPager(0, 1000)
 	for {
 		idPage, err := r.setStore.GetIDs(ctx, pager, tokens...)
@@ -731,7 +733,7 @@ func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.Diff
 			present := objectPresence[id.Object]
 			if present == nil {
 				isNew = true
-				present = &presence{}
+				present = &diffObjectPresence{}
 			}
 			entrySet, _ := opResults[idx].Get()
 			for _, entry := range entrySet {
@@ -744,6 +746,10 @@ func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.Diff
 					isHit = true
 					present.inDest = true
 				}
+			}
+
+			if isHit && id.VersionIndex == 0 {
+				present.currentReported = true
 			}
 			if isNew && isHit {
 				objectPresence[id.Object] = present
@@ -764,6 +770,12 @@ func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.Diff
 	copyObjectSet := []entity.DiffFixCopyObject{}
 	removeObjectSet := []string{}
 	for object, present := range objectPresence {
+		// Matching versions are omitted from the report. If only older versions
+		// differ, the current version must be copied back after removal.
+		if versioned && present.inDest && !present.currentReported {
+			present.inSource = true
+		}
+
 		switch {
 		case present.inSource && !present.inDest:
 			// Only in source - copy
