@@ -61,15 +61,24 @@ func NewProxyClient(client redis.UniversalClient) Proxy {
 }
 
 func (c *ProxyClient) GetCredentials(ctx context.Context) (*pb.GetProxyCredentialsResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second*5)
+	defer cancel()
 	replyChanName := xid.New().String()
 	ps := c.client.Subscribe(ctx, replyChanName)
 	defer func() {
 		_ = ps.Close()
 		_ = ps.Unsubscribe(context.Background(), replyChanName)
 	}()
+	// Subscribe does not wait for Redis to confirm the subscription,
+	// and a reply published before the confirmation is lost.
+	subMsg, err := ps.Receive(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("unable to subscribe to reply channel: %w", err)
+	}
+	if _, ok := subMsg.(*redis.Subscription); !ok {
+		return nil, fmt.Errorf("%w: unexpected reply to subscribe: %T", dom.ErrInternal, subMsg)
+	}
 	resCh := make(chan any, 1)
-	ctx, cancel := context.WithTimeout(ctx, time.Second*5)
-	defer cancel()
 	go func() {
 		defer close(resCh)
 		select {
