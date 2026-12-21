@@ -103,6 +103,9 @@ const (
 	sourceOnlyContents     = "a"
 	notesKey               = "notes.txt"
 	notesContents          = "needed on each target"
+	photoKey               = "photo.jpg"
+	olderContents          = "old"
+	currentContents        = "current"
 	colonObjectKey         = "sample:1"
 	neighborBucketSuffix   = "-neighbor"
 	missingSettingsReason  = "diff settings are missing"
@@ -796,6 +799,23 @@ func (s *diffSuite) waitForObject(key string, want bool, buckets ...string) {
 	}, diffWait, diffPoll)
 }
 
+func (s *diffSuite) requireObjectContents(bucket, key, want string) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	body, err := s.storeClient.GetObject(ctx, bucket, key)
+	r.NoError(err, "getting %s/%s", bucket, key)
+	if closer, ok := body.(io.Closer); ok {
+		defer func() { r.NoError(closer.Close()) }()
+	}
+
+	data, err := io.ReadAll(body)
+	r.NoError(err, "reading %s/%s", bucket, key)
+	r.Equal(want, string(data), "contents of %s/%s", bucket, key)
+}
+
 func (s *diffSuite) waitForSizes(locations []*pb.MigrateLocation, key string, sourceSize, targetSize uint64) [2]*objstore.CommonObjectInfo {
 	t := s.T()
 	t.Helper()
@@ -859,6 +879,20 @@ func (s *diffSuite) checkDifferentETags(locations []*pb.MigrateLocation, key str
 		})
 	}
 	r.ElementsMatch(expected, actual)
+}
+
+func (s *diffSuite) objectVersionIDs(bucket, key string) []string {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	var ids []string
+	for info, err := range s.storeClient.ObjectVersions(ctx, bucket, key) {
+		r.NoError(err, "listing versions of %s/%s", bucket, key)
+		ids = append(ids, info.VersionID)
+	}
+	return ids
 }
 
 func (s *diffSuite) removeVersion(bucket, key string, versionIndex int) {
@@ -2185,6 +2219,74 @@ func (s *diffSuite) TestVersionedDifferentETags() {
 	r.False(check.IgnoreEtags)
 	r.False(check.IgnoreSizes)
 	r.True(check.Versioned)
+}
+
+func (s *diffSuite) TestVersionedExtraDestinationVersion() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	s.requireVersionDeletion()
+	if s.backend == CSwiftTestStorageBackend {
+		t.Skip("versioned Swift repair is unsupported")
+	}
+
+	locations := s.testLocations()
+	source := locations[0].Bucket
+	target := locations[1].Bucket
+	s.purgeOnCleanup(locations)
+
+	for _, location := range locations {
+		r.NoError(s.storeClient.CreateBucket(ctx, location.Bucket))
+		r.NoError(s.storeClient.EnableBucketVersioning(ctx, location.Bucket))
+	}
+
+	t.Log("writing two versions of both destination objects and only the current photo to the source")
+	for _, key := range []string{
+		photoKey,
+		notesKey,
+	} {
+		older := strings.NewReader(olderContents)
+		r.NoError(s.storeClient.PutObject(ctx, target, key, older, uint64(older.Len())))
+		current := strings.NewReader(currentContents)
+		r.NoError(s.storeClient.PutObject(ctx, target, key, current, uint64(current.Len())))
+	}
+
+	current := strings.NewReader(currentContents)
+	r.NoError(s.storeClient.PutObject(ctx, source, photoKey, current, uint64(current.Len())))
+
+	sourceVersions := s.objectVersionIDs(source, photoKey)
+	r.Len(sourceVersions, 1)
+
+	t.Log("checking the report omits the matching current photo but includes both versions of the notes")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.True(check.Versioned)
+	r.False(check.Consistent)
+
+	indexes := make(map[string][]uint64)
+	for _, entry := range s.reportEntries(locations, smallReportPageSize) {
+		r.Len(entry.StorageEntries, 1)
+		r.Equal(locations[1].Storage, entry.StorageEntries[0].Storage)
+		r.Equal(target, entry.StorageEntries[0].Bucket)
+		indexes[entry.Object] = append(indexes[entry.Object], entry.VersionIdx)
+	}
+	r.Len(indexes, 2)
+	r.Equal([]uint64{1}, indexes[photoKey])
+	r.ElementsMatch([]uint64{
+		0,
+		1,
+	}, indexes[notesKey])
+
+	t.Log("repairing the photo history and removing the destination-only notes")
+	s.fixFromSource(locations)
+
+	s.requireObjectContents(source, photoKey, currentContents)
+	s.requireObjectContents(target, photoKey, currentContents)
+	r.Equal(sourceVersions, s.objectVersionIDs(source, photoKey))
+	r.Len(s.objectVersionIDs(target, photoKey), 1)
+	r.Empty(s.objectVersionIDs(target, notesKey))
+
+	r.True(s.recheck(locations).Consistent)
 }
 
 func (s *diffSuite) TestVersionedDifferentVersionCounts() {
