@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"strings"
 
 	"github.com/hibiken/asynq"
@@ -304,7 +305,15 @@ func (r *DiffSvc) ProduceObjectTasks(ctx context.Context, diffID entity.DiffID, 
 		return fmt.Errorf("unable to obtain client: %w", err)
 	}
 
-	objects := client.ListObjects(ctx, location.Bucket, objstore.WithPrefix(prefix), objstore.WithAfter(lastObject))
+	withPrefix := objstore.WithPrefix(prefix)
+	after := objstore.WithAfter(lastObject)
+	var objects iter.Seq2[objstore.CommonObjectInfo, error]
+	if settings.Versioned {
+		objects = client.ListObjects(ctx, location.Bucket, withPrefix, after, objstore.WithVersions())
+	} else {
+		objects = client.ListObjects(ctx, location.Bucket, withPrefix, after)
+	}
+
 	for object, err := range objects {
 		if err != nil {
 			if errors.Is(err, objstore.ErrBucketDoesntExist) {
@@ -317,11 +326,15 @@ func (r *DiffSvc) ProduceObjectTasks(ctx context.Context, diffID entity.DiffID, 
 		isDir := object.Size == 0 && object.VersionID == "" && strings.HasSuffix(object.Key, "/")
 
 		if settings.Versioned && !isDir {
+			// Version listings group rows by key, including keys without a current version.
+			if object.Key == lastObject {
+				continue
+			}
 			listVersionsTask := makePayload(object.Key)
 			if err := r.queueSvc.EnqueueTask(ctx, listVersionsTask); err != nil {
 				return fmt.Errorf("unable to enqueue diff list task: %w", err)
 			}
-
+			lastObject = object.Key
 			continue
 		}
 
@@ -361,18 +374,26 @@ func (r *DiffSvc) AccountObjectVersions(ctx context.Context, diffID entity.DiffI
 		return fmt.Errorf("unable to obtain client: %w", err)
 	}
 
-	versionIdx := uint64(0)
+	var olderVersions uint64
 	objects := client.ObjectVersions(ctx, location.Bucket, object)
 	for object, err := range objects {
 		if err != nil {
 			return fmt.Errorf("unable to list object versions: %w", err)
 		}
 
+		// Reserve index zero for the current version. Swift can retain history without one.
+		var versionIdx uint64
+		if !object.IsLatest {
+			olderVersions++
+			versionIdx = olderVersions
+		}
+
 		var id entity.DiffSetID
 		switch {
 		case ignoreSizes:
 			id = entity.NewVersionedNameDiffSetID(diffID, object.Key, versionIdx)
-		case ignoreEtags:
+		case ignoreEtags || object.IsDeleteMarker:
+			// Swift gives delete markers the same ETag as empty objects.
 			id = entity.NewVersionedSizeDiffSetID(diffID, object.Key, versionIdx, object.Size)
 		default:
 			id = entity.NewVersionedEtagDiffSetID(diffID, object.Key, versionIdx, object.Size, object.Etag)
@@ -382,7 +403,6 @@ func (r *DiffSvc) AccountObjectVersions(ctx context.Context, diffID entity.DiffI
 		if err := r.setStore.Add(ctx, id, entry, uint8(locationCount)); err != nil {
 			return fmt.Errorf("unable to add to check set: %w", err)
 		}
-		versionIdx++
 	}
 
 	return nil

@@ -156,6 +156,7 @@ func (s *swiftCommonClient) ListObjects(ctx context.Context, bucket string, opts
 					VersionID:      object.VersionID,
 					Etag:           object.Hash,
 					Size:           uint64(object.Bytes),
+					IsLatest:       object.IsLatest,
 					IsDeleteMarker: object.ContentType == swiftDeleteMarkerContentType,
 				}
 				if !yield(objectInfo, nil) {

@@ -53,6 +53,7 @@ type CommonObjectInfo struct {
 	VersionID      string
 	Etag           string
 	Size           uint64
+	IsLatest       bool
 	IsDeleteMarker bool
 }
 
