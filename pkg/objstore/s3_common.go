@@ -126,6 +126,7 @@ func (s *s3CommonClient) ListObjects(ctx context.Context, bucket string, opts ..
 				LastModified:   object.LastModified,
 				Etag:           object.ETag,
 				Size:           uint64(object.Size),
+				IsLatest:       object.IsLatest,
 				IsDeleteMarker: object.IsDeleteMarker,
 			}
 			if !yield(info, nil) {

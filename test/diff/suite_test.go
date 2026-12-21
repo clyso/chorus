@@ -675,6 +675,21 @@ func (s *diffSuite) testLocations() []*pb.MigrateLocation {
 	}
 }
 
+func (s *diffSuite) createEmptyVersionedBuckets() []*pb.MigrateLocation {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	locations := s.testLocations()
+	s.purgeOnCleanup(locations)
+	for _, location := range locations {
+		r.NoError(s.storeClient.CreateBucket(ctx, location.Bucket))
+		r.NoError(s.storeClient.EnableBucketVersioning(ctx, location.Bucket))
+	}
+	return locations
+}
+
 func (s *diffSuite) createBuckets(versioned bool) []*pb.MigrateLocation {
 	t := s.T()
 	t.Helper()
@@ -800,12 +815,17 @@ func (s *diffSuite) waitForObject(key string, want bool, buckets ...string) {
 }
 
 func (s *diffSuite) requireObjectContents(bucket, key, want string) {
+	s.T().Helper()
+	s.requireVersionContents(bucket, key, "", want)
+}
+
+func (s *diffSuite) requireVersionContents(bucket, key, versionID, want string) {
 	t := s.T()
 	t.Helper()
 	r := s.Require()
 	ctx := t.Context()
 
-	body, err := s.storeClient.GetObject(ctx, bucket, key)
+	body, err := s.storeClient.GetObject(ctx, bucket, key, objstore.WithVersionID(versionID))
 	r.NoError(err, "getting %s/%s", bucket, key)
 	if closer, ok := body.(io.Closer); ok {
 		defer func() { r.NoError(closer.Close()) }()
@@ -893,6 +913,57 @@ func (s *diffSuite) objectVersionIDs(bucket, key string) []string {
 		ids = append(ids, info.VersionID)
 	}
 	return ids
+}
+
+func (s *diffSuite) requireMissingVersionReport(locations []*pb.MigrateLocation, objects ...*gen.GeneratedObject) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+
+	reported := make(map[string][]entity.DiffSetEntry)
+	for _, entry := range s.reportEntries(locations, largeReportPageSize) {
+		r.Len(entry.StorageEntries, 1)
+		member := entry.StorageEntries[0]
+		location := entity.NewDiffLocation(member.Storage, member.Bucket)
+		reported[entry.Object] = append(reported[entry.Object], entity.NewVersionedDiffSetEntry(location, member.VersionId))
+	}
+	r.Len(reported, len(objects))
+
+	source := entity.NewDiffLocation(locations[0].Storage, locations[0].Bucket)
+	target := entity.NewDiffLocation(locations[1].Storage, locations[1].Bucket)
+	for _, object := range objects {
+		key := object.GetFullPath()
+		leaf := object.GetNodeType() == gen.CLeafTreeNodeType
+		sourceCount := int(object.GetVersionCount())
+		if s.backend == CSwiftTestStorageBackend {
+			sourceCount *= 2
+		}
+
+		sourceIDs := s.objectVersionIDs(source.Bucket, key)
+		r.Len(sourceIDs, sourceCount, "source versions of %s", key)
+		targetIDs := s.objectVersionIDs(target.Bucket, key)
+		if !leaf && len(sourceIDs) > 1 {
+			// The empty directory versions between the delete marker and the oldest version still match.
+			r.Len(targetIDs, len(sourceIDs)+1, "destination versions of %s", key)
+			sourceIDs = sourceIDs[:1]
+			targetIDs = []string{
+				targetIDs[0],
+				targetIDs[len(targetIDs)-1],
+			}
+		}
+
+		expected := make([]entity.DiffSetEntry, 0, len(sourceIDs)+len(targetIDs))
+		for _, id := range sourceIDs {
+			if leaf {
+				r.NotEmpty(id, "source version of %s", key)
+			}
+			expected = append(expected, entity.NewVersionedDiffSetEntry(source, id))
+		}
+		for _, id := range targetIDs {
+			expected = append(expected, entity.NewVersionedDiffSetEntry(target, id))
+		}
+		r.ElementsMatch(expected, reported[key], "reported versions of %s", key)
+	}
 }
 
 func (s *diffSuite) removeVersion(bucket, key string, versionIndex int) {
@@ -2004,6 +2075,193 @@ func (s *diffSuite) TestVersionedCompareLatestOnly() {
 	r.Error(err)
 }
 
+func (s *diffSuite) TestVersionedDeleteMarker() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	s.requireVersionDeletion()
+
+	locations := s.createEmptyVersionedBuckets()
+	source := locations[0].Bucket
+	target := locations[1].Bucket
+
+	t.Log("hiding the source photo behind a delete marker")
+	photo := strings.NewReader(currentContents)
+	r.NoError(s.storeClient.PutObject(ctx, source, photoKey, photo, uint64(photo.Len())))
+	r.NoError(s.storeClient.RemoveObject(ctx, source, photoKey))
+	s.waitForObject(photoKey, false, source, target)
+
+	sourceVersions := s.requireDeletedPhoto(source)
+
+	t.Log("checking the latest versions agree when both current objects are missing")
+	latest := s.startCheck(locations, &pb.StartDiffCheckRequest{CheckOnlyLastVersions: true})
+	r.False(latest.Versioned)
+	r.True(latest.Consistent)
+	_, err := s.diffClient.DeleteReport(ctx, &pb.DiffCheckRequest{Locations: locations})
+	r.NoError(err)
+
+	t.Log("checking the full report includes both source versions even though neither bucket has a visible photo")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.True(check.Versioned)
+	r.False(check.Consistent)
+
+	entries := s.reportEntries(locations, smallReportPageSize)
+	r.Len(entries, len(sourceVersions))
+	reported := make([]string, len(sourceVersions))
+	for _, entry := range entries {
+		r.Equal(photoKey, entry.Object)
+		r.Len(entry.StorageEntries, 1)
+		r.Equal(locations[0].Storage, entry.StorageEntries[0].Storage)
+		r.Equal(source, entry.StorageEntries[0].Bucket)
+		r.Less(entry.VersionIdx, uint64(len(sourceVersions)))
+		if entry.VersionIdx == 0 {
+			r.Empty(entry.Etag, "the report omits the delete marker's ETag")
+		}
+		reported[entry.VersionIdx] = entry.StorageEntries[0].VersionId
+	}
+	r.Equal(sourceVersions, reported)
+
+	t.Log("putting the same photo in the destination")
+	backup := strings.NewReader(currentContents)
+	r.NoError(s.storeClient.PutObject(ctx, target, photoKey, backup, uint64(backup.Len())))
+	s.waitForObject(photoKey, true, target)
+
+	if s.backend == CSwiftTestStorageBackend {
+		t.Log("comparing a delete marker and an empty upload with the same Swift ETag")
+		r.NoError(s.storeClient.PutObject(ctx, target, photoKey, strings.NewReader(""), 0))
+		s.requireObjectContents(target, photoKey, "")
+		empty, err := s.storeClient.ObjectInfo(ctx, target, photoKey)
+		r.NoError(err)
+		r.NotEmpty(empty.Etag)
+
+		r.False(s.recheck(locations).Consistent)
+		entries := s.reportEntries(locations, smallReportPageSize)
+		r.Len(entries, 2)
+		etags := make(map[entity.DiffLocation]string)
+		for _, entry := range entries {
+			r.Zero(entry.VersionIdx)
+			r.Equal(photoKey, entry.Object)
+			r.Len(entry.StorageEntries, 1)
+			member := entry.StorageEntries[0]
+			etags[entity.NewDiffLocation(member.Storage, member.Bucket)] = entry.Etag
+		}
+		r.Equal(map[entity.DiffLocation]string{
+			entity.NewDiffLocation(locations[0].Storage, source): "",
+			entity.NewDiffLocation(locations[1].Storage, target): empty.Etag,
+		}, etags)
+		return
+	}
+
+	t.Log("repairing the visible backup from the deleted source")
+	r.False(s.recheck(locations).Consistent)
+	s.fixFromSource(locations)
+
+	t.Log("checking the destination has a delete marker and the recoverable photo")
+	s.waitForObject(photoKey, false, source, target)
+	r.Equal(sourceVersions, s.objectVersionIDs(source, photoKey))
+	s.requireDeletedPhoto(target)
+
+	r.True(s.recheck(locations).Consistent)
+}
+
+func (s *diffSuite) requireDeletedPhoto(bucket string) []string {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	var versions []objstore.CommonObjectInfo
+	for version, err := range s.storeClient.ObjectVersions(ctx, bucket, photoKey) {
+		r.NoError(err)
+		versions = append(versions, version)
+	}
+	r.Len(versions, 2)
+	r.True(versions[0].IsLatest)
+	r.True(versions[0].IsDeleteMarker)
+	if s.backend == CSwiftTestStorageBackend {
+		r.NotEmpty(versions[0].Etag, "the Swift listing includes the delete marker's ETag")
+	}
+	r.False(versions[1].IsLatest)
+	r.False(versions[1].IsDeleteMarker)
+	s.requireVersionContents(bucket, photoKey, versions[1].VersionID, currentContents)
+
+	return []string{
+		versions[0].VersionID,
+		versions[1].VersionID,
+	}
+}
+
+func (s *diffSuite) TestSwiftHistoryWithoutCurrentVersion() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	if s.backend != CSwiftTestStorageBackend {
+		t.Skip("only Swift leaves older versions without a current version after deletion by ID")
+	}
+
+	locations := s.createEmptyVersionedBuckets()
+	source := entity.NewDiffLocation(locations[0].Storage, locations[0].Bucket)
+	target := entity.NewDiffLocation(locations[1].Storage, locations[1].Bucket)
+
+	t.Log("deleting the current Swift version by ID and reading the retained photo")
+	for _, content := range []string{
+		olderContents,
+		currentContents,
+	} {
+		photo := strings.NewReader(content)
+		r.NoError(s.storeClient.PutObject(ctx, source.Bucket, photoKey, photo, uint64(photo.Len())))
+	}
+	versions := s.objectVersionIDs(source.Bucket, photoKey)
+	r.Len(versions, 2)
+	s.removeVersion(source.Bucket, photoKey, 0)
+	s.waitForObject(photoKey, false, source.Bucket, target.Bucket)
+	r.Equal(versions[1:], s.objectVersionIDs(source.Bucket, photoKey))
+	s.requireVersionContents(source.Bucket, photoKey, versions[1], olderContents)
+
+	t.Log("checking the current objects agree when neither photo is visible")
+	latest := s.startCheck(locations, &pb.StartDiffCheckRequest{CheckOnlyLastVersions: true})
+	r.False(latest.Versioned)
+	r.True(latest.Consistent)
+	_, err := s.diffClient.DeleteReport(ctx, &pb.DiffCheckRequest{Locations: locations})
+	r.NoError(err)
+
+	requireReport := func(want map[uint64]entity.DiffSetEntry) {
+		t.Helper()
+		entries := s.reportEntries(locations, smallReportPageSize)
+		r.Len(entries, len(want))
+		reported := make(map[uint64]entity.DiffSetEntry)
+		for _, entry := range entries {
+			r.Equal(photoKey, entry.Object)
+			r.Len(entry.StorageEntries, 1)
+			member := entry.StorageEntries[0]
+			location := entity.NewDiffLocation(member.Storage, member.Bucket)
+			reported[entry.VersionIdx] = entity.NewVersionedDiffSetEntry(location, member.VersionId)
+		}
+		r.Equal(want, reported)
+	}
+
+	t.Log("checking the retained photo is reported as an older version")
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.True(check.Versioned)
+	r.False(check.Consistent)
+	retained := entity.NewVersionedDiffSetEntry(source, versions[1])
+	requireReport(map[uint64]entity.DiffSetEntry{1: retained})
+
+	t.Log("comparing the retained photo with a readable copy of the same bytes")
+	photo := strings.NewReader(olderContents)
+	r.NoError(s.storeClient.PutObject(ctx, target.Bucket, photoKey, photo, uint64(photo.Len())))
+	s.requireObjectContents(target.Bucket, photoKey, olderContents)
+	targetVersions := s.objectVersionIDs(target.Bucket, photoKey)
+	r.Len(targetVersions, 1)
+	r.False(s.recheck(locations).Consistent)
+	requireReport(map[uint64]entity.DiffSetEntry{
+		0: entity.NewVersionedDiffSetEntry(target, targetVersions[0]),
+		1: retained,
+	})
+}
+
 func (s *diffSuite) TestVersionedMissingObject() {
 	t := s.T()
 	r := s.Require()
@@ -2028,22 +2286,7 @@ func (s *diffSuite) TestVersionedMissingObject() {
 	r.False(check.IgnoreSizes)
 	r.True(check.Versioned)
 
-	entries := s.reportEntries(locations, largeReportPageSize)
-
-	var expectedDiffCount int
-	if s.backend == CSwiftTestStorageBackend {
-		expectedDiffCount = int(leaf.GetVersionCount()) * 2
-	} else {
-		expectedDiffCount = int(leaf.GetVersionCount())
-	}
-	r.Len(entries, expectedDiffCount)
-
-	for _, entry := range entries {
-		r.Equal(leafPath, entry.Object)
-		r.Len(entry.StorageEntries, 1)
-		r.Equal(CStorage1Key, entry.StorageEntries[0].Storage)
-		r.NotEmpty(entry.StorageEntries[0].VersionId)
-	}
+	s.requireMissingVersionReport(locations, leaf)
 
 	if s.backend == CSwiftTestStorageBackend {
 		t.Log("verified the report, skipping repair because Swift versioned bucket migration is unsupported")
@@ -2093,24 +2336,7 @@ func (s *diffSuite) TestVersionedMissingDirectory() {
 	r.False(check.IgnoreSizes)
 	r.True(check.Versioned)
 
-	entries := s.reportEntries(locations, largeReportPageSize)
-
-	var expectedDiffCount int
-	for value := range jointSubtree.WidthFirstValueIterator().Must() {
-		if s.backend == CSwiftTestStorageBackend && value.GetNodeType() == gen.CLeafTreeNodeType {
-			expectedDiffCount += int(value.GetVersionCount()) * 2
-		} else {
-			expectedDiffCount += int(value.GetVersionCount())
-		}
-	}
-
-	r.Len(entries, expectedDiffCount)
-
-	for _, entry := range entries {
-		r.True(strings.HasPrefix(entry.Object, jointPath), "%q must have prefix %q", entry.Object, jointPath)
-		r.Len(entry.StorageEntries, 1)
-		r.Equal(CStorage1Key, entry.StorageEntries[0].Storage)
-	}
+	s.requireMissingVersionReport(locations, subtreeObjects...)
 
 	if s.backend == CSwiftTestStorageBackend {
 		t.Log("verified the report, skipping repair because Swift versioned bucket migration is unsupported")
@@ -2252,15 +2478,9 @@ func (s *diffSuite) TestVersionedExtraDestinationVersion() {
 		t.Skip("versioned Swift repair is unsupported")
 	}
 
-	locations := s.testLocations()
+	locations := s.createEmptyVersionedBuckets()
 	source := locations[0].Bucket
 	target := locations[1].Bucket
-	s.purgeOnCleanup(locations)
-
-	for _, location := range locations {
-		r.NoError(s.storeClient.CreateBucket(ctx, location.Bucket))
-		r.NoError(s.storeClient.EnableBucketVersioning(ctx, location.Bucket))
-	}
 
 	t.Log("writing two versions of both destination objects and only the current photo to the source")
 	for _, key := range []string{
@@ -2335,18 +2555,25 @@ func (s *diffSuite) TestVersionedDifferentVersionCounts() {
 
 	entries := s.reportEntries(locations, largeReportPageSize)
 
-	var expectedDiffCount int
-	if s.backend == CSwiftTestStorageBackend {
-		// deleting object version marked as latest in swift means marking whole object version set as deleted.
-		if versionIdx != 0 {
-			expectedDiffCount = (int(versionCount)*2-versionIdx)*2 - 1
-		} else {
-			expectedDiffCount = int(versionCount) * 2
-		}
-	} else {
-		expectedDiffCount = (int(versionCount)-versionIdx)*2 - 1
+	if s.backend == CSwiftTestStorageBackend && versionIdx == 0 {
+		t.Log("checking only the current source version differs when the older Swift versions match")
+		r.Len(entries, 1)
+		r.Equal(leafPath, entries[0].Object)
+		r.Zero(entries[0].VersionIdx)
+		r.Len(entries[0].StorageEntries, 1)
+		member := entries[0].StorageEntries[0]
+		r.Equal(locations[0].Storage, member.Storage)
+		r.Equal(locations[0].Bucket, member.Bucket)
+		sourceIDs := s.objectVersionIDs(locations[0].Bucket, leafPath)
+		r.NotEmpty(sourceIDs)
+		r.Equal(sourceIDs[0], member.VersionId)
+		return
 	}
-	r.Len(entries, expectedDiffCount)
+
+	if s.backend == CSwiftTestStorageBackend {
+		versionCount *= 2
+	}
+	r.Len(entries, (int(versionCount)-versionIdx)*2-1)
 
 	for _, entry := range entries {
 		r.Equal(leafPath, entry.Object)
