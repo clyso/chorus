@@ -661,6 +661,10 @@ func (r *DiffSvc) FixDiff(ctx context.Context, id entity.DiffID, source entity.D
 		return fmt.Errorf("%w: diff fix already running", dom.ErrAlreadyExists)
 	}
 
+	if storageType == dom.Swift && status.Check.Settings.Versioned {
+		return fmt.Errorf("%w: versioned Swift diff repair", dom.ErrNotImplemented)
+	}
+
 	sourceIdx := -1
 	taskLocations := make([]tasks.MigrateLocation, 0, len(id.Locations))
 	for idx, location := range id.Locations {

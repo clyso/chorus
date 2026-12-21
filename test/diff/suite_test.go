@@ -2204,7 +2204,28 @@ func (s *diffSuite) TestVersionedDifferentETags() {
 	s.checkDifferentETags(locations, objectPath, versionedBuckets)
 
 	if s.backend == CSwiftTestStorageBackend {
-		t.Log("verified the report, skipping repair because Swift versioned bucket migration is unsupported")
+		t.Log("rejecting versioned Swift repair before any work is queued")
+		source := locations[0].Bucket
+		target := locations[1].Bucket
+		sourceVersions := s.objectVersionIDs(source, objectPath)
+		targetVersions := s.objectVersionIDs(target, objectPath)
+		r.NotEmpty(sourceVersions)
+		r.NotEmpty(targetVersions)
+
+		_, err = s.diffClient.Fix(ctx, &pb.StartDiffFixRequest{
+			Locations:   locations,
+			SourceIndex: 0,
+		})
+		s.requireErrorReason(err, codes.Unimplemented, "versioned Swift")
+
+		check := s.waitForReport(locations, checkReady)
+		r.True(check.Versioned)
+		r.False(check.FixReady)
+		r.Zero(check.FixQueued)
+		r.Equal(sourceVersions, s.objectVersionIDs(source, objectPath))
+		r.Equal(targetVersions, s.objectVersionIDs(target, objectPath))
+		s.requireObjectContents(source, objectPath, etagSourceContents)
+		s.requireObjectContents(target, objectPath, etagTargetContents)
 		return
 	}
 
