@@ -65,6 +65,13 @@ chorctl repl add -u <user> -b <bucket> -f <from storage> -t <to storage> --taggi
 # Changes to versioning, lifecycle and policy apply only to buckets that start replicating afterwards.
 chorctl repl update -u <user> -b <bucket> -f <from storage> -t <to storage> --acl --unset tagging
 
+# Restart a replication every day at 02:00 (cron, worker's local time zone). Also works with repl add.
+# Remove the schedule with --unset schedule.
+chorctl repl update -u <user> -b <bucket> -f <from storage> -t <to storage> --schedule "0 2 * * *"
+
+# Show one replication with its restart history
+chorctl repl status -u <user> -b <bucket> -f <from storage> -t <to storage>
+
 # See all repl subcommands
 chorctl repl --help
 ```

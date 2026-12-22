@@ -97,7 +97,8 @@ chorctl repl switch`,
 			filter.ToBucket = &switchCmdToBucket
 		}
 		resp, err := client.ListReplications(ctx, &pb.ListReplicationsRequest{
-			Filter: filter,
+			Filter:             filter,
+			HideRestartHistory: true,
 		})
 		api.PrintGrpcError(err)
 

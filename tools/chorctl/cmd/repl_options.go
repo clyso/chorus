@@ -26,6 +26,8 @@ import (
 	"github.com/clyso/chorus/tools/chorctl/internal/api"
 )
 
+const scheduleOption = "schedule"
+
 func addReplOptionFlags(cmd *cobra.Command, vals map[string]*bool) {
 	for _, o := range api.ReplOptions {
 		v := new(bool)
@@ -44,6 +46,17 @@ func changedReplOptions(cmd *cobra.Command, vals map[string]*bool) map[string]bo
 	return res
 }
 
+func addScheduleFlag(cmd *cobra.Command, val *string) {
+	cmd.Flags().StringVar(val, scheduleOption, "", `restart the replication on this cron schedule, e.g. "0 2 * * *", in the worker's local time zone`)
+}
+
+func changedSchedule(cmd *cobra.Command, val string) *string {
+	if !cmd.Flags().Changed(scheduleOption) {
+		return nil
+	}
+	return &val
+}
+
 func replOptionByName(name string) (api.ReplOption, bool) {
 	for _, o := range api.ReplOptions {
 		if o.Name == name {
@@ -54,48 +67,49 @@ func replOptionByName(name string) (api.ReplOption, bool) {
 }
 
 func replOptionNames() string {
-	names := make([]string, 0, len(api.ReplOptions))
+	names := make([]string, 0, len(api.ReplOptions)+1)
 	for _, o := range api.ReplOptions {
 		names = append(names, o.Name)
 	}
+	names = append(names, scheduleOption)
 	return strings.Join(names, ", ")
 }
 
-func validateReplOptionsUpdate(set map[string]bool, unset []string) error {
+func validateReplOptionsUpdate(set map[string]bool, schedule *string, unset []string) error {
 	for _, name := range unset {
-		if _, ok := replOptionByName(name); !ok {
+		if _, ok := replOptionByName(name); !ok && name != scheduleOption {
 			return fmt.Errorf("--unset: unknown option %q, must be one of: %s", name, replOptionNames())
 		}
-		if _, ok := set[name]; ok {
+		if _, ok := set[name]; ok || (name == scheduleOption && schedule != nil) {
 			return fmt.Errorf("option %q is both set with --%s and in --unset", name, name)
 		}
 	}
-	if len(set) == 0 && len(unset) == 0 {
+	if len(set) == 0 && schedule == nil && len(unset) == 0 {
 		return fmt.Errorf("nothing to update: set at least one option flag or --unset")
 	}
 	return nil
 }
 
-func buildAddReplOpts(set map[string]bool) *pb.ReplicationOpts {
-	if len(set) == 0 {
+func buildAddReplOpts(set map[string]bool, schedule *string) *pb.ReplicationOpts {
+	if len(set) == 0 && schedule == nil {
 		return nil
 	}
 	opts := &pb.ReplicationOpts{}
-	applyReplOptions(opts, set, nil)
+	applyReplOptions(opts, set, schedule, nil)
 	return opts
 }
 
 // The update API replaces all options, so options not mentioned must be sent with their current value.
-func mergeReplOptions(current *pb.ReplicationOpts, set map[string]bool, unset []string) *pb.ReplicationOpts {
+func mergeReplOptions(current *pb.ReplicationOpts, set map[string]bool, schedule *string, unset []string) *pb.ReplicationOpts {
 	res := &pb.ReplicationOpts{}
 	if current != nil {
 		res = proto.Clone(current).(*pb.ReplicationOpts)
 	}
-	applyReplOptions(res, set, unset)
+	applyReplOptions(res, set, schedule, unset)
 	return res
 }
 
-func applyReplOptions(opts *pb.ReplicationOpts, set map[string]bool, unset []string) {
+func applyReplOptions(opts *pb.ReplicationOpts, set map[string]bool, schedule *string, unset []string) {
 	for _, o := range api.ReplOptions {
 		if val, ok := set[o.Name]; ok {
 			*o.Field(opts) = proto.Bool(val)
@@ -103,5 +117,11 @@ func applyReplOptions(opts *pb.ReplicationOpts, set map[string]bool, unset []str
 		if slices.Contains(unset, o.Name) {
 			*o.Field(opts) = nil
 		}
+	}
+	if schedule != nil {
+		opts.Schedule = schedule
+	}
+	if slices.Contains(unset, scheduleOption) {
+		opts.Schedule = nil
 	}
 }

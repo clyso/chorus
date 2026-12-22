@@ -125,10 +125,27 @@ func ReplOptsToString(in *pb.ReplicationOpts) string {
 			res = append(res, fmt.Sprintf("%s=%t", o.Name, *v))
 		}
 	}
+	if in.Schedule != nil {
+		res = append(res, fmt.Sprintf("schedule=%q", *in.Schedule))
+	}
 	if len(res) == 0 {
 		return "-"
 	}
 	return strings.Join(res, ",")
+}
+
+func PrintReplStatus(w io.Writer, in *pb.Replication) {
+	fields := ReplFields(in)
+	for i, col := range ReplColumns {
+		fmt.Fprintf(w, "%s:\t%s\n", col, fields[i])
+	}
+	fmt.Fprintf(w, "RESTARTED_AT:\t%s\n", DateToStr(in.RestartedAt))
+	fmt.Fprintf(w, "INIT_DONE_AT:\t%s\n", DateToStr(in.InitDoneAt))
+	history := "-"
+	if len(in.RestartHistory) != 0 {
+		history = strings.Join(in.RestartHistory, "\n\t")
+	}
+	fmt.Fprintf(w, "RESTART_HISTORY:\t%s\n", history)
 }
 
 func ReplIDToString(in *pb.ReplicationID) string {
@@ -216,7 +233,7 @@ func DateToStr(d *timestamppb.Timestamp) string {
 	if d == nil {
 		return "-"
 	}
-	return d.AsTime().Format("02/01 15:04:05")
+	return d.AsTime().Local().Format("2006-01-02 15:04:05 MST")
 }
 
 func DurationToStr(age time.Duration) string {

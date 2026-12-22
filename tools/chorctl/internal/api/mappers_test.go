@@ -15,6 +15,7 @@
 package api
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"testing"
@@ -48,6 +49,11 @@ func TestReplOptsToString(t *testing.T) {
 				Versioning:        proto.Bool(false),
 			},
 			want: "versioning=false,tagging=true,acl=false,lifecycle=true,policy=false,preserve-acl-grants=true",
+		},
+		{
+			name: "schedule is quoted",
+			in:   &pb.ReplicationOpts{Acl: proto.Bool(true), Schedule: proto.String("0 2 * * 1,3")},
+			want: `acl=true,schedule="0 2 * * 1,3"`,
 		},
 	}
 	for _, tt := range tests {
@@ -152,4 +158,56 @@ func TestReplRow_NotDoneUntilInitDone(t *testing.T) {
 	r := require.New(t)
 	row := ReplRow(&pb.Replication{Id: &pb.ReplicationID{User: "u", FromStorage: "a", ToStorage: "b"}, InitObjListed: 6000, InitObjDone: 6000})
 	r.Contains(row, "[######### ]  99.0 %", "restarted replication with old counters is not shown as done")
+}
+
+func TestPrintReplStatus(t *testing.T) {
+	setLocalTimeZone(t)
+	id := &pb.ReplicationID{User: "u", FromStorage: "a", ToStorage: "b"}
+	tests := []struct {
+		in   *pb.Replication
+		name string
+		want string
+	}{
+		{
+			name: "restarted with history",
+			in: &pb.Replication{
+				Id:             id,
+				RestartedAt:    timestamppb.New(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)),
+				InitDoneAt:     timestamppb.New(time.Date(2026, 6, 1, 0, 5, 0, 0, time.UTC)),
+				RestartHistory: []string{"started_at: first", "started_at: second"},
+			},
+			want: "RESTARTED_AT:\t2026-06-01 01:00:00 CET\nINIT_DONE_AT:\t2026-06-01 01:05:00 CET\nRESTART_HISTORY:\tstarted_at: first\n\tstarted_at: second\n",
+		},
+		{
+			name: "never restarted",
+			in:   &pb.Replication{Id: id},
+			want: "RESTARTED_AT:\t-\nINIT_DONE_AT:\t-\nRESTART_HISTORY:\t-\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := require.New(t)
+			var buf bytes.Buffer
+			PrintReplStatus(&buf, tt.in)
+			out := buf.String()
+			for i, field := range ReplFields(tt.in) {
+				r.Contains(out, ReplColumns[i]+":\t"+field+"\n", "list column")
+			}
+			r.True(strings.HasSuffix(out, tt.want), out)
+		})
+	}
+}
+
+func TestDateToStr(t *testing.T) {
+	r := require.New(t)
+	setLocalTimeZone(t)
+	r.Equal("-", DateToStr(nil))
+	r.Equal("2027-01-01 00:30:00 CET", DateToStr(timestamppb.New(time.Date(2026, 12, 31, 23, 30, 0, 0, time.UTC))))
+}
+
+func setLocalTimeZone(t *testing.T) {
+	t.Helper()
+	local := time.Local
+	t.Cleanup(func() { time.Local = local })
+	time.Local = time.FixedZone("CET", 3600)
 }

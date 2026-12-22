@@ -36,6 +36,7 @@ var (
 	raFromBucket     string
 	raToBucket       string
 	raOpts           = map[string]*bool{}
+	raSchedule       string
 )
 
 // addCmd represents the add command
@@ -62,7 +63,10 @@ External webhook event source (e.g. Swift access log exporter):
 Replication options (versioning, tagging, acl, lifecycle, policy, preserve-acl-grants):
 an option that is not set uses the worker's default from its features config.
 Copy tags but not ACLs:
-  chorctl repl add --from main --to follower --user admin --tagging --acl=false`,
+  chorctl repl add --from main --to follower --user admin --tagging --acl=false
+
+Restart the replication every day at 02:00 (worker's local time):
+  chorctl repl add --from main --to follower --user admin --schedule "0 2 * * *"`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		if raToBucket != "" && raFromBucket == "" {
 			return fmt.Errorf("--from-bucket must be set when --to-bucket is set")
@@ -84,7 +88,7 @@ Copy tags but not ACLs:
 		id := buildReplicationID(raUser, raFrom, raTo, raFromBucket, raToBucket)
 		req := &pb.AddReplicationRequest{
 			Id:          id,
-			Opts:        buildAddReplOpts(changedReplOptions(cmd, raOpts)),
+			Opts:        buildAddReplOpts(changedReplOptions(cmd, raOpts), changedSchedule(cmd, raSchedule)),
 			EventSource: raEventSourceVal,
 		}
 
@@ -105,6 +109,7 @@ func init() {
 	addCmd.Flags().StringVarP(&raFromBucket, "from-bucket", "b", "", "source bucket name; omit for user-level policies")
 	addCmd.Flags().StringVar(&raToBucket, "to-bucket", "", "destination bucket name; defaults to from-bucket for bucket-level policies")
 	addReplOptionFlags(addCmd, raOpts)
+	addScheduleFlag(addCmd, &raSchedule)
 
 	if err := addCmd.MarkFlagRequired("from"); err != nil {
 		logrus.WithError(err).Fatal()
