@@ -740,6 +740,19 @@ func TestRestartReplication_RedisFailure(t *testing.T) {
 	}
 }
 
+// retryRejected repeats an API call while the replication is locked by another call or paused.
+func retryRejected(e app.EmbeddedEnv, call func() error) error {
+	deadline := time.Now().Add(e.WaitLong)
+	for {
+		err := call()
+		code := status.Code(err)
+		if (code != codes.ResourceExhausted && code != codes.InvalidArgument) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(e.RetryShort)
+	}
+}
+
 func TestRestartReplication_ConcurrentWithPauseEventsAndDelete(t *testing.T) {
 	r := require.New(t)
 	e := app.SetupEmbedded(t, workerConf, proxyConf)
@@ -755,13 +768,14 @@ func TestRestartReplication_ConcurrentWithPauseEventsAndDelete(t *testing.T) {
 	r.NoError(err)
 	r.Eventually(func() bool { return queueState(t, insp, tasks.InitMigrationListQueue(uid)).active == 1 }, e.WaitLong, time.Millisecond)
 
+	restart := func() error {
+		_, err := e.PolicyClient.RestartReplication(ctx, id)
+		return err
+	}
 	var wg sync.WaitGroup
-	restartErrs := make(chan error, 10)
+	restartErrs := make(chan error, 5)
 	for range 5 {
-		wg.Go(func() {
-			_, err := e.PolicyClient.RestartReplication(ctx, id)
-			restartErrs <- err
-		})
+		wg.Go(func() { restartErrs <- retryRejected(e, restart) })
 	}
 	var putErr, pauseErr, resumeErr error
 	wg.Go(func() {
@@ -773,8 +787,14 @@ func TestRestartReplication_ConcurrentWithPauseEventsAndDelete(t *testing.T) {
 		}
 	})
 	wg.Go(func() {
-		_, pauseErr = e.PolicyClient.PauseReplication(ctx, id)
-		_, resumeErr = e.PolicyClient.ResumeReplication(ctx, id)
+		pauseErr = retryRejected(e, func() error {
+			_, err := e.PolicyClient.PauseReplication(ctx, id)
+			return err
+		})
+		resumeErr = retryRejected(e, func() error {
+			_, err := e.PolicyClient.ResumeReplication(ctx, id)
+			return err
+		})
 	})
 	wg.Wait()
 	r.NoError(putErr)
@@ -782,9 +802,7 @@ func TestRestartReplication_ConcurrentWithPauseEventsAndDelete(t *testing.T) {
 	r.NoError(resumeErr)
 	close(restartErrs)
 	for err := range restartErrs {
-		if err != nil {
-			r.Equal(codes.InvalidArgument, status.Code(err), "restart may only be rejected while paused: %v", err)
-		}
+		r.NoError(err, "restart may only be rejected while the replication is locked or paused")
 	}
 
 	repl := waitInitDone(t, e, id)
@@ -799,8 +817,13 @@ func TestRestartReplication_ConcurrentWithPauseEventsAndDelete(t *testing.T) {
 	r.Zero(repl.InitObjFailed + repl.InitListFailed + repl.EventsFailed)
 
 	var restartErr, deleteErr error
-	wg.Go(func() { _, restartErr = e.PolicyClient.RestartReplication(ctx, id) })
-	wg.Go(func() { _, deleteErr = e.PolicyClient.DeleteReplication(ctx, id) })
+	wg.Go(func() { restartErr = retryRejected(e, restart) })
+	wg.Go(func() {
+		deleteErr = retryRejected(e, func() error {
+			_, err := e.PolicyClient.DeleteReplication(ctx, id)
+			return err
+		})
+	})
 	wg.Wait()
 	r.NoError(deleteErr)
 	if restartErr != nil {
