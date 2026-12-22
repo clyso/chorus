@@ -115,6 +115,14 @@ spec:
               containerPort: {{ include "chorus.metricsPort" . }}
               protocol: TCP
             {{- end }}
+          {{- if .Values.worker.config.api.enabled }}
+          readinessProbe:
+            httpGet:
+              path: /version
+              port: rest
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          {{- end }}
           {{- with .Values.worker.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
