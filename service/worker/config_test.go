@@ -123,6 +123,22 @@ func TestGetConfigDefaults(t *testing.T) {
 	conf, err := GetConfig()
 	r.NoError(err)
 	r.False(conf.Storage.DisableProxy)
+	r.Equal(time.Minute, conf.Worker.SchedulePollInterval)
+	r.Equal(100, conf.Worker.RestartHistorySize)
+}
+
+func TestValidateReplicationScheduleConfig(t *testing.T) {
+	r := require.New(t)
+	conf, err := GetConfig()
+	r.NoError(err)
+	r.NoError(conf.Worker.Validate())
+	conf.Worker.RestartHistorySize = 0
+	r.NoError(conf.Worker.Validate(), "0 keeps all history")
+	conf.Worker.RestartHistorySize = -1
+	r.ErrorContains(conf.Worker.Validate(), "restartHistorySize")
+	conf.Worker.RestartHistorySize = 1
+	conf.Worker.SchedulePollInterval = 0
+	r.ErrorContains(conf.Worker.Validate(), "schedulePollInterval")
 }
 
 func TestGetConfig_DisableProxyEnv(t *testing.T) {

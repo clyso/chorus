@@ -38,6 +38,7 @@ import (
 	"github.com/clyso/chorus/pkg/notifications"
 	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/policy"
+	"github.com/clyso/chorus/pkg/replication"
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/tasks"
@@ -60,6 +61,7 @@ func PolicyHandlers(
 	notificationSvc *notifications.Service,
 	replicationStatusLocker *store.ReplicationStatusLocker,
 	userLocker *store.UserLocker,
+	replicationManager *replication.Manager,
 	webhookConf *WebhookConfig,
 ) pb.PolicyServer {
 	return &policyHandlers{
@@ -73,6 +75,7 @@ func PolicyHandlers(
 		notificationSvc:         notificationSvc,
 		replicationStatusLocker: replicationStatusLocker,
 		userLocker:              userLocker,
+		replicationManager:      replicationManager,
 		webhookConf:             webhookConf,
 	}
 }
@@ -90,6 +93,7 @@ type policyHandlers struct {
 	notificationSvc         *notifications.Service
 	replicationStatusLocker *store.ReplicationStatusLocker
 	userLocker              *store.UserLocker
+	replicationManager      *replication.Manager
 	webhookConf             *WebhookConfig
 }
 
@@ -102,17 +106,23 @@ func (h *policyHandlers) AddReplication(ctx context.Context, req *pb.AddReplicat
 	if err := h.credsSvc.ValidateReplicationID(uid); err != nil {
 		return nil, err
 	}
-	// acquire user lock
+	if err := validateReplicationOpts(req.Opts); err != nil {
+		return nil, err
+	}
+	// lock order: user, then replication
 	err = h.inUserLock(ctx, req.Id.User, func() error {
-		if userRepl, ok := uid.AsUserID(); ok {
-			// create user replication
-			return h.addUserReplication(ctx, userRepl, req)
-		} else if bucketRepl, ok := uid.AsBucketID(); ok {
-			// create bucket replication
-			return h.addBucketReplication(ctx, bucketRepl, req)
-		} else {
-			return fmt.Errorf("%w: invalid replication ID", dom.ErrInvalidArg)
-		}
+		// until the first task is enqueued, the initial replication looks done
+		return h.inReplicationLock(ctx, uid, func() error {
+			if userRepl, ok := uid.AsUserID(); ok {
+				// create user replication
+				return h.addUserReplication(ctx, userRepl, req)
+			} else if bucketRepl, ok := uid.AsBucketID(); ok {
+				// create bucket replication
+				return h.addBucketReplication(ctx, bucketRepl, req)
+			} else {
+				return fmt.Errorf("%w: invalid replication ID", dom.ErrInvalidArg)
+			}
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -152,38 +162,12 @@ func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID e
 	}()
 
 	uid := entity.UniversalFromUserReplication(replicationID)
-	task, err := h.initReplicationTask(uid)
+	task, err := h.replicationManager.InitTask(uid)
 	if err != nil {
 		return err
 	}
 	task.SetReplicationID(uid, generation)
 	return h.queueSvc.EnqueueTask(ctx, task)
-}
-
-// initReplicationTask returns the first task of the initial replication. The caller sets its replication ID.
-func (h *policyHandlers) initReplicationTask(uid entity.UniversalReplicationID) (tasks.ReplicationTask, error) {
-	storageType := h.credsSvc.Storages()[uid.FromStorage()]
-	if _, ok := uid.AsUserID(); ok {
-		switch storageType {
-		case dom.S3:
-			return &tasks.MigrateS3UserPayload{}, nil
-		case dom.Swift:
-			return &tasks.SwiftAccountMigrationPayload{}, nil
-		default:
-			return nil, fmt.Errorf("%w: unsupported storage type %s for user replication", dom.ErrInvalidArg, storageType)
-		}
-	}
-	if bucketRepl, ok := uid.AsBucketID(); ok {
-		switch storageType {
-		case dom.S3:
-			return &tasks.BucketCreatePayload{Bucket: bucketRepl.FromBucket}, nil
-		case dom.Swift:
-			return &tasks.SwiftContainerMigrationPayload{Bucket: bucketRepl.FromBucket}, nil
-		default:
-			return nil, fmt.Errorf("%w: unsupported storage type %s for bucket replication", dom.ErrInvalidArg, storageType)
-		}
-	}
-	return nil, fmt.Errorf("%w: invalid replication ID", dom.ErrInvalidArg)
 }
 
 func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID entity.BucketReplicationPolicy, req *pb.AddReplicationRequest) error {
@@ -251,7 +235,7 @@ func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID
 		return fmt.Errorf("%w: unable to create agent bucket notification", err)
 	}
 	uid := entity.UniversalFromBucketReplication(replicationID)
-	task, err := h.initReplicationTask(uid)
+	task, err := h.replicationManager.InitTask(uid)
 	if err != nil {
 		return err
 	}
@@ -339,6 +323,9 @@ func (h *policyHandlers) DeleteReplication(ctx context.Context, req *pb.Replicat
 func (h *policyHandlers) UpdateReplicationOptions(ctx context.Context, req *pb.UpdateReplicationOptionsRequest) (*emptypb.Empty, error) {
 	uid, err := pbToReplicationID(req.Id)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateReplicationOpts(req.Opts); err != nil {
 		return nil, err
 	}
 	opts := pbToReplicationOpts(req.Opts)
@@ -445,7 +432,30 @@ func (h *policyHandlers) GetReplication(ctx context.Context, req *pb.Replication
 	if err != nil {
 		return nil, err
 	}
-	return replicationToPb(uid, status), nil
+	res := replicationToPb(uid, status)
+	if err := h.fillRestartHistory(ctx, res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (h *policyHandlers) fillRestartHistory(ctx context.Context, replications ...*pb.Replication) error {
+	ids := make([]entity.UniversalReplicationID, len(replications))
+	for i, r := range replications {
+		var err error
+		ids[i], err = pbToReplicationID(r.Id)
+		if err != nil {
+			return err
+		}
+	}
+	histories, err := h.policySvc.GetRestartHistory(ctx, ids...)
+	if err != nil {
+		return err
+	}
+	for i, r := range replications {
+		r.RestartHistory = histories[i]
+	}
+	return nil
 }
 
 func (h *policyHandlers) GetSwitchStatus(ctx context.Context, req *pb.ReplicationID) (*pb.ReplicationSwitch, error) {
@@ -482,6 +492,11 @@ func (h *policyHandlers) ListReplications(ctx context.Context, req *pb.ListRepli
 	if req.HideSwitchInfo {
 		for _, r := range res {
 			r.SwitchInfo = nil
+		}
+	}
+	if !req.HideRestartHistory {
+		if err := h.fillRestartHistory(ctx, res...); err != nil {
+			return nil, err
 		}
 	}
 	return &pb.ListReplicationsResponse{Replications: res}, nil
@@ -646,49 +661,13 @@ func (h *policyHandlers) RestartReplication(ctx context.Context, req *pb.Replica
 	// lock order: user, then replication
 	err = h.inUserLock(ctx, req.User, func() error {
 		return h.inReplicationLock(ctx, uid, func() error {
-			return h.restartReplication(ctx, uid)
+			return h.replicationManager.Restart(ctx, uid)
 		})
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &emptypb.Empty{}, nil
-}
-
-func (h *policyHandlers) restartReplication(ctx context.Context, uid entity.UniversalReplicationID) error {
-	task, err := h.initReplicationTask(uid)
-	if err != nil {
-		return err
-	}
-	if err := h.policySvc.RestartReplication(ctx, uid); err != nil {
-		return err
-	}
-	generation, err := h.policySvc.GetReplicationGeneration(ctx, uid)
-	if err != nil {
-		return err
-	}
-	logger := zerolog.Ctx(ctx).With().Str("replication_id", uid.AsString()).Logger()
-	// the queue is not paused: a running list task may enqueue new tasks until it is canceled
-	active, err := h.queueSvc.RemoveTasks(ctx, tasks.InitMigrationListQueue(uid))
-	if err != nil {
-		return fmt.Errorf("unable to remove init replication list tasks: %w", err)
-	}
-	if active != 0 {
-		logger.Warn().Int("active_tasks", active).Msg("restart replication: list tasks are still active after cancel")
-	}
-	if err := h.objectListStateStore.DeleteForReplication(ctx, uid); err != nil {
-		return fmt.Errorf("unable to delete list obj metadata: %w", err)
-	}
-	if err := h.bucketListStateStore.DeleteForReplication(ctx, uid); err != nil {
-		return fmt.Errorf("unable to delete list bucket metadata: %w", err)
-	}
-	// a task with the same ID that is still active lists from the start when it is retried
-	task.SetReplicationID(uid, generation)
-	if err := h.queueSvc.EnqueueTask(ctx, task); err != nil {
-		return fmt.Errorf("unable to enqueue init replication task: %w", err)
-	}
-	logger.Info().Msg("replication restarted")
-	return nil
 }
 
 func (h *policyHandlers) StreamReplication(req *pb.ReplicationID, server grpc.ServerStreamingServer[pb.Replication]) error {
@@ -712,6 +691,9 @@ func (h *policyHandlers) StreamReplication(req *pb.ReplicationID, server grpc.Se
 				return err
 			}
 			curr := replicationToPb(uid, res)
+			if err := h.fillRestartHistory(ctx, curr); err != nil {
+				return err
+			}
 			if prev == nil || !proto.Equal(prev, curr) {
 				prev = curr
 				err = server.Send(curr)

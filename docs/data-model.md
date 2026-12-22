@@ -16,6 +16,7 @@ Next sections will provide detailed overview of data layout in Redis per use-cas
 - `KV` Redis [Key value](https://redis.io/docs/latest/develop/data-types/strings/)
 - `SET` Redis [set](https://redis.io/docs/latest/develop/data-types/sets/)
 - `SSET` Redis [sorted set](https://redis.io/docs/latest/develop/data-types/sorted-sets/)
+- `LIST` Redis [list](https://redis.io/docs/latest/develop/data-types/lists/)
 - `HASH` Redis [hash tables](https://redis.io/docs/latest/develop/data-types/hashes/)
 - `->` key - value separator: `a->b` - key `a` maps to value `b`
 
@@ -112,6 +113,9 @@ Routing logic:
 - `SSET` `p:repl:<user>:<bucket> -> <from storage>:<to storage>[:<to bucket>] -> <task priority 0-5>` - bucket-level replication policy. Defines replication source and destination. Each replicated bucket has one. Chorus using these polices to start initial replication and to create proper replication tasks on receiving new data change event. Data layout is similar to user-level policy. The only difference is optional destiantion bucket name to support replication to custom bucket.
 - `HASH` `p:repl_status_user:<user>:<from storage>:<to storage>` and `HASH` `p:repl_status_bucket:<user>:<from storage>:<to storage>:<from bucket>:<to bucket>` - user-level and bucket-level replication status metadata. Each replication policy has corresponding status `HASH`. Status stores migration progress. See `ReplicationStatus` struct in [pkg/entity/policy.go](../pkg/entity/policy.go). Workers use status to support policy remove/pause/resume feature.
   - `versioning`, `tagging`, `acl`, `lifecycle`, `policy`, `preserve_acl_grants` - replication options. A missing field means the worker's `features` config value is used.
+  - `schedule` - cron expression of scheduled restarts. A missing field means no schedule.
+  - `init_done_at` - time when the initial replication queues were found drained. Removed by restart.
+- `LIST` `p:repl_restart_user_history:<user>:<from storage>:<to storage>` and `LIST` `p:repl_restart_bucket_history:<user>:<from storage>:<to storage>:<from bucket>:<to bucket>` - replication restart history, the oldest first. Each restart adds one entry about the initial replication it replaced. Deleted together with the replication status.
 - `HASH` `p:switch:<user>:<bucket>` - bucket switch. Created when and if source and destination were switched in proxy. Holds information about previous source and switch status info. Relevant only for switch-replication feature. Cannot be used if replication was done to custom destination bucket. See struct `ReplicationSwitch` in [pkg/policy/service.go](../pkg/policy/service.go).
 
 Replication policy creation logic:

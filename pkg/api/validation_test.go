@@ -5,9 +5,11 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/clyso/chorus/pkg/dom"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 )
 
@@ -87,6 +89,17 @@ func TestValidateSwitchDowntimeOpts(t *testing.T) {
 				assert.Contains(t, err.Error(), tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestValidateReplicationOpts(t *testing.T) {
+	r := require.New(t)
+	r.NoError(validateReplicationOpts(nil))
+	r.NoError(validateReplicationOpts(&pb.ReplicationOpts{}))
+	r.NoError(validateReplicationOpts(&pb.ReplicationOpts{Schedule: new("0 1 * * *")}))
+	for _, schedule := range []string{"", "invalid", "0 25 * * *"} {
+		err := validateReplicationOpts(&pb.ReplicationOpts{Schedule: &schedule})
+		r.ErrorIs(err, dom.ErrInvalidArg, "schedule %q", schedule)
 	}
 }
 

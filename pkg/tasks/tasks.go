@@ -53,6 +53,9 @@ const (
 	TypeApiZeroDowntimeSwitch = "api:switch_zero_downtime"
 	TypeApiSwitchWithDowntime = "api:switch_w_downtime"
 
+	TypeApiReplicationSchedule = "api:replication_schedule"
+	TypeApiReplicationRestart  = "api:replication_restart"
+
 	// swift tasks:
 	TypeSwiftAccountUpdate      = "account:update"
 	TypeSwiftContainerUpdate    = "container:update"
@@ -79,6 +82,8 @@ type TaskPayload interface {
 		MigrateVersionedObjectPayload |
 		ZeroDowntimeReplicationSwitchPayload |
 		SwitchWithDowntimePayload |
+		ReplicationSchedulePayload |
+		ReplicationRestartPayload |
 		SwiftAccountUpdatePayload |
 		SwiftContainerUpdatePayload |
 		SwiftObjectMetaUpdatePayload |
@@ -136,6 +141,13 @@ type ZeroDowntimeReplicationSwitchPayload struct {
 }
 
 type SwitchWithDowntimePayload struct {
+	ID entity.UniversalReplicationID
+}
+
+// One ReplicationSchedulePayload task serves all replications.
+type ReplicationSchedulePayload struct{}
+
+type ReplicationRestartPayload struct {
 	ID entity.UniversalReplicationID
 }
 

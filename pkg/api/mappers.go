@@ -61,6 +61,7 @@ func replicationToPb(id entity.UniversalReplicationID, value entity.ReplicationS
 		InitListFailed: value.InitListFailed,
 		EventsFailed:   value.EventsFailed,
 		RestartedAt:    tsToPb(value.RestartedAt),
+		InitDoneAt:     tsToPb(value.InitDoneAt),
 	}
 }
 
@@ -102,6 +103,7 @@ func replicationOptsToPb(s *entity.ReplicationStatus) *pb.ReplicationOpts {
 		Lifecycle:         s.Lifecycle,
 		Policy:            s.Policy,
 		PreserveAclGrants: s.PreserveACLGrants,
+		Schedule:          s.Schedule,
 	}
 }
 
@@ -116,6 +118,7 @@ func pbToReplicationOpts(in *pb.ReplicationOpts) entity.ReplicationOptions {
 		Lifecycle:         in.Lifecycle,
 		Policy:            in.Policy,
 		PreserveACLGrants: in.PreserveAclGrants,
+		Schedule:          in.Schedule,
 	}
 }
 

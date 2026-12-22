@@ -166,7 +166,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 				var rlErr *dom.ErrRateLimitExceeded
 				return !errors.As(err, &rlErr)
 			},
-			RetryDelayFunc: retryDelayFunc(defaultRetry),
+			RetryDelayFunc: retryDelayFunc(defaultRetry, conf.Worker.SchedulePollInterval),
 			ErrorHandler: asynq.ErrorHandlerFunc(func(ctx context.Context, task *asynq.Task, err error) {
 				retried, _ := asynq.GetRetryCount(ctx)
 				maxRetry, _ := asynq.GetMaxRetry(ctx)
@@ -220,6 +220,10 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	switchWorker := handler.NewSwitchSvc(conf.Worker, policySvc, clientRegistry, replicationStatusLocker)
 	mux.HandleFunc(tasks.TypeApiZeroDowntimeSwitch, switchWorker.HandleZeroDowntimeReplicationSwitch)
 	mux.HandleFunc(tasks.TypeApiSwitchWithDowntime, switchWorker.HandleSwitchWithDowntime)
+	replicationManager := replication.NewManager(credsSvc, queueSvc, policySvc, objectListStateStore, bucketListStateStore, replicationStatusLocker, userLocker, conf.Worker.RestartHistorySize)
+	scheduleCtrl := handler.NewScheduleCtrl(conf.Worker, replicationManager)
+	mux.HandleFunc(tasks.TypeApiReplicationSchedule, scheduleCtrl.HandleReplicationSchedule)
+	mux.HandleFunc(tasks.TypeApiReplicationRestart, scheduleCtrl.HandleReplicationRestart)
 	logger.Info().Msg("registered common workers")
 
 	// S3 workers
@@ -289,6 +293,10 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	}
 	logger.Info().Msg("registered diff fix workers")
 
+	if err := queueSvc.EnqueueTask(ctx, tasks.ReplicationSchedulePayload{}); err != nil {
+		return fmt.Errorf("unable to enqueue replication schedule task: %w", err)
+	}
+
 	server := util.NewServer()
 	err = server.Add("queue_workers", func(ctx context.Context) error {
 		err := srv.Start(mux)
@@ -313,7 +321,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 		if conf.Api.Webhook.Enabled {
 			webhookConf = &conf.Api.Webhook
 		}
-		policyHandler := api.PolicyHandlers(credsSvc, clientRegistry, queueSvc, policySvc, versionSvc, objectListStateStore, bucketListStateStore, notifications.NewService(clientRegistry), replicationStatusLocker, userLocker, webhookConf)
+		policyHandler := api.PolicyHandlers(credsSvc, clientRegistry, queueSvc, policySvc, versionSvc, objectListStateStore, bucketListStateStore, notifications.NewService(clientRegistry), replicationStatusLocker, userLocker, replicationManager, webhookConf)
 
 		webhookEnabled := conf.Api.Webhook.Enabled
 		webhookOnSeparatePorts := webhookEnabled && conf.Api.Webhook.GrpcPort > 0
@@ -409,11 +417,15 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	return server.Start(ctx)
 }
 
-func retryDelayFunc(fallback asynq.RetryDelayFunc) asynq.RetryDelayFunc {
+func retryDelayFunc(fallback asynq.RetryDelayFunc, schedulePollInterval time.Duration) asynq.RetryDelayFunc {
 	return func(n int, err error, task *asynq.Task) time.Duration {
 		var rlErr *dom.ErrRateLimitExceeded
 		if errors.As(err, &rlErr) {
 			return rlErr.RetryIn
+		}
+		if task.Type() == tasks.TypeApiReplicationSchedule {
+			// the retry count of this task only grows, and so does the default delay
+			return schedulePollInterval
 		}
 		return fallback(n, err, task)
 	}

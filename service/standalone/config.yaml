@@ -38,6 +38,8 @@ worker:
   swiftRetryInterval: 1m # used for swift task retries caused by swift inconsistent state
   pauseRetryInterval: 30s
   switchRetryInterval: 30s
+  schedulePollInterval: 1m # how often to check replications for a scheduled restart and for finished initial replication
+  restartHistorySize: 100 # max number of past restarts to keep per replication, 0 keeps all
   taskCheckInterval: 1s
   delayedTaskCheckInterval: 3s
   copyPartConcurrency: 4 # max number of parts of one object copied in parallel

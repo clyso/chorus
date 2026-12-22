@@ -39,3 +39,10 @@ func validateSwitchDonwtimeOpts(in *pb.SwitchDowntimeOpts) error {
 	}
 	return nil
 }
+
+func validateReplicationOpts(in *pb.ReplicationOpts) error {
+	if in != nil && in.Schedule != nil && !gronx.IsValid(*in.Schedule) {
+		return fmt.Errorf("%w: invalid cron expression %q", dom.ErrInvalidArg, *in.Schedule)
+	}
+	return nil
+}

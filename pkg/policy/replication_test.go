@@ -1705,7 +1705,7 @@ func Test_RestartReplication_Validation(t *testing.T) {
 				if tt.setup != nil {
 					tt.setup(r, svc, qs, id)
 				}
-				err := svc.RestartReplication(ctx, id)
+				err := restartTestReplication(ctx, svc, id, 0)
 				if tt.wantErr != nil {
 					r.ErrorIs(err, tt.wantErr)
 				} else {
@@ -1731,7 +1731,7 @@ func Test_RestartReplication(t *testing.T) {
 			ctx := t.Context()
 			c := testutil.SetupRedis(t)
 			svc := newTestService(t, c, &tasks.QueueServiceMock{Queues: map[string]int{}, Paused: map[string]bool{}}, "main", false)
-			r.ErrorIs(svc.RestartReplication(ctx, id), dom.ErrNotFound)
+			r.ErrorIs(restartTestReplication(ctx, svc, id, 0), dom.ErrNotFound)
 			keys, err := c.Keys(ctx, "p:repl_status_*").Result()
 			r.NoError(err)
 			r.Empty(keys, "status of missing replication must not be created")
@@ -1749,7 +1749,7 @@ func Test_RestartReplication(t *testing.T) {
 			}
 
 			before := time.Now()
-			r.NoError(svc.RestartReplication(ctx, id))
+			r.NoError(restartTestReplication(ctx, svc, id, 0))
 
 			info, err = svc.GetReplicationPolicyInfoExtended(ctx, id)
 			r.NoError(err)
@@ -1770,7 +1770,7 @@ func Test_MissingReplicationErrorMessage(t *testing.T) {
 			return err
 		},
 		"restart": func(ctx context.Context, svc *policySvc, id entity.UniversalReplicationID) error {
-			return svc.RestartReplication(ctx, id)
+			return restartTestReplication(ctx, svc, id, 0)
 		},
 		"update options": func(ctx context.Context, svc *policySvc, id entity.UniversalReplicationID) error {
 			return svc.UpdateReplicationOptions(ctx, id, entity.ReplicationOptions{})

@@ -476,7 +476,7 @@
     },
     "/replication/options": {
       "put": {
-        "summary": "Replaces all options of an existing replication, also those not set in\nopts. To change only some options, read the current ones with\nGetReplication and send them with your changes.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is archived.",
+        "summary": "Replaces all options of an existing replication, also those not set in\nopts. To change only some options, read the current ones with\nGetReplication and send them with your changes.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is archived, the schedule is not a\n  valid cron expression, or a schedule is set for a replication with a\n  switch.",
         "operationId": "Policy_UpdateReplicationOptions",
         "responses": {
           "200": {
@@ -616,7 +616,7 @@
     "/replication/switch": {
       "post": {
         "summary": "Schedules downtime window to switch source\u003c-\u003edestination replication\ntargets. See SwitchDowntimeOpts for downtime scheduling options.\nCan be edited if downtime window has not started yet.",
-        "description": "During downtime window all requests to replication target are blocked on\nchorus proxy. When all replication tasks are processed, chorus can perform\noptional data equality check and complete the switch. On completion, proxy\nunblocks requests to target and routes all requests to destination target.\n\nUnlike zero-downtime switch, downtime switch can perform optional data\nequality check and rollback to source target without data loss.\nRequirements:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - switch is not started. Use DeleteBucketSwitch in this case.",
+        "description": "During downtime window all requests to replication target are blocked on\nchorus proxy. When all replication tasks are processed, chorus can perform\noptional data equality check and complete the switch. On completion, proxy\nunblocks requests to target and routes all requests to destination target.\n\nUnlike zero-downtime switch, downtime switch can perform optional data\nequality check and rollback to source target without data loss.\nRequirements:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - replication must not have a schedule (see ReplicationOpts)\n  - switch is not started. Use DeleteBucketSwitch in this case.",
         "operationId": "Policy_SwitchWithDowntime",
         "responses": {
           "200": {
@@ -722,7 +722,7 @@
     "/replication/switch/zero-downtime": {
       "post": {
         "summary": "Switches source\u003c-\u003edestination replication targets without downtime.\nZero-downtime switch will take effect immediately on chorus proxy:\n- all writes will be now routed to replication destination\n- all reads will be routed to target with latest data\nWhen all replication tasks will be processed, switch will be completed and\nall reads and writes will be routed to destination target only.",
-        "description": "Unlike switch with downtime, zero-downtime switch is not checking bucket\ncontents on completion and cannot be aborted or reverted without risk of\ndata loss.\nRequirements for zero-downtime switch:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - no existing switch must exist for given replication. Zero downtime\n  switch cannot be updated. Use DeleteBucketSwitch in this case.",
+        "description": "Unlike switch with downtime, zero-downtime switch is not checking bucket\ncontents on completion and cannot be aborted or reverted without risk of\ndata loss.\nRequirements for zero-downtime switch:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - replication must not have a schedule (see ReplicationOpts)\n  - no existing switch must exist for given replication. Zero downtime\n  switch cannot be updated. Use DeleteBucketSwitch in this case.",
         "operationId": "Policy_SwitchWithZeroDowntime",
         "responses": {
           "200": {
@@ -1445,6 +1445,10 @@
           "type": "boolean",
           "description": "if true, replications will be listed without switch info."
         },
+        "hideRestartHistory": {
+          "type": "boolean",
+          "description": "if true, replications will be listed without restart history."
+        },
         "filter": {
           "$ref": "#/definitions/chorusListReplicationsRequestFilter",
           "description": "OPTIONAL: filter to apply to replications list."
@@ -1613,7 +1617,19 @@
         "restartedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Time of the last RestartReplication call."
+          "description": "Time of the last restart, by a RestartReplication call or by schedule."
+        },
+        "initDoneAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Time when initial replication was found done. It is checked periodically,\nso it can be set some time after is_init_done becomes true. Not set until\nthen, and removed by a restart."
+        },
+        "restartHistory": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Past restarts, the oldest first. Each entry describes the initial\nreplication that the restart replaced: when it started and was done (empty\nif it was not), and its init_obj_failed and init_list_failed. The number of\nentries is limited by the chorus worker config."
         }
       },
       "description": "Represents specification and status of user-level or bucket-level\nreplication."
@@ -1670,6 +1686,10 @@
         "preserveAclGrants": {
           "type": "boolean",
           "description": "OPTIONAL: if true, ACL grants are copied unchanged. If false, grants to\nthe source owner become grants to the destination owner.\nUsed only when ACLs are copied (see acl)."
+        },
+        "schedule": {
+          "type": "string",
+          "description": "OPTIONAL: cron expression, e.g. \"0 1 * * *\". The replication is restarted\non this schedule, as with RestartReplication. If not set, it is restarted\nonly by RestartReplication calls. Times are in the local time zone of the\nchorus worker.\nA restart is due when a scheduled time has passed since the replication\nwas created or last restarted, whichever is later. So a schedule added to\nan old replication can restart it right away. A due restart waits while\nthe replication is paused or the source is still being listed. Scheduled\ntimes missed in the meantime result in one restart."
         }
       },
       "description": "Additional replication options for bucket and user-level replications."
