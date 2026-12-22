@@ -52,11 +52,17 @@ func TestChangedReplOptions(t *testing.T) {
 
 func TestBuildAddReplOpts(t *testing.T) {
 	tests := []struct {
-		name string
-		set  map[string]bool
-		want *pb.ReplicationOpts
+		name     string
+		set      map[string]bool
+		schedule *string
+		want     *pb.ReplicationOpts
 	}{
 		{name: "defaults send no opts", want: nil},
+		{
+			name:     "schedule only",
+			schedule: proto.String("0 2 * * *"),
+			want:     &pb.ReplicationOpts{Schedule: proto.String("0 2 * * *")},
+		},
 		{
 			name: "some options",
 			set:  map[string]bool{"tagging": false, "lifecycle": true},
@@ -71,7 +77,7 @@ func TestBuildAddReplOpts(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := require.New(t)
-			got := buildAddReplOpts(tt.set)
+			got := buildAddReplOpts(tt.set, tt.schedule)
 			r.True(proto.Equal(tt.want, got), "want %v, got %v", tt.want, got)
 		})
 	}
@@ -79,11 +85,12 @@ func TestBuildAddReplOpts(t *testing.T) {
 
 func TestMergeReplOptions(t *testing.T) {
 	tests := []struct {
-		name    string
-		current *pb.ReplicationOpts
-		set     map[string]bool
-		unset   []string
-		want    *pb.ReplicationOpts
+		name     string
+		current  *pb.ReplicationOpts
+		set      map[string]bool
+		schedule *string
+		unset    []string
+		want     *pb.ReplicationOpts
 	}{
 		{
 			name:    "nil current",
@@ -122,6 +129,24 @@ func TestMergeReplOptions(t *testing.T) {
 			unset:   []string{"preserve-acl-grants"},
 			want:    &pb.ReplicationOpts{Tagging: proto.Bool(true)},
 		},
+		{
+			name:    "keeps schedule",
+			current: &pb.ReplicationOpts{Schedule: proto.String("0 2 * * *")},
+			set:     map[string]bool{"acl": true},
+			want:    &pb.ReplicationOpts{Acl: proto.Bool(true), Schedule: proto.String("0 2 * * *")},
+		},
+		{
+			name:     "changes schedule and keeps options",
+			current:  &pb.ReplicationOpts{Tagging: proto.Bool(true), Schedule: proto.String("0 2 * * *")},
+			schedule: proto.String("30 3 * * 0"),
+			want:     &pb.ReplicationOpts{Tagging: proto.Bool(true), Schedule: proto.String("30 3 * * 0")},
+		},
+		{
+			name:    "unset removes schedule",
+			current: &pb.ReplicationOpts{Tagging: proto.Bool(true), Schedule: proto.String("0 2 * * *")},
+			unset:   []string{"schedule"},
+			want:    &pb.ReplicationOpts{Tagging: proto.Bool(true)},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -130,7 +155,7 @@ func TestMergeReplOptions(t *testing.T) {
 			if tt.current != nil {
 				before = proto.Clone(tt.current).(*pb.ReplicationOpts)
 			}
-			got := mergeReplOptions(tt.current, tt.set, tt.unset)
+			got := mergeReplOptions(tt.current, tt.set, tt.schedule, tt.unset)
 			r.True(proto.Equal(tt.want, got), "want %v, got %v", tt.want, got)
 			r.True(proto.Equal(before, tt.current), "current opts must not be modified")
 		})
@@ -139,10 +164,11 @@ func TestMergeReplOptions(t *testing.T) {
 
 func TestValidateReplOptionsUpdate(t *testing.T) {
 	tests := []struct {
-		name    string
-		set     map[string]bool
-		unset   []string
-		wantErr string
+		name     string
+		set      map[string]bool
+		schedule *string
+		unset    []string
+		wantErr  string
 	}{
 		{name: "set only", set: map[string]bool{"tagging": true}},
 		{name: "unset only", unset: []string{"acl", "preserve-acl-grants"}},
@@ -151,11 +177,14 @@ func TestValidateReplOptionsUpdate(t *testing.T) {
 		{name: "unknown unset option", unset: []string{"foo"}, wantErr: `unknown option "foo"`},
 		{name: "event source cannot be unset", unset: []string{"event-source"}, wantErr: `unknown option "event-source"`},
 		{name: "same option set and unset", set: map[string]bool{"acl": true}, unset: []string{"acl"}, wantErr: `"acl" is both set`},
+		{name: "schedule only", schedule: proto.String("0 2 * * *")},
+		{name: "unset schedule", unset: []string{"schedule"}},
+		{name: "schedule set and unset", schedule: proto.String("0 2 * * *"), unset: []string{"schedule"}, wantErr: `"schedule" is both set`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := require.New(t)
-			err := validateReplOptionsUpdate(tt.set, tt.unset)
+			err := validateReplOptionsUpdate(tt.set, tt.schedule, tt.unset)
 			if tt.wantErr == "" {
 				r.NoError(err)
 				return

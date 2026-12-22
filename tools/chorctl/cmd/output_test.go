@@ -152,6 +152,12 @@ func TestCLIErrorFormat(t *testing.T) {
 			want:    "Error: invalid location \"bkt1\": expected <storage>:<bucket>\nRun 'chorctl diff fix --help' for usage.\n",
 		},
 		{
+			name:    "status of a missing replication",
+			address: server.URL,
+			args:    []string{"repl", "status", "-f", "one", "-t", "two", "-u", "u1"},
+			want:    "Error: replication u1:one->two not found\n",
+		},
+		{
 			name:    "invalid start-at",
 			address: server.URL,
 			args:    []string{"repl", "switch", "downtime", "-f", "one", "-t", "two", "-u", "u1", "--start-at", "tomorrow"},
@@ -220,6 +226,18 @@ func TestCLIErrorHints(t *testing.T) {
 			want: "Error: cannot create zero-downtime switch: replication is paused\nHint: resume the replication first with `chorctl repl resume`\n",
 		},
 		{
+			name: "schedule of a replication with a switch",
+			err:  status.Error(codes.InvalidArgument, "InvalidArg: cannot set schedule: replication has a switch, delete it first"),
+			args: []string{"repl", "update", "-f", "one", "-t", "two", "-u", "u1", "--schedule", "0 2 * * *"},
+			want: "Error: cannot set schedule: replication has a switch, delete it first\nHint: delete the switch with `chorctl repl switch delete`\n",
+		},
+		{
+			name: "switch of a replication with a schedule",
+			err:  status.Error(codes.InvalidArgument, "InvalidArg: cannot create downtime switch: replication has a schedule, remove it first"),
+			args: []string{"repl", "switch", "downtime", "-f", "one", "-t", "two", "-u", "u1"},
+			want: "Error: cannot create downtime switch: replication has a schedule, remove it first\nHint: remove the schedule with `chorctl repl update --unset schedule`\n",
+		},
+		{
 			name: "no hint for the same text with another code",
 			err:  status.Error(codes.Internal, "RoutingBlockedError"),
 			args: []string{"repl", "add", "-f", "one", "-t", "two", "-u", "u1"},
@@ -263,6 +281,82 @@ func TestCLIEventSourceValues(t *testing.T) {
 	}
 }
 
+func TestCLIScheduleRequests(t *testing.T) {
+	server, backend := newPolicyTestGateway(t, &policyTestServer{
+		repl: &pb.Replication{Opts: &pb.ReplicationOpts{Tagging: proto.Bool(true), Schedule: proto.String("0 2 * * *")}},
+	})
+	cases := []struct {
+		name string
+		want *pb.ReplicationOpts
+		args []string
+	}{
+		{
+			name: "add",
+			args: []string{"add", "--schedule", "0 2 * * *"},
+			want: &pb.ReplicationOpts{Schedule: proto.String("0 2 * * *")},
+		},
+		{
+			name: "add sends an empty schedule for the server to reject",
+			args: []string{"add", "--schedule", ""},
+			want: &pb.ReplicationOpts{Schedule: proto.String("")},
+		},
+		{
+			name: "update changes schedule and keeps options",
+			args: []string{"update", "--schedule", "30 3 * * 1,3"},
+			want: &pb.ReplicationOpts{Tagging: proto.Bool(true), Schedule: proto.String("30 3 * * 1,3")},
+		},
+		{
+			name: "update of another option keeps schedule",
+			args: []string{"update", "--acl=false"},
+			want: &pb.ReplicationOpts{Tagging: proto.Bool(true), Acl: proto.Bool(false), Schedule: proto.String("0 2 * * *")},
+		},
+		{
+			name: "unset removes schedule and keeps options",
+			args: []string{"update", "--unset", "schedule"},
+			want: &pb.ReplicationOpts{Tagging: proto.Bool(true)},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			args := append([]string{"repl"}, tc.args...)
+			out, err := runTestChorctl(t, server.URL, append(args, "-f", "one", "-t", "two", "-u", "u1")...)
+			r.NoError(err, out)
+			reqs := backend.takeRequests()
+			r.NotEmpty(reqs)
+			got := reqs[len(reqs)-1].(interface{ GetOpts() *pb.ReplicationOpts }).GetOpts()
+			r.True(proto.Equal(tc.want, got), "want %v, got %v", tc.want, got)
+		})
+	}
+}
+
+func TestCLIListsHideRestartHistory(t *testing.T) {
+	server, backend := newPolicyTestGateway(t, &policyTestServer{})
+	for _, args := range [][]string{{"repl"}, {"repl", "switch"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			r := require.New(t)
+			out, err := runTestChorctl(t, server.URL, args...)
+			r.NoError(err, out)
+			reqs := backend.takeRequests()
+			r.Len(reqs, 1)
+			r.True(reqs[0].(*pb.ListReplicationsRequest).HideRestartHistory)
+		})
+	}
+}
+
+func TestCLIReplStatus(t *testing.T) {
+	r := require.New(t)
+	server, _ := newPolicyTestGateway(t, &policyTestServer{repl: &pb.Replication{
+		Opts:           &pb.ReplicationOpts{Schedule: proto.String("0 2 * * *")},
+		RestartHistory: []string{"started_at: first", "started_at: second"},
+	}})
+	out, err := runTestChorctl(t, server.URL, "repl", "status", "-f", "one", "-t", "two", "-u", "u1", "-b", "b1")
+	r.NoError(err, out)
+	r.Regexp(`(?m)^NAME: +u1:one:b1->two:b1$`, out)
+	r.Regexp(`(?m)^OPTIONS: +schedule="0 2 \* \* \*"$`, out)
+	r.Regexp(`(?m)^RESTART_HISTORY: +started_at: first\n +started_at: second$`, out)
+}
+
 func TestCLIWorkerEndsWithNewline(t *testing.T) {
 	r := require.New(t)
 	server, _ := newPolicyTestGateway(t, &policyTestServer{})
@@ -293,6 +387,7 @@ type policyTestServer struct {
 	pb.UnimplementedPolicyServer
 
 	err      error
+	repl     *pb.Replication
 	requests []proto.Message
 	mu       sync.Mutex
 }
@@ -318,7 +413,10 @@ func (s *policyTestServer) AddReplication(_ context.Context, req *pb.AddReplicat
 
 func (s *policyTestServer) GetReplication(_ context.Context, req *pb.ReplicationID) (*pb.Replication, error) {
 	_, err := s.empty(req)
-	return &pb.Replication{Id: req}, err
+	res := &pb.Replication{}
+	proto.Merge(res, s.repl)
+	res.Id = req
+	return res, err
 }
 
 func (s *policyTestServer) ListReplications(_ context.Context, req *pb.ListReplicationsRequest) (*pb.ListReplicationsResponse, error) {

@@ -155,6 +155,10 @@ var errorHints = []struct {
 		"wait for the initial replication to finish; resume the replication if it is paused"},
 	{codes.InvalidArgument, "cannot create zero-downtime switch: replication is paused",
 		"resume the replication first with `chorctl repl resume`"},
+	{codes.InvalidArgument, "replication has a schedule, remove it first",
+		"remove the schedule with `chorctl repl update --unset schedule`"},
+	{codes.InvalidArgument, "cannot set schedule: replication has a switch",
+		"delete the switch with `chorctl repl switch delete`"},
 }
 
 func errorHint(code codes.Code, message string) string {
