@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 
 	"github.com/hibiken/asynq"
@@ -30,21 +31,29 @@ import (
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/objstore"
+	"github.com/clyso/chorus/pkg/ratelimit"
 	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/tasks"
+	"github.com/clyso/chorus/service/worker/copy"
 )
 
 const diffAlreadyExistsFormat = "%w: diff for this set of storage locations already exists"
 
+type ObjectCopyFunc func(ctx context.Context, id entity.UniversalReplicationID, obj dom.Object) error
+
 type DiffCtrl struct {
-	diffSvc  *DiffSvc
-	queueSvc tasks.QueueService
+	queueSvc  tasks.QueueService
+	diffSvc   *DiffSvc
+	copyS3    ObjectCopyFunc
+	copySwift ObjectCopyFunc
 }
 
-func NewDiffCtrl(svc *DiffSvc, queueSvc tasks.QueueService) *DiffCtrl {
+func NewDiffCtrl(svc *DiffSvc, copyS3, copySwift ObjectCopyFunc) *DiffCtrl {
 	return &DiffCtrl{
-		diffSvc:  svc,
-		queueSvc: queueSvc,
+		diffSvc:   svc,
+		queueSvc:  svc.queueSvc,
+		copyS3:    copyS3,
+		copySwift: copySwift,
 	}
 }
 
@@ -56,7 +65,7 @@ func (r *DiffCtrl) HandleDiff(ctx context.Context, t *asynq.Task) error {
 
 	for idx := range payload.Locations {
 		if err := r.queueSvc.EnqueueTask(ctx, tasks.DiffListObjectsPayload{
-			Locations:   payload.Locations,
+			DiffID:      payload.DiffID,
 			User:        payload.User,
 			Index:       idx,
 			Versioned:   payload.Versioned,
@@ -76,16 +85,15 @@ func (r *DiffCtrl) HandleDiffList(ctx context.Context, t *asynq.Task) error {
 		return fmt.Errorf("unable to unmarshal payload: %w: %w", err, asynq.SkipRetry)
 	}
 
-	diffID := r.diffIDFromMigrateLocations(payload.Locations)
 	settings := entity.NewDiffSettings(payload.User, payload.Versioned, payload.IgnoreSizes, payload.IgnoreEtags)
-	location := entity.NewDiffLocation(payload.Locations[payload.Index].Storage, payload.Locations[payload.Index].Bucket)
+	location := payload.Locations[payload.Index]
 
 	ctx = log.WithStorage(ctx, location.Storage)
 	ctx = log.WithBucket(ctx, location.Bucket)
 
 	payloadMaker := func(prefix string) tasks.DiffListVersionsPayload {
 		return tasks.DiffListVersionsPayload{
-			Locations:   payload.Locations,
+			DiffID:      payload.DiffID,
 			User:        payload.User,
 			Index:       payload.Index,
 			Prefix:      prefix,
@@ -94,7 +102,7 @@ func (r *DiffCtrl) HandleDiffList(ctx context.Context, t *asynq.Task) error {
 		}
 	}
 
-	if err := r.diffSvc.ProduceObjectTasks(ctx, diffID, settings, location, payload.Prefix, payloadMaker); err != nil {
+	if err := r.diffSvc.ProduceObjectTasks(ctx, payload.DiffID, settings, location, payload.Prefix, payloadMaker); err != nil {
 		return fmt.Errorf("unable to produce object tasks: %w", err)
 	}
 
@@ -107,12 +115,8 @@ func (r *DiffCtrl) HandleDiffListVersions(ctx context.Context, t *asynq.Task) er
 		return fmt.Errorf("unable to unmarshal payload: %w: %w", err, asynq.SkipRetry)
 	}
 
-	diffID := r.diffIDFromMigrateLocations(payload.Locations)
-	storage := payload.Locations[payload.Index].Storage
-	bucket := payload.Locations[payload.Index].Bucket
-
-	if err := r.diffSvc.AccountObjectVersions(ctx, diffID, payload.User,
-		entity.NewDiffLocation(storage, bucket), payload.Prefix, payload.IgnoreEtags, payload.IgnoreSizes); err != nil {
+	if err := r.diffSvc.AccountObjectVersions(ctx, payload.DiffID, payload.User,
+		payload.Locations[payload.Index], payload.Prefix, payload.IgnoreEtags, payload.IgnoreSizes); err != nil {
 		return fmt.Errorf("unable to account object versions: %w", err)
 	}
 
@@ -125,20 +129,19 @@ func (r *DiffCtrl) HandleDiffCollectObjects(ctx context.Context, t *asynq.Task) 
 		return fmt.Errorf("unable to unmarshal payload: %w: %w", err, asynq.SkipRetry)
 	}
 
-	diffID := r.diffIDFromMigrateLocations(payload.Locations)
-	source := entity.DiffLocation(payload.Locations[payload.SourceIndex])
+	source := payload.Locations[payload.SourceIndex]
 	for idx, destination := range payload.Locations {
 		if idx == payload.SourceIndex {
 			continue
 		}
 
-		diffFixID := entity.NewDiffFixID(diffID, entity.DiffLocation(destination))
+		diffFixID := entity.NewDiffFixID(payload.DiffID, destination)
 		if err := r.diffSvc.CollectObjectsToFix(ctx, diffFixID, source, payload.Versioned); err != nil {
 			return fmt.Errorf("unable to collect objects to fix: %w", err)
 		}
 
 		if err := r.queueSvc.EnqueueTask(ctx, tasks.DiffFixRemoveObjectsPayload{
-			Locations:   payload.Locations,
+			DiffID:      payload.DiffID,
 			SourceIndex: payload.SourceIndex,
 			RemoveIndex: idx,
 			StorageType: payload.StorageType,
@@ -158,9 +161,7 @@ func (r *DiffCtrl) HandleDiffRemoveObjects(ctx context.Context, t *asynq.Task) e
 		return fmt.Errorf("unable to unmarshal payload: %w: %w", err, asynq.SkipRetry)
 	}
 
-	diffID := r.diffIDFromMigrateLocations(payload.Locations)
-	toLocation := entity.DiffLocation(payload.Locations[payload.RemoveIndex])
-	diffFixID := entity.NewDiffFixID(diffID, toLocation)
+	diffFixID := entity.NewDiffFixID(payload.DiffID, payload.Locations[payload.RemoveIndex])
 	if err := r.diffSvc.RemoveDiffObjects(ctx, diffFixID, payload.User, payload.Versioned); err != nil {
 		return fmt.Errorf("unable to remove diff objects: %w", err)
 	}
@@ -178,52 +179,26 @@ func (r *DiffCtrl) HandleDiffEnsureObjectsRemoved(ctx context.Context, t *asynq.
 		return fmt.Errorf("unable to unmarshal payload: %w: %w", err, asynq.SkipRetry)
 	}
 
-	diffID := r.diffIDFromMigrateLocations(payload.Locations)
-	fromLocation := entity.DiffLocation(payload.Locations[payload.SourceIndex])
-	toLocation := entity.DiffLocation(payload.Locations[payload.RemoveIndex])
-	bucketReplID := entity.NewBucketReplicationPolicy(payload.User, fromLocation.Storage, fromLocation.Bucket, toLocation.Storage, toLocation.Bucket)
-	universalReplID := entity.UniversalFromBucketReplication(bucketReplID)
-	diffFixID := entity.NewDiffFixID(diffID, toLocation)
-
-	// diff fix queue is not generation-checked, so generation is 0
+	diffFixID := entity.NewDiffFixID(payload.DiffID, payload.Locations[payload.RemoveIndex])
 	payloadMaker := func(object string, isDir bool) (any, error) {
+		task := tasks.DiffFixCopyPayload{
+			DiffID:           payload.DiffID,
+			User:             payload.User,
+			SourceIndex:      payload.SourceIndex,
+			DestinationIndex: payload.RemoveIndex,
+			Object:           object,
+		}
 		switch payload.StorageType {
 		case dom.Swift:
 			if payload.Versioned {
 				return nil, fmt.Errorf("swift versioned objects are not supported: %w", asynq.SkipRetry)
 			}
-			task := tasks.DiffFixSwiftCopyPayload{
-				Locations: payload.Locations,
-				SwiftObjectMigrationPayload: tasks.SwiftObjectMigrationPayload{
-					Bucket:  fromLocation.Bucket,
-					ObjName: object,
-				},
-			}
-			task.SetReplicationID(universalReplID, 0)
-			return task, nil
+			return tasks.DiffFixSwiftCopyPayload(task), nil
 		case dom.S3:
 			if payload.Versioned && !isDir {
-				task := tasks.DiffFixS3ListVersionsPayload{
-					Locations: payload.Locations,
-					ListObjectVersionsPayload: tasks.ListObjectVersionsPayload{
-						Bucket: fromLocation.Bucket,
-						Prefix: object,
-					},
-				}
-				task.SetReplicationID(universalReplID, 0)
-				return task, nil
+				return tasks.DiffFixS3ListVersionsPayload(task), nil
 			}
-			task := tasks.DiffFixS3CopyPayload{
-				Locations: payload.Locations,
-				MigrateObjCopyPayload: tasks.MigrateObjCopyPayload{
-					Bucket: fromLocation.Bucket,
-					Obj: tasks.ObjPayload{
-						Name: object,
-					},
-				},
-			}
-			task.SetReplicationID(universalReplID, 0)
-			return task, nil
+			return tasks.DiffFixS3CopyPayload(task), nil
 		default:
 			return nil, fmt.Errorf("unknown storage type %s: %w", payload.StorageType, asynq.SkipRetry)
 		}
@@ -236,38 +211,151 @@ func (r *DiffCtrl) HandleDiffEnsureObjectsRemoved(ctx context.Context, t *asynq.
 	return nil
 }
 
-func (r *DiffCtrl) diffIDFromMigrateLocations(migrateLocations []tasks.MigrateLocation) entity.DiffID {
-	locationCount := len(migrateLocations)
-	locations := make([]entity.DiffLocation, 0, locationCount)
-	for _, payloadLocation := range migrateLocations {
-		locations = append(locations, entity.NewDiffLocation(payloadLocation.Storage, payloadLocation.Bucket))
+type diffFixCopy struct {
+	policy entity.BucketReplicationPolicy
+	tasks.DiffFixCopyPayload
+}
+
+func decodeDiffFixCopy(data []byte) (diffFixCopy, error) {
+	var p diffFixCopy
+	// Zero selects the first location, so an omitted index must start out of range.
+	p.SourceIndex = -1
+	p.DestinationIndex = -1
+	if err := json.Unmarshal(data, &p.DiffFixCopyPayload); err != nil {
+		return diffFixCopy{}, err
 	}
 
-	return entity.NewDiffID(locations...)
+	if p.SourceIndex < 0 || p.SourceIndex >= len(p.Locations) ||
+		p.DestinationIndex < 0 || p.DestinationIndex >= len(p.Locations) {
+		return diffFixCopy{}, fmt.Errorf("%w: invalid diff copy location index", dom.ErrInvalidArg)
+	}
+	if p.Object == "" {
+		return diffFixCopy{}, fmt.Errorf("%w: missing diff copy object", dom.ErrInvalidArg)
+	}
+
+	from := p.Locations[p.SourceIndex]
+	to := p.Locations[p.DestinationIndex]
+	p.policy = entity.NewBucketReplicationPolicy(p.User, from.Storage, from.Bucket, to.Storage, to.Bucket)
+	if err := p.policy.Validate(); err != nil {
+		return diffFixCopy{}, err
+	}
+	return p, nil
+}
+
+func (p diffFixCopy) versionID() entity.DiffFixVersionID {
+	id := entity.UniversalFromBucketReplication(p.policy)
+	object := entity.NewVersionedObjectID(id, p.policy.FromBucket, p.Object)
+	return entity.NewDiffFixVersionID(p.DiffID, object)
+}
+
+func (r *DiffCtrl) HandleDiffFixS3Copy(ctx context.Context, t *asynq.Task) error {
+	return copyDiffObject(ctx, t, r.copyS3)
+}
+
+func (r *DiffCtrl) HandleDiffFixSwiftCopy(ctx context.Context, t *asynq.Task) error {
+	return copyDiffObject(ctx, t, r.copySwift)
+}
+
+func copyDiffObject(ctx context.Context, t *asynq.Task, copyObject ObjectCopyFunc) error {
+	p, err := decodeDiffFixCopy(t.Payload())
+	if err != nil {
+		return fmt.Errorf("unable to decode diff object copy: %w: %w", err, asynq.SkipRetry)
+	}
+
+	obj := dom.Object{
+		Bucket: p.policy.FromBucket,
+		Name:   p.Object,
+	}
+	return copyObject(ctx, entity.UniversalFromBucketReplication(p.policy), obj)
+}
+
+func (r *DiffCtrl) HandleDiffFixS3ListVersions(ctx context.Context, t *asynq.Task) error {
+	p, err := decodeDiffFixCopy(t.Payload())
+	if err != nil {
+		return fmt.Errorf("unable to decode diff version listing: %w: %w", err, asynq.SkipRetry)
+	}
+
+	if err := r.diffSvc.listFixVersions(ctx, p.versionID(), p.policy); err != nil {
+		return fmt.Errorf("unable to list diff object versions: %w", err)
+	}
+
+	task := tasks.DiffFixS3CopyVersionsPayload(p.DiffFixCopyPayload)
+	if err := r.queueSvc.EnqueueTask(ctx, task); err != nil {
+		return fmt.Errorf("unable to enqueue diff version copy: %w", err)
+	}
+	return nil
+}
+
+func (r *DiffCtrl) HandleDiffFixS3CopyVersions(ctx context.Context, t *asynq.Task) error {
+	p, err := decodeDiffFixCopy(t.Payload())
+	if err != nil {
+		return fmt.Errorf("unable to decode diff version copy: %w: %w", err, asynq.SkipRetry)
+	}
+
+	ctx = log.WithBucket(ctx, p.policy.FromBucket)
+	ctx = log.WithUser(ctx, p.User)
+	if err := r.diffSvc.copyFixVersions(ctx, p.versionID(), p.policy); err != nil {
+		if copy.IsNonRetryableErr(err) {
+			return fmt.Errorf("unable to copy diff object versions: %w: %w", err, asynq.SkipRetry)
+		}
+		return fmt.Errorf("unable to copy diff object versions: %w", err)
+	}
+	return nil
 }
 
 type DiffSvc struct {
+	copySvc           copy.CopySvc
+	limit             ratelimit.RPM
+	objectLocker      *store.ObjectLocker
 	idStore           *store.DiffIDStore
 	settingsStore     *store.DiffSettingsStore
 	listStateStore    *store.DiffListStateStore
 	setStore          *store.DiffSetStore
 	fixCopySetStore   *store.DiffFixCopySetStore
 	fixRemoveSetStore *store.DiffFixRemoveSetStore
+	fixVersionsStore  *store.DiffFixVersionInfoStore
 	clients           objstore.Clients
 	queueSvc          tasks.QueueService
 }
 
-func NewDiffSvc(redisClient redis.Cmdable, clients objstore.Clients, queueSvc tasks.QueueService) *DiffSvc {
+func NewDiffSvc(redisClient redis.Cmdable, clients objstore.Clients, queueSvc tasks.QueueService,
+	copySvc copy.CopySvc, objectLocker *store.ObjectLocker, limit ratelimit.RPM) *DiffSvc {
 	return &DiffSvc{
+		copySvc:           copySvc,
+		objectLocker:      objectLocker,
+		limit:             limit,
 		idStore:           store.NewDiffIDStore(redisClient),
 		settingsStore:     store.NewDiffSettingsStore(redisClient),
 		listStateStore:    store.NewDiffListStateStore(redisClient),
 		setStore:          store.NewDiffSetStore(redisClient),
 		fixCopySetStore:   store.NewDiffFixCopySetStore(redisClient),
 		fixRemoveSetStore: store.NewDiffFixRemoveSetStore(redisClient),
+		fixVersionsStore:  store.NewDiffFixVersionInfoStore(redisClient),
 		clients:           clients,
 		queueSvc:          queueSvc,
 	}
+}
+
+func (r *DiffSvc) listFixVersions(ctx context.Context, id entity.DiffFixVersionID, policy entity.BucketReplicationPolicy) error {
+	tx := r.fixVersionsStore.TxExecutor()
+	inTx := r.fixVersionsStore.WithExecutor(tx)
+	return listVersions(ctx, r.copySvc, policy, id.ObjectID, tx, &inTx.RedisIDKeyList, id)
+}
+
+func (r *DiffSvc) copyFixVersions(ctx context.Context, id entity.DiffFixVersionID, policy entity.BucketReplicationPolicy) error {
+	// A completed copy may be redelivered after its list has been removed.
+	_, err := r.fixVersionsStore.GetLeft(ctx, id)
+	if errors.Is(err, dom.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("unable to check pending diff versions: %w", err)
+	}
+
+	if err := checkVersionCopyLimits(ctx, r.limit, policy); err != nil {
+		return err
+	}
+	return copyVersions(ctx, r.copySvc, r.objectLocker, policy, id.ObjectID, &r.fixVersionsStore.RedisIDKeyList, id)
 }
 
 func (r *DiffSvc) ShouldCheckVersions(ctx context.Context, user string, locations []entity.DiffLocation) (bool, error) {
@@ -428,6 +516,7 @@ func (r *DiffSvc) DeleteDiff(ctx context.Context, id entity.DiffID) error {
 	_ = r.listStateStore.WithExecutor(exec).DropIDsOp(ctx, tokens...)
 	_ = r.fixCopySetStore.WithExecutor(exec).DropIDsOp(ctx, tokens...)
 	_ = r.fixRemoveSetStore.WithExecutor(exec).DropIDsOp(ctx, tokens...)
+	_ = r.fixVersionsStore.WithExecutor(exec).DropIDsOp(ctx, tokens...)
 
 	if err := exec.Exec(ctx); err != nil {
 		return fmt.Errorf("unable to clean up diff data: %w", err)
@@ -626,16 +715,8 @@ func (r *DiffSvc) StartDiff(ctx context.Context, id entity.DiffID, settings enti
 		return fmt.Errorf("unable to register diff: %w", err)
 	}
 
-	taskLocations := make([]tasks.MigrateLocation, 0, len(id.Locations))
-	for _, location := range id.Locations {
-		taskLocations = append(taskLocations, tasks.MigrateLocation{
-			Storage: location.Storage,
-			Bucket:  location.Bucket,
-		})
-	}
-
 	diffTask := tasks.DiffPayload{
-		Locations:   taskLocations,
+		DiffID:      id,
 		User:        settings.User,
 		Versioned:   settings.Versioned,
 		IgnoreEtags: settings.IgnoreEtags,
@@ -684,24 +765,13 @@ func (r *DiffSvc) FixDiff(ctx context.Context, id entity.DiffID, source entity.D
 		return fmt.Errorf("%w: versioned Swift diff repair", dom.ErrNotImplemented)
 	}
 
-	sourceIdx := -1
-	taskLocations := make([]tasks.MigrateLocation, 0, len(id.Locations))
-	for idx, location := range id.Locations {
-		if location == source {
-			sourceIdx = idx
-		}
-		taskLocations = append(taskLocations, tasks.MigrateLocation{
-			Storage: location.Storage,
-			Bucket:  location.Bucket,
-		})
-	}
-
+	sourceIdx := slices.Index(id.Locations, source)
 	if sourceIdx < 0 {
 		return errors.New("unable to determine source index")
 	}
 
 	task := tasks.DiffFixCollectObjectsPayload{
-		Locations:   taskLocations,
+		DiffID:      id,
 		SourceIndex: sourceIdx,
 		StorageType: storageType,
 		Versioned:   status.Check.Settings.Versioned,

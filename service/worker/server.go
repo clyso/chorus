@@ -149,8 +149,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	copySvc := copy.NewS3CopySvc(conf.Worker.CopyPartConcurrency, credsSvc, clientRegistry, metricsSvc, policySvc.GetReplicationGenerationAndStatus)
 	versionedMigrationSvc := handler.NewVersionedMigrationSvc(copySvc, objectVersionInfoStore, objectLocker)
 
-	checkSvc := handler.NewDiffSvc(confRedis, clientRegistry, queueSvc)
-	checkCtrl := handler.NewDiffCtrl(checkSvc, queueSvc)
+	checkSvc := handler.NewDiffSvc(confRedis, clientRegistry, queueSvc, copySvc, objectLocker, limiter)
 
 	workerSvc := handler.New(conf.Worker, credsSvc, clientRegistry, versionSvc, copySvc, queueSvc, limiter, objectListStateStore, objectLocker, bucketLocker, replicationStatusLocker, versionedMigrationSvc)
 
@@ -224,6 +223,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	logger.Info().Msg("registered common workers")
 
 	// S3 workers
+	var copyS3 handler.ObjectCopyFunc
 	if len(conf.Storage.S3Storages()) != 0 {
 		mux.HandleFunc(tasks.TypeBucketCreate, workerSvc.HandleBucketCreate)
 		mux.HandleFunc(tasks.TypeBucketDelete, workerSvc.HandleBucketDelete)
@@ -242,14 +242,13 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 		mux.HandleFunc(tasks.TypeMigrateVersionedObject, workerSvc.HandleVersionedObjectMigration)
 		logger.Info().Msg("registered S3 versioned workers")
 
-		mux.HandleFunc(tasks.TypeDiffFixCopyS3, workerSvc.HandleMigrationObjCopy)
-		mux.HandleFunc(tasks.TypeDiffFixS3ListVersions, workerSvc.HandleObjectVersionList)
-		logger.Info().Msg("registered diff fix s3 workers")
+		copyS3 = workerSvc.CopyObject
 	} else {
 		logger.Info().Msg("s3 workers not registered: no s3 storage configured")
 	}
 
 	// swift workers
+	var copySwift handler.ObjectCopyFunc
 	if len(conf.Storage.SwiftStorages()) != 0 {
 		swiftMetaLocker := store.NewSwiftMetaLocker(lockRedis, conf.Lock.Overlap)
 		swiftWorkerSvc := swift_worker.New(conf.Worker, clientRegistry, bucketListStateStore, objectListStateStore, queueSvc, limiter, objectLocker, swiftMetaLocker, bucketLocker)
@@ -264,13 +263,13 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 		mux.HandleFunc(tasks.TypeSwiftObjectMigration, swiftWorkerSvc.HandleSwiftObjectMigration)
 		logger.Info().Msg("registered swift workers")
 
-		mux.HandleFunc(tasks.TypeDiffFixCopySwift, swiftWorkerSvc.HandleSwiftObjectMigration)
-		logger.Info().Msg("registered diff fix swift workers")
+		copySwift = swiftWorkerSvc.CopyObject
 	} else {
 		logger.Info().Msg("swift workers not registered: no swift storage configured")
 	}
 
 	// diff check
+	checkCtrl := handler.NewDiffCtrl(checkSvc, copyS3, copySwift)
 	mux.HandleFunc(tasks.TypeDiff, checkCtrl.HandleDiff)
 	mux.HandleFunc(tasks.TypeDiffListObjects, checkCtrl.HandleDiffList)
 	mux.HandleFunc(tasks.TypeDiffListVersions, checkCtrl.HandleDiffListVersions)
@@ -280,6 +279,14 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	mux.HandleFunc(tasks.TypeDiffFixCollectObjects, checkCtrl.HandleDiffCollectObjects)
 	mux.HandleFunc(tasks.TypeDiffFixRemoveObjects, checkCtrl.HandleDiffRemoveObjects)
 	mux.HandleFunc(tasks.TypeDiffFixEnsureRemove, checkCtrl.HandleDiffEnsureObjectsRemoved)
+	if copyS3 != nil {
+		mux.HandleFunc(tasks.TypeDiffFixCopyS3, checkCtrl.HandleDiffFixS3Copy)
+		mux.HandleFunc(tasks.TypeDiffFixS3ListVersions, checkCtrl.HandleDiffFixS3ListVersions)
+		mux.HandleFunc(tasks.TypeDiffFixS3CopyVersions, checkCtrl.HandleDiffFixS3CopyVersions)
+	}
+	if copySwift != nil {
+		mux.HandleFunc(tasks.TypeDiffFixCopySwift, checkCtrl.HandleDiffFixSwiftCopy)
+	}
 	logger.Info().Msg("registered diff fix workers")
 
 	server := util.NewServer()

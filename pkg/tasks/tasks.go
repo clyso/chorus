@@ -48,6 +48,7 @@ const (
 	TypeDiffFixCopyS3         = "diff:fix:copy:s3"
 	TypeDiffFixCopySwift      = "diff:fix:copy:swift"
 	TypeDiffFixS3ListVersions = "diff:fix:list_versions"
+	TypeDiffFixS3CopyVersions = "diff:fix:copy_versions"
 
 	TypeApiZeroDowntimeSwitch = "api:switch_zero_downtime"
 	TypeApiSwitchWithDowntime = "api:switch_w_downtime"
@@ -94,7 +95,8 @@ type TaskPayload interface {
 		DiffFixEnsureObjectsRemovedPayload |
 		DiffFixSwiftCopyPayload |
 		DiffFixS3CopyPayload |
-		DiffFixS3ListVersionsPayload
+		DiffFixS3ListVersionsPayload |
+		DiffFixS3CopyVersionsPayload
 }
 
 type ReplicationTask interface {
@@ -221,23 +223,18 @@ type ObjPayload struct {
 	Size        int64
 }
 
-type MigrateLocation struct {
-	Storage string
-	Bucket  string
-}
-
 type DiffPayload struct {
-	User        string
-	Locations   []MigrateLocation
+	User string
+	entity.DiffID
 	Versioned   bool
 	IgnoreEtags bool
 	IgnoreSizes bool
 }
 
 type DiffListObjectsPayload struct {
-	User        string
-	Prefix      string
-	Locations   []MigrateLocation
+	User   string
+	Prefix string
+	entity.DiffID
 	Index       int
 	Versioned   bool
 	IgnoreEtags bool
@@ -245,9 +242,9 @@ type DiffListObjectsPayload struct {
 }
 
 type DiffListVersionsPayload struct {
-	User        string
-	Prefix      string
-	Locations   []MigrateLocation
+	User   string
+	Prefix string
+	entity.DiffID
 	Index       int
 	IgnoreEtags bool
 	IgnoreSizes bool
@@ -256,7 +253,7 @@ type DiffListVersionsPayload struct {
 type DiffFixCollectObjectsPayload struct {
 	StorageType dom.StorageType
 	User        string
-	Locations   []MigrateLocation
+	entity.DiffID
 	SourceIndex int
 	Versioned   bool
 }
@@ -264,7 +261,7 @@ type DiffFixCollectObjectsPayload struct {
 type DiffFixRemoveObjectsPayload struct {
 	StorageType dom.StorageType
 	User        string
-	Locations   []MigrateLocation
+	entity.DiffID
 	SourceIndex int
 	RemoveIndex int
 	Versioned   bool
@@ -273,26 +270,24 @@ type DiffFixRemoveObjectsPayload struct {
 type DiffFixEnsureObjectsRemovedPayload struct {
 	StorageType dom.StorageType
 	User        string
-	Locations   []MigrateLocation
+	entity.DiffID
 	SourceIndex int
 	RemoveIndex int
 	Versioned   bool
 }
 
-type DiffFixSwiftCopyPayload struct {
-	Locations []MigrateLocation
-	SwiftObjectMigrationPayload
+type DiffFixCopyPayload struct {
+	User   string
+	Object string
+	entity.DiffID
+	SourceIndex      int
+	DestinationIndex int
 }
 
-type DiffFixS3CopyPayload struct {
-	MigrateObjCopyPayload
-	Locations []MigrateLocation
-}
-
-type DiffFixS3ListVersionsPayload struct {
-	ListObjectVersionsPayload
-	Locations []MigrateLocation
-}
+type DiffFixSwiftCopyPayload DiffFixCopyPayload
+type DiffFixS3CopyPayload DiffFixCopyPayload
+type DiffFixS3ListVersionsPayload DiffFixCopyPayload
+type DiffFixS3CopyVersionsPayload DiffFixCopyPayload
 
 type SwiftAccountUpdatePayload struct {
 	// Date of the server response. Not Account modification date, so it cannot be

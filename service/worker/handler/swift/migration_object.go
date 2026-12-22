@@ -23,18 +23,41 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/rs/zerolog"
 
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/swift"
 	"github.com/clyso/chorus/pkg/tasks"
 )
 
-func (s *svc) HandleSwiftObjectMigration(ctx context.Context, t *asynq.Task) (err error) {
-	// setup:
+func (s *svc) HandleSwiftObjectMigration(ctx context.Context, t *asynq.Task) error {
 	var p tasks.SwiftObjectMigrationPayload
-	if err = json.Unmarshal(t.Payload(), &p); err != nil {
+	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("SwiftObjectMigrationPayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
 	}
+
+	update := tasks.SwiftObjectUpdatePayload{
+		Bucket:       p.Bucket,
+		Object:       p.ObjName,
+		VersionID:    p.ObjVersion,
+		Etag:         p.ObjEtag,
+		LastModified: p.ObjLastModified,
+	}
+	update.SetReplicationID(p.ID, p.Generation)
+	return s.copyObjectContent(ctx, update)
+}
+
+func (s *svc) CopyObject(ctx context.Context, id entity.UniversalReplicationID, obj dom.Object) error {
+	update := tasks.SwiftObjectUpdatePayload{
+		Bucket:    obj.Bucket,
+		Object:    obj.Name,
+		VersionID: obj.Version,
+	}
+	update.SetReplicationID(id, 0)
+	return s.copyObjectContent(ctx, update)
+}
+
+func (s *svc) copyObjectContent(ctx context.Context, p tasks.SwiftObjectUpdatePayload) error {
 	logger := zerolog.Ctx(ctx)
 
 	// acquire rate limits for source and destination storage before proceeding
@@ -48,7 +71,7 @@ func (s *svc) HandleSwiftObjectMigration(ctx context.Context, t *asynq.Task) (er
 	}
 
 	// acquire lock for object update
-	lock, err := s.objectLocker.Lock(ctx, entity.NewObjectLockID(p.ID.FromStorage(), p.Bucket, p.ObjName))
+	lock, err := s.objectLocker.Lock(ctx, entity.NewObjectLockID(p.ID.FromStorage(), p.Bucket, p.Object))
 	if err != nil {
 		return err
 	}
@@ -56,14 +79,6 @@ func (s *svc) HandleSwiftObjectMigration(ctx context.Context, t *asynq.Task) (er
 
 	// sync object:
 	return lock.Do(ctx, time.Second*2, func() error {
-		task := tasks.SwiftObjectUpdatePayload{
-			Bucket:       p.Bucket,
-			Object:       p.ObjName,
-			VersionID:    p.ObjVersion,
-			Etag:         p.ObjEtag,
-			LastModified: p.ObjLastModified,
-		}
-		task.SetReplicationID(p.ID, p.Generation)
-		return s.ObjectUpdate(ctx, task)
+		return s.ObjectUpdate(ctx, p)
 	})
 }

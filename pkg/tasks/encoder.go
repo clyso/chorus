@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -42,8 +43,6 @@ type encoder[T TaskPayload] struct {
 	queue func(p T) string
 	// Uniq
 	taskType string
-	// Identifies that all eligible child tasks should inherit queue
-	inheritableQueue bool
 }
 
 func (e encoder[T]) Encode(ctx context.Context, payload T) (*asynq.Task, error) {
@@ -57,8 +56,6 @@ func (e encoder[T]) Encode(ctx context.Context, payload T) (*asynq.Task, error) 
 		inheritableQueue := replTask.GetInheritableQueue()
 		if inheritableQueue != "" {
 			queue = inheritableQueue
-		} else if e.inheritableQueue {
-			replTask.SetInheritableQueue(queue)
 		}
 	}
 	bytes, err := json.Marshal(&payload)
@@ -183,6 +180,10 @@ func enqueueAny(ctx context.Context, taskClient *asynq.Client, payload any) erro
 		return diffFixS3ListVersions.Enqueue(ctx, taskClient, *p)
 	case DiffFixS3ListVersionsPayload:
 		return diffFixS3ListVersions.Enqueue(ctx, taskClient, p)
+	case *DiffFixS3CopyVersionsPayload:
+		return diffFixS3CopyVersions.Enqueue(ctx, taskClient, *p)
+	case DiffFixS3CopyVersionsPayload:
+		return diffFixS3CopyVersions.Enqueue(ctx, taskClient, p)
 	case *SwiftAccountUpdatePayload:
 		return swiftAccountUpdate.Enqueue(ctx, taskClient, *p)
 	case SwiftAccountUpdatePayload:
@@ -338,154 +339,107 @@ var (
 	}
 	diff = encoder[DiffPayload]{
 		taskID: func(p DiffPayload) string {
-			locationTokens := make([]string, 0, len(p.Locations)*2)
-			for _, location := range p.Locations {
-				locationTokens = append(locationTokens, location.Storage, location.Bucket)
-			}
-			return toTaskID(append([]string{"diff:check"}, locationTokens...)...)
+			tokens := diffTaskTokens("diff:check", p.DiffID)
+			return toTaskID(tokens...)
 		},
 		queue: func(p DiffPayload) string {
-			locations := make([]entity.DiffLocation, 0, len(p.Locations))
-			for _, payloadLocation := range p.Locations {
-				locations = append(locations, entity.NewDiffLocation(payloadLocation.Storage, payloadLocation.Bucket))
-			}
-			diffID := entity.NewDiffID(locations...)
-			return DiffQueue(diffID)
+			return DiffQueue(p.DiffID)
 		},
 		taskType: TypeDiff,
 	}
 	diffListObjects = encoder[DiffListObjectsPayload]{
 		taskID: func(p DiffListObjectsPayload) string {
-			locationTokens := make([]string, 0, len(p.Locations)*2)
-			for _, location := range p.Locations {
-				locationTokens = append(locationTokens, location.Storage, location.Bucket)
-			}
-			return toTaskID(append(append([]string{"diff:lo"}, locationTokens...), strconv.Itoa(p.Index), p.Prefix)...)
+			tokens := diffTaskTokens("diff:lo", p.DiffID, strconv.Itoa(p.Index), p.Prefix)
+			return toTaskID(tokens...)
 		},
 		queue: func(p DiffListObjectsPayload) string {
-			locations := make([]entity.DiffLocation, 0, len(p.Locations))
-			for _, payloadLocation := range p.Locations {
-				locations = append(locations, entity.NewDiffLocation(payloadLocation.Storage, payloadLocation.Bucket))
-			}
-			diffID := entity.NewDiffID(locations...)
-			return DiffQueue(diffID)
+			return DiffQueue(p.DiffID)
 		},
 		taskType: TypeDiffListObjects,
 	}
 	diffListVersions = encoder[DiffListVersionsPayload]{
 		taskID: func(p DiffListVersionsPayload) string {
-			locationTokens := make([]string, 0, len(p.Locations)*2)
-			for _, location := range p.Locations {
-				locationTokens = append(locationTokens, location.Storage, location.Bucket)
-			}
-			return toTaskID(append(append([]string{"diff:lv"}, locationTokens...), strconv.Itoa(p.Index), p.Prefix)...)
+			tokens := diffTaskTokens("diff:lv", p.DiffID, strconv.Itoa(p.Index), p.Prefix)
+			return toTaskID(tokens...)
 		},
 		queue: func(p DiffListVersionsPayload) string {
-			locations := make([]entity.DiffLocation, 0, len(p.Locations))
-			for _, payloadLocation := range p.Locations {
-				locations = append(locations, entity.NewDiffLocation(payloadLocation.Storage, payloadLocation.Bucket))
-			}
-			diffID := entity.NewDiffID(locations...)
-			return DiffQueue(diffID)
+			return DiffQueue(p.DiffID)
 		},
 		taskType: TypeDiffListVersions,
 	}
 	diffFixCollectObjectsPayload = encoder[DiffFixCollectObjectsPayload]{
 		taskID: func(p DiffFixCollectObjectsPayload) string {
-			locationTokens := make([]string, 0, len(p.Locations)*2)
-			for _, location := range p.Locations {
-				locationTokens = append(locationTokens, location.Storage, location.Bucket)
-			}
-			return toTaskID(append([]string{"diff:fixcollect"}, locationTokens...)...)
+			tokens := diffTaskTokens("diff:fixcollect", p.DiffID)
+			return toTaskID(tokens...)
 		},
 		queue: func(p DiffFixCollectObjectsPayload) string {
-			locations := make([]entity.DiffLocation, 0, len(p.Locations))
-			for _, payloadLocation := range p.Locations {
-				locations = append(locations, entity.NewDiffLocation(payloadLocation.Storage, payloadLocation.Bucket))
-			}
-			diffID := entity.NewDiffID(locations...)
-			return DiffFixQueue(diffID)
+			return DiffFixQueue(p.DiffID)
 		},
 		taskType: TypeDiffFixCollectObjects,
 	}
 	diffFixRemoveObjects = encoder[DiffFixRemoveObjectsPayload]{
 		taskID: func(p DiffFixRemoveObjectsPayload) string {
-			locationTokens := make([]string, 0, len(p.Locations)*2)
-			for _, location := range p.Locations {
-				locationTokens = append(locationTokens, location.Storage, location.Bucket)
-			}
-			return toTaskID(append(append([]string{"diff:fixremove"}, locationTokens...), strconv.Itoa(p.RemoveIndex))...)
+			tokens := diffTaskTokens("diff:fixremove", p.DiffID, strconv.Itoa(p.RemoveIndex))
+			return toTaskID(tokens...)
 		},
 		queue: func(p DiffFixRemoveObjectsPayload) string {
-			locations := make([]entity.DiffLocation, 0, len(p.Locations))
-			for _, payloadLocation := range p.Locations {
-				locations = append(locations, entity.NewDiffLocation(payloadLocation.Storage, payloadLocation.Bucket))
-			}
-			diffID := entity.NewDiffID(locations...)
-			return DiffFixQueue(diffID)
+			return DiffFixQueue(p.DiffID)
 		},
 		taskType: TypeDiffFixRemoveObjects,
 	}
 	diffFixEnsureObjectsRemoved = encoder[DiffFixEnsureObjectsRemovedPayload]{
 		taskID: func(p DiffFixEnsureObjectsRemovedPayload) string {
-			locationTokens := make([]string, 0, len(p.Locations)*2)
-			for _, location := range p.Locations {
-				locationTokens = append(locationTokens, location.Storage, location.Bucket)
-			}
-			return toTaskID(append(append([]string{"diff:fixensure"}, locationTokens...), strconv.Itoa(p.RemoveIndex))...)
+			tokens := diffTaskTokens("diff:fixensure", p.DiffID, strconv.Itoa(p.RemoveIndex))
+			return toTaskID(tokens...)
 		},
 		queue: func(p DiffFixEnsureObjectsRemovedPayload) string {
-			locations := make([]entity.DiffLocation, 0, len(p.Locations))
-			for _, payloadLocation := range p.Locations {
-				locations = append(locations, entity.NewDiffLocation(payloadLocation.Storage, payloadLocation.Bucket))
-			}
-			diffID := entity.NewDiffID(locations...)
-			return DiffFixQueue(diffID)
+			return DiffFixQueue(p.DiffID)
 		},
 		taskType: TypeDiffFixEnsureRemove,
 	}
 	diffFixS3Copy = encoder[DiffFixS3CopyPayload]{
 		taskID: func(p DiffFixS3CopyPayload) string {
-			return toTaskID("diff:fixcopys3", p.ID.AsString(), p.Bucket, p.Obj.Name)
+			tokens := diffTaskTokens("diff:fixcopys3", p.DiffID,
+				strconv.Itoa(p.SourceIndex), strconv.Itoa(p.DestinationIndex), p.Object)
+			return toTaskID(tokens...)
 		},
 		queue: func(p DiffFixS3CopyPayload) string {
-			locations := make([]entity.DiffLocation, 0, len(p.Locations))
-			for _, payloadLocation := range p.Locations {
-				locations = append(locations, entity.NewDiffLocation(payloadLocation.Storage, payloadLocation.Bucket))
-			}
-			diffID := entity.NewDiffID(locations...)
-			return DiffFixQueue(diffID)
+			return DiffFixQueue(p.DiffID)
 		},
 		taskType: TypeDiffFixCopyS3,
 	}
 	diffFixSwiftCopy = encoder[DiffFixSwiftCopyPayload]{
 		taskID: func(p DiffFixSwiftCopyPayload) string {
-			return toTaskID("diff:fixcopyswift", p.ID.AsString(), p.Bucket, p.ObjName, p.ObjVersion)
+			tokens := diffTaskTokens("diff:fixcopyswift", p.DiffID,
+				strconv.Itoa(p.SourceIndex), strconv.Itoa(p.DestinationIndex), p.Object)
+			return toTaskID(tokens...)
 		},
 		queue: func(p DiffFixSwiftCopyPayload) string {
-			locations := make([]entity.DiffLocation, 0, len(p.Locations))
-			for _, payloadLocation := range p.Locations {
-				locations = append(locations, entity.NewDiffLocation(payloadLocation.Storage, payloadLocation.Bucket))
-			}
-			diffID := entity.NewDiffID(locations...)
-			return DiffFixQueue(diffID)
+			return DiffFixQueue(p.DiffID)
 		},
 		taskType: TypeDiffFixCopySwift,
 	}
 	diffFixS3ListVersions = encoder[DiffFixS3ListVersionsPayload]{
 		taskID: func(p DiffFixS3ListVersionsPayload) string {
-			return toTaskID("diff:fixlistversionss3", p.ID.AsString(), p.Bucket, p.Prefix)
+			tokens := diffTaskTokens("diff:fixlistversionss3", p.DiffID,
+				strconv.Itoa(p.SourceIndex), strconv.Itoa(p.DestinationIndex), p.Object)
+			return toTaskID(tokens...)
 		},
 		queue: func(p DiffFixS3ListVersionsPayload) string {
-			locations := make([]entity.DiffLocation, 0, len(p.Locations))
-			for _, payloadLocation := range p.Locations {
-				locations = append(locations, entity.NewDiffLocation(payloadLocation.Storage, payloadLocation.Bucket))
-			}
-			diffID := entity.NewDiffID(locations...)
-			return DiffFixQueue(diffID)
+			return DiffFixQueue(p.DiffID)
 		},
-		inheritableQueue: true,
-		taskType:         TypeDiffFixS3ListVersions,
+		taskType: TypeDiffFixS3ListVersions,
+	}
+	diffFixS3CopyVersions = encoder[DiffFixS3CopyVersionsPayload]{
+		taskID: func(p DiffFixS3CopyVersionsPayload) string {
+			tokens := diffTaskTokens("diff:fixcopyversionss3", p.DiffID,
+				strconv.Itoa(p.SourceIndex), strconv.Itoa(p.DestinationIndex), p.Object)
+			return toTaskID(tokens...)
+		},
+		queue: func(p DiffFixS3CopyVersionsPayload) string {
+			return DiffFixQueue(p.DiffID)
+		},
+		taskType: TypeDiffFixS3CopyVersions,
 	}
 	swiftAccountUpdate = encoder[SwiftAccountUpdatePayload]{
 		taskID: nil,
@@ -550,6 +504,18 @@ var (
 		taskType: TypeSwiftObjectMigration,
 	}
 )
+
+func diffTaskTokens(prefix string, id entity.DiffID, fields ...string) []string {
+	tokens := make([]string, 0, 1+2*len(id.Locations)+len(fields))
+	tokens = append(tokens, prefix)
+	for _, location := range id.Locations {
+		tokens = append(tokens, url.QueryEscape(location.Storage), url.QueryEscape(location.Bucket))
+	}
+	for _, field := range fields {
+		tokens = append(tokens, url.QueryEscape(field))
+	}
+	return tokens
+}
 
 func toTaskID(args ...string) string {
 	if len(args) == 0 {

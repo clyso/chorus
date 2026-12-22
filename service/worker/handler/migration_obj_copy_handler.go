@@ -35,88 +35,89 @@ import (
 	"github.com/clyso/chorus/service/worker/copy"
 )
 
-func (s *svc) HandleMigrationObjCopy(ctx context.Context, t *asynq.Task) (err error) {
+func (s *svc) HandleMigrationObjCopy(ctx context.Context, t *asynq.Task) error {
 	var p tasks.MigrateObjCopyPayload
-	if err = json.Unmarshal(t.Payload(), &p); err != nil {
+	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("MigrateObjCopyPayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
 	}
-	ctx = log.WithBucket(ctx, p.Bucket)
-	ctx = log.WithObjName(ctx, p.Obj.Name)
-	ctx = log.WithUser(ctx, p.ID.User())
-	logger := zerolog.Ctx(ctx)
-	fromBucket, toBucket := p.ID.FromToBuckets(p.Bucket)
 
-	// acquire rate limits for source and destination storage before proceeding
-	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3.HeadObject, s3.GetObject, s3.GetObjectAcl); err != nil {
-		logger.Debug().Err(err).Str(log.Storage, p.ID.FromStorage()).Msg("rate limit error")
-		return err
-	}
-	if err := s.rateLimit(ctx, p.ID.ToStorage(), s3.HeadObject, s3.PutObject, s3.PutObjectAcl); err != nil {
-		logger.Debug().Err(err).Str(log.Storage, p.ID.ToStorage()).Msg("rate limit error")
-		return err
-	}
-
-	domObj := dom.Object{
+	obj := dom.Object{
 		Bucket:  p.Bucket,
 		Name:    p.Obj.Name,
 		Version: p.Obj.VersionID,
 	}
+	if err := s.CopyObject(ctx, p.ID, obj); err != nil {
+		return fmt.Errorf("migration obj copy: %w", err)
+	}
+	return nil
+}
 
-	objectLockID := entity.NewVersionedObjectLockID(p.ID.ToStorage(), toBucket, p.Obj.Name, p.Obj.VersionID)
+func (s *svc) CopyObject(ctx context.Context, id entity.UniversalReplicationID, obj dom.Object) error {
+	ctx = log.WithBucket(ctx, obj.Bucket)
+	ctx = log.WithObjName(ctx, obj.Name)
+	ctx = log.WithUser(ctx, id.User())
+	logger := zerolog.Ctx(ctx)
+	fromBucket, toBucket := id.FromToBuckets(obj.Bucket)
+
+	// acquire rate limits for source and destination storage before proceeding
+	if err := s.rateLimit(ctx, id.FromStorage(), s3.HeadObject, s3.GetObject, s3.GetObjectAcl); err != nil {
+		logger.Debug().Err(err).Str(log.Storage, id.FromStorage()).Msg("rate limit error")
+		return err
+	}
+	if err := s.rateLimit(ctx, id.ToStorage(), s3.HeadObject, s3.PutObject, s3.PutObjectAcl); err != nil {
+		logger.Debug().Err(err).Str(log.Storage, id.ToStorage()).Msg("rate limit error")
+		return err
+	}
+
+	objectLockID := entity.NewVersionedObjectLockID(id.ToStorage(), toBucket, obj.Name, obj.Version)
 	lock, err := s.objectLocker.Lock(ctx, objectLockID)
 	if err != nil {
 		return err
 	}
 	defer lock.Release(ctx)
-	versions, err := s.versionSvc.GetObj(ctx, p.ID, domObj)
+
+	versions, err := s.versionSvc.GetObj(ctx, id, obj)
 	if err != nil {
-		return fmt.Errorf("migration obj copy: unable to get obj meta: %w", err)
+		return fmt.Errorf("unable to get obj meta: %w", err)
 	}
 	fromVer := versions.From
-	isDiffFix := t.Type() == tasks.TypeDiffFixCopyS3
+
 	// Version metadata is not checked: the object may have changed on the source or destination since it was
 	// synced, e.g. before a restart of the initial replication. CopyObject skips objects identical on the destination.
 	// 1. sync obj meta and content
 	resume := copy.ResumeVerified
-	if p.Obj.VersionID != "" {
+	if obj.Version != "" {
 		// tasks of other versions of the object can copy it at the same time
 		resume = copy.ResumeNever
 	}
+
+	from := copy.NewFile(id.FromStorage(), fromBucket, obj.Name)
+	to := copy.NewFile(id.ToStorage(), toBucket, obj.Name)
 	err = lock.Do(ctx, time.Second*2, func() error {
-		return s.copySvc.CopyObject(ctx, p.ID, copy.File{
-			Storage: p.ID.FromStorage(),
-			Bucket:  fromBucket,
-			Name:    p.Obj.Name,
-		}, copy.File{
-			Storage: p.ID.ToStorage(),
-			Bucket:  toBucket,
-			Name:    p.Obj.Name,
-		}, resume)
+		return s.copySvc.CopyObject(ctx, id, from, to, resume)
 	})
 	if err != nil {
 		if errors.Is(err, dom.ErrNotFound) {
-			logger.Info().Msg("migration obj copy: skip object sync: object missing in source")
+			logger.Info().Msg("skip object sync: object missing in source")
 			return nil
 		}
 		if copy.IsNonRetryableErr(err) {
-			return fmt.Errorf("migration obj copy: unable to copy object: %w: %w", err, asynq.SkipRetry)
+			return fmt.Errorf("unable to copy object: %w: %w", err, asynq.SkipRetry)
 		}
-		return fmt.Errorf("migration obj copy: unable to copy object: %w", err)
+		return fmt.Errorf("unable to copy object: %w", err)
 	}
 
 	if fromVer != 0 {
-		destination := meta.Destination{Storage: p.ID.ToStorage(), Bucket: toBucket}
-		err = s.versionSvc.UpdateIfGreater(ctx, p.ID, domObj, destination, fromVer)
+		destination := meta.Destination{
+			Storage: id.ToStorage(),
+			Bucket:  toBucket,
+		}
+		err = s.versionSvc.UpdateIfGreater(ctx, id, obj, destination, fromVer)
 		// already exists: the destination version is fromVer or newer
 		if err != nil && !errors.Is(err, dom.ErrAlreadyExists) {
-			return fmt.Errorf("migration obj copy: unable to update obj meta: %w", err)
+			return fmt.Errorf("unable to update obj meta: %w", err)
 		}
 	}
-	if isDiffFix {
-		logger.Info().Msg("diff fix copy: object copied successfully")
-	} else {
-		logger.Info().Msg("migration obj copy: done")
-	}
-
+	logger.Info().Msg("object copied successfully")
 	return nil
 }

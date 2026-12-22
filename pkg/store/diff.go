@@ -334,3 +334,47 @@ func NewDiffFixRemoveSetStore(client redis.Cmdable) *DiffFixRemoveSetStore {
 func (r *DiffFixRemoveSetStore) WithExecutor(exec Executor[redis.Pipeliner]) *DiffFixRemoveSetStore {
 	return NewDiffFixRemoveSetStore(exec.Get())
 }
+
+func tokensToDiffFixVersionID(tokens []string) (entity.DiffFixVersionID, error) {
+	if len(tokens) != 4 {
+		return entity.DiffFixVersionID{}, fmt.Errorf("%w: expected 4 diff fix version ID fields, got %d", dom.ErrInternal, len(tokens))
+	}
+
+	report, err := TokensToDiffIDConverter(tokens[:1])
+	if err != nil {
+		return entity.DiffFixVersionID{}, fmt.Errorf("unable to parse diff ID: %w", err)
+	}
+	object, err := TokensToObjectVersionIDConverter(tokens[1:])
+	if err != nil {
+		return entity.DiffFixVersionID{}, fmt.Errorf("unable to parse versioned object ID: %w", err)
+	}
+	return entity.NewDiffFixVersionID(report, object), nil
+}
+
+func diffFixVersionIDToTokens(id entity.DiffFixVersionID) ([]string, error) {
+	report, err := DiffIDToTokensConverter(id.DiffID)
+	if err != nil {
+		return nil, fmt.Errorf("unable to get diff ID tokens: %w", err)
+	}
+	object, err := ObjectVersionIDToTokensConverter(id.ObjectID)
+	if err != nil {
+		return nil, fmt.Errorf("unable to get versioned object ID tokens: %w", err)
+	}
+	return append(report, object...), nil
+}
+
+type DiffFixVersionInfoStore struct {
+	RedisIDKeyList[entity.DiffFixVersionID, entity.ObjectVersionInfo]
+}
+
+func NewDiffFixVersionInfoStore(client redis.Cmdable) *DiffFixVersionInfoStore {
+	return &DiffFixVersionInfoStore{
+		*NewRedisIDKeyList(client, "cc:fixversions",
+			diffFixVersionIDToTokens, tokensToDiffFixVersionID,
+			ObjectVersionInfoToStringConverter, StringToObjectVersionInfoConverter),
+	}
+}
+
+func (r *DiffFixVersionInfoStore) WithExecutor(exec Executor[redis.Pipeliner]) *DiffFixVersionInfoStore {
+	return NewDiffFixVersionInfoStore(exec.Get())
+}
