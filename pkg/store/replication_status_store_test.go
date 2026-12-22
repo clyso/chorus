@@ -471,13 +471,14 @@ func replicationStatusOptions(s entity.ReplicationStatus) entity.ReplicationStat
 		Lifecycle:         s.Lifecycle,
 		Policy:            s.Policy,
 		PreserveACLGrants: s.PreserveACLGrants,
+		Schedule:          s.Schedule,
 	}
 }
 
 func TestReplicationStatusOptions(t *testing.T) {
 	bucketID := entity.NewBucketReplicationPolicy("u1", "s1", "b1", "s2", "b2")
 	userID := entity.NewUserReplicationPolicy("u1", "s1", "s2")
-	opts := entity.ReplicationStatus{Versioning: nil, Tagging: new(false), ACL: new(true), Policy: new(true)}
+	opts := entity.ReplicationStatus{Versioning: nil, Tagging: new(false), ACL: new(true), Policy: new(true), Schedule: new("0 0 * * *")}
 
 	t.Run("bucket status round-trips nil, false and true", func(t *testing.T) {
 		r := require.New(t)

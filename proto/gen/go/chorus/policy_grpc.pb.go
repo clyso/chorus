@@ -81,7 +81,9 @@ type PolicyClient interface {
 	// GetReplication and send them with your changes.
 	// Errors:
 	//   - NOT_FOUND: the replication does not exist.
-	//   - INVALID_ARGUMENT: the replication is archived.
+	//   - INVALID_ARGUMENT: the replication is archived, the schedule is not a
+	//   valid cron expression, or a schedule is set for a replication with a
+	//   switch.
 	UpdateReplicationOptions(ctx context.Context, in *UpdateReplicationOptionsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Switches source<->destination replication targets without downtime.
 	// Zero-downtime switch will take effect immediately on chorus proxy:
@@ -97,6 +99,7 @@ type PolicyClient interface {
 	//   - replication must exist
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
+	//   - replication must not have a schedule (see ReplicationOpts)
 	//   - no existing switch must exist for given replication. Zero downtime
 	//   switch cannot be updated. Use DeleteBucketSwitch in this case.
 	SwitchWithZeroDowntime(ctx context.Context, in *SwitchZeroDowntimeRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -115,6 +118,7 @@ type PolicyClient interface {
 	//   - replication must exist
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
+	//   - replication must not have a schedule (see ReplicationOpts)
 	//   - switch is not started. Use DeleteBucketSwitch in this case.
 	SwitchWithDowntime(ctx context.Context, in *SwitchDowntimeRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Deletes Switch with following implications:
@@ -404,7 +408,9 @@ type PolicyServer interface {
 	// GetReplication and send them with your changes.
 	// Errors:
 	//   - NOT_FOUND: the replication does not exist.
-	//   - INVALID_ARGUMENT: the replication is archived.
+	//   - INVALID_ARGUMENT: the replication is archived, the schedule is not a
+	//   valid cron expression, or a schedule is set for a replication with a
+	//   switch.
 	UpdateReplicationOptions(context.Context, *UpdateReplicationOptionsRequest) (*emptypb.Empty, error)
 	// Switches source<->destination replication targets without downtime.
 	// Zero-downtime switch will take effect immediately on chorus proxy:
@@ -420,6 +426,7 @@ type PolicyServer interface {
 	//   - replication must exist
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
+	//   - replication must not have a schedule (see ReplicationOpts)
 	//   - no existing switch must exist for given replication. Zero downtime
 	//   switch cannot be updated. Use DeleteBucketSwitch in this case.
 	SwitchWithZeroDowntime(context.Context, *SwitchZeroDowntimeRequest) (*emptypb.Empty, error)
@@ -438,6 +445,7 @@ type PolicyServer interface {
 	//   - replication must exist
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
+	//   - replication must not have a schedule (see ReplicationOpts)
 	//   - switch is not started. Use DeleteBucketSwitch in this case.
 	SwitchWithDowntime(context.Context, *SwitchDowntimeRequest) (*emptypb.Empty, error)
 	// Deletes Switch with following implications:

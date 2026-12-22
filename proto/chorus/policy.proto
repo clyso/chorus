@@ -52,7 +52,9 @@ service Policy {
   // GetReplication and send them with your changes.
   // Errors:
   //   - NOT_FOUND: the replication does not exist.
-  //   - INVALID_ARGUMENT: the replication is archived.
+  //   - INVALID_ARGUMENT: the replication is archived, the schedule is not a
+  //   valid cron expression, or a schedule is set for a replication with a
+  //   switch.
   rpc UpdateReplicationOptions(UpdateReplicationOptionsRequest)
       returns (google.protobuf.Empty);
 
@@ -70,6 +72,7 @@ service Policy {
   //   - replication must exist
   //   - replication must be proxy-based (agent replication is not supported)
   //   - for bucket-level replication, from/to bucket names must be the same
+  //   - replication must not have a schedule (see ReplicationOpts)
   //   - no existing switch must exist for given replication. Zero downtime
   //   switch cannot be updated. Use DeleteBucketSwitch in this case.
   rpc SwitchWithZeroDowntime(SwitchZeroDowntimeRequest)
@@ -90,6 +93,7 @@ service Policy {
   //   - replication must exist
   //   - replication must be proxy-based (agent replication is not supported)
   //   - for bucket-level replication, from/to bucket names must be the same
+  //   - replication must not have a schedule (see ReplicationOpts)
   //   - switch is not started. Use DeleteBucketSwitch in this case.
   rpc SwitchWithDowntime(SwitchDowntimeRequest) returns (google.protobuf.Empty);
 
@@ -216,6 +220,17 @@ message ReplicationOpts {
   // Used only when ACLs are copied (see acl).
   optional bool preserve_acl_grants = 8;
 
+  // OPTIONAL: cron expression, e.g. "0 1 * * *". The replication is restarted
+  // on this schedule, as with RestartReplication. If not set, it is restarted
+  // only by RestartReplication calls. Times are in the local time zone of the
+  // chorus worker.
+  // A restart is due when a scheduled time has passed since the replication
+  // was created or last restarted, whichever is later. So a schedule added to
+  // an old replication can restart it right away. A due restart waits while
+  // the replication is paused or the source is still being listed. Scheduled
+  // times missed in the meantime result in one restart.
+  optional string schedule = 9;
+
   // TODO: implement for https://github.com/clyso/chorus/issues/141
   // message OriginToMeta {
   //   // OPTIONAL: If set, chorus will copy source object creation date
@@ -234,7 +249,7 @@ message ReplicationOpts {
   //
   // // OPTIONAL: allows to copy internal source object properties
   // // as user metadata on destination objects.
-  // optional OriginToMeta origin_to_meta = 9;
+  // optional OriginToMeta origin_to_meta = 10;
 }
 
 // Filters replications list.
@@ -245,6 +260,8 @@ message ListReplicationsRequest {
   bool hide_bucket_replications = 2;
   // if true, replications will be listed without switch info.
   bool hide_switch_info = 3;
+  // if true, replications will be listed without restart history.
+  bool hide_restart_history = 5;
 
   // OPTIONAL: filter to apply to replications list.
   Filter filter = 4;
@@ -344,8 +361,17 @@ message Replication {
   // destination. Errors are in the worker logs. Not reset by
   // RestartReplication.
   int64 events_failed = 20;
-  // Time of the last RestartReplication call.
+  // Time of the last restart, by a RestartReplication call or by schedule.
   optional google.protobuf.Timestamp restarted_at = 21;
+  // Time when initial replication was found done. It is checked periodically,
+  // so it can be set some time after is_init_done becomes true. Not set until
+  // then, and removed by a restart.
+  optional google.protobuf.Timestamp init_done_at = 22;
+  // Past restarts, the oldest first. Each entry describes the initial
+  // replication that the restart replaced: when it started and was done (empty
+  // if it was not), and its init_obj_failed and init_list_failed. The number of
+  // entries is limited by the chorus worker config.
+  repeated string restart_history = 23;
 }
 
 // Request list of bucket available for replication for given user and from/to

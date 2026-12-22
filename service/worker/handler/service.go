@@ -39,10 +39,12 @@ type Config struct {
 	SwiftRetryInterval       time.Duration  `yaml:"swiftRetryInterval"`
 	PauseRetryInterval       time.Duration  `yaml:"pauseRetryInterval"`
 	SwitchRetryInterval      time.Duration  `yaml:"switchRetryInterval"`
+	SchedulePollInterval     time.Duration  `yaml:"schedulePollInterval"`
 	QueueUpdateInterval      time.Duration  `yaml:"queueUpdateInterval"`
 	TaskCheckInterval        time.Duration  `yaml:"taskCheckInterval"`
 	DelayedTaskCheckInterval time.Duration  `yaml:"delayedTaskCheckInterval"`
 	CopyPartConcurrency      int            `yaml:"copyPartConcurrency"`
+	RestartHistorySize       int            `yaml:"restartHistorySize"`
 	CustomErrRetryInterval   *time.Duration `yaml:"customErrRetryInterval,omitempty"`
 	// CustomMaxRetry lowers the max retry of replication tasks: a task is dropped after this many retries.
 	CustomMaxRetry *int `yaml:"customMaxRetry,omitempty"`
@@ -57,6 +59,12 @@ func (c *Config) Validate() error {
 	}
 	if c.SwitchRetryInterval <= 0 {
 		return fmt.Errorf("switchRetryInterval must be greater than 0")
+	}
+	if c.SchedulePollInterval <= 0 {
+		return fmt.Errorf("schedulePollInterval must be greater than 0")
+	}
+	if c.RestartHistorySize < 0 {
+		return fmt.Errorf("restartHistorySize must not be negative")
 	}
 	if c.QueueUpdateInterval <= 0 {
 		return fmt.Errorf("queueUpdateInterval must be greater than 0")

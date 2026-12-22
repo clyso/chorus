@@ -21,8 +21,13 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/require"
+
+	"github.com/clyso/chorus/pkg/dom"
+	"github.com/clyso/chorus/pkg/tasks"
 )
 
 func TestIsTaskCanceled(t *testing.T) {
@@ -49,4 +54,17 @@ func TestIsTaskCanceled(t *testing.T) {
 			r.Equal(tt.want, isTaskCanceled(tt.ctx, tt.err))
 		})
 	}
+}
+
+func TestRetryDelayFunc(t *testing.T) {
+	delay := retryDelayFunc(fallbackRetryDelay(nil), time.Minute)
+	schedule := asynq.NewTask(tasks.TypeApiReplicationSchedule, nil)
+	other := asynq.NewTask(tasks.TypeApiReplicationRestart, nil)
+	rateLimit := &dom.ErrRateLimitExceeded{RetryIn: time.Second}
+
+	r := require.New(t)
+	r.Equal(time.Minute, delay(20, asynq.ErrLeaseExpired, schedule), "delay of the schedule task does not grow")
+	r.Equal(time.Second, delay(20, rateLimit, schedule))
+	r.Equal(time.Second, delay(20, rateLimit, other))
+	r.Greater(delay(20, asynq.ErrLeaseExpired, other), time.Hour)
 }

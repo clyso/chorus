@@ -202,6 +202,25 @@ func (r *RedisIDKeyList[ID, V]) AddRight(ctx context.Context, id ID, values ...V
 	return r.AddRightOp(ctx, id, values...).Get()
 }
 
+// TrimLeftOp removes elements from the left until at most size of them remain. Keeps all if size is 0.
+func (r *RedisIDKeyList[ID, V]) TrimLeftOp(ctx context.Context, id ID, size int) OperationStatus {
+	key, err := r.MakeKey(id)
+	if err != nil {
+		return NewRedisFailedOperationStatus(fmt.Errorf("unable to make key: %w", err))
+	}
+
+	cmd := r.client.LTrim(ctx, key, -int64(size), -1)
+
+	collectFunc := func() error {
+		if err := cmd.Err(); err != nil {
+			return fmt.Errorf("unable to trim list: %w", err)
+		}
+		return nil
+	}
+
+	return NewRedisOperationStatus(collectFunc)
+}
+
 func (r *RedisIDKeyList[ID, V]) FindOp(ctx context.Context, id ID, value V) OperationResult[int64] {
 	key, err := r.MakeKey(id)
 	if err != nil {

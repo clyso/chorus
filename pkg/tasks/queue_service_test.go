@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -808,4 +809,20 @@ func Test_queueService_RemoveTasks(t *testing.T) {
 		_, err = client.EnqueueContext(ctx, asynq.NewTask("test-task", nil), asynq.Queue(queue), asynq.TaskID(id), asynq.ProcessIn(time.Hour))
 		r.NoError(err, "ID of removed task %s can be reused", id)
 	}
+}
+
+func Test_ReplicationScheduleTask_Enqueue(t *testing.T) {
+	r := require.New(t)
+	c := testutil.SetupRedis(t)
+	inspector := asynq.NewInspectorFromRedisClient(c)
+	defer inspector.Close()
+	client := asynq.NewClientFromRedisClient(c)
+	defer client.Close()
+	qs := NewQueueService(client, inspector)
+	r.NoError(qs.EnqueueTask(t.Context(), ReplicationSchedulePayload{}))
+	r.NoError(qs.EnqueueTask(t.Context(), ReplicationSchedulePayload{}), "every worker enqueues the task")
+	pending, err := inspector.ListPendingTasks(string(QueueAPI))
+	r.NoError(err)
+	r.Len(pending, 1)
+	r.Equal(math.MaxInt32, pending[0].MaxRetry, "retries must not run out: asynq would archive the task")
 }

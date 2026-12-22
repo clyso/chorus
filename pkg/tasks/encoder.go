@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
 	"strconv"
@@ -33,6 +34,8 @@ import (
 
 const (
 	taskTimeout = time.Hour * 8 // overrides asynq default task timeout (30m)
+
+	replicationScheduleTaskID = "api:rs"
 )
 
 // encoder contains metadata for task payload.
@@ -44,6 +47,8 @@ type encoder[T TaskPayload] struct {
 	queue func(p T) string
 	// Uniq
 	taskType string
+	// An archived task keeps its ID and blocks later enqueues, so retry without limit.
+	neverArchive bool
 }
 
 func (e encoder[T]) Encode(ctx context.Context, payload T) (*asynq.Task, error) {
@@ -70,6 +75,9 @@ func (e encoder[T]) Encode(ctx context.Context, payload T) (*asynq.Task, error) 
 			return nil, fmt.Errorf("%w: task ID generator returned empty task ID", dom.ErrInternal)
 		}
 		optionList = append(optionList, asynq.TaskID(id))
+	}
+	if e.neverArchive {
+		optionList = append(optionList, asynq.MaxRetry(math.MaxInt32))
 	}
 	return asynq.NewTask(e.taskType, bytes, optionList...), nil
 }
@@ -145,6 +153,14 @@ func enqueueAny(ctx context.Context, taskClient *asynq.Client, payload any) erro
 		return switchWithDowntime.Enqueue(ctx, taskClient, *p)
 	case SwitchWithDowntimePayload:
 		return switchWithDowntime.Enqueue(ctx, taskClient, p)
+	case *ReplicationSchedulePayload:
+		return replicationSchedule.Enqueue(ctx, taskClient, *p)
+	case ReplicationSchedulePayload:
+		return replicationSchedule.Enqueue(ctx, taskClient, p)
+	case *ReplicationRestartPayload:
+		return replicationRestart.Enqueue(ctx, taskClient, *p)
+	case ReplicationRestartPayload:
+		return replicationRestart.Enqueue(ctx, taskClient, p)
 	case *DiffPayload:
 		return diff.Enqueue(ctx, taskClient, *p)
 	case DiffPayload:
@@ -337,6 +353,25 @@ var (
 			return string(QueueAPI)
 		},
 		taskType: TypeApiSwitchWithDowntime,
+	}
+	replicationSchedule = encoder[ReplicationSchedulePayload]{
+		taskID: func(ReplicationSchedulePayload) string {
+			return replicationScheduleTaskID
+		},
+		queue: func(ReplicationSchedulePayload) string {
+			return string(QueueAPI)
+		},
+		taskType:     TypeApiReplicationSchedule,
+		neverArchive: true,
+	}
+	replicationRestart = encoder[ReplicationRestartPayload]{
+		taskID: func(p ReplicationRestartPayload) string {
+			return toTaskID("api:rr", p.ID.AsTokens())
+		},
+		queue: func(ReplicationRestartPayload) string {
+			return string(QueueAPI)
+		},
+		taskType: TypeApiReplicationRestart,
 	}
 	diff = encoder[DiffPayload]{
 		taskID: func(p DiffPayload) string {

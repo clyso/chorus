@@ -54,6 +54,7 @@ func replicationStatusOptions(s entity.ReplicationStatus) entity.ReplicationStat
 		Lifecycle:         s.Lifecycle,
 		Policy:            s.Policy,
 		PreserveACLGrants: s.PreserveACLGrants,
+		Schedule:          s.Schedule,
 	}
 }
 
@@ -147,18 +148,18 @@ func deleteTestReplication(t *testing.T, svc *policySvc, id entity.UniversalRepl
 }
 
 func Test_UpdateReplicationOptions(t *testing.T) {
-	created := entity.ReplicationOptions{EventSource: dom.EventSourceWebhook, AgentURL: "url", Tagging: new(true), ACL: new(false), Lifecycle: new(true)}
-	createdOpts := entity.ReplicationStatus{Tagging: new(true), ACL: new(false), Lifecycle: new(true)}
+	created := entity.ReplicationOptions{EventSource: dom.EventSourceWebhook, AgentURL: "url", Tagging: new(true), ACL: new(false), Lifecycle: new(true), Schedule: new("0 0 * * *")}
+	createdOpts := entity.ReplicationStatus{Tagging: new(true), ACL: new(false), Lifecycle: new(true), Schedule: new("0 0 * * *")}
 	for name, id := range map[string]entity.UniversalReplicationID{"user": testUserReplID, "bucket": testBucketReplID} {
 		t.Run(name+" replaces all options", func(t *testing.T) {
 			r := require.New(t)
 			svc := newTestService(t, testutil.SetupRedis(t), &tasks.QueueServiceMock{}, "main", false)
 			addTestReplication(t, svc, id, created)
 
-			r.NoError(svc.UpdateReplicationOptions(t.Context(), id, entity.ReplicationOptions{Tagging: new(false), Policy: new(true)}))
+			r.NoError(svc.UpdateReplicationOptions(t.Context(), id, entity.ReplicationOptions{Tagging: new(false), Policy: new(true), Schedule: new("0 1 * * *")}))
 			info, err := svc.GetReplicationPolicyInfoExtended(t.Context(), id)
 			r.NoError(err)
-			r.Equal(entity.ReplicationStatus{Tagging: new(false), Policy: new(true)}, replicationStatusOptions(*info.ReplicationStatus), "options not in update are removed")
+			r.Equal(entity.ReplicationStatus{Tagging: new(false), Policy: new(true), Schedule: new("0 1 * * *")}, replicationStatusOptions(*info.ReplicationStatus), "options not in update are removed")
 			r.Equal(string(dom.EventSourceWebhook), info.EventSource, "update keeps event source")
 			r.Equal("url", info.AgentURL, "update keeps agent URL")
 

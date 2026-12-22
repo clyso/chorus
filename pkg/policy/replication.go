@@ -39,13 +39,24 @@ type ReplicationSvc interface {
 	// IncrementReplicationFailed counts a task of the given replication queue that was dropped after its last failed attempt.
 	// Returns dom.ErrNotFound if the replication status does not exist.
 	IncrementReplicationFailed(ctx context.Context, id entity.UniversalReplicationID, queue tasks.Queue) error
-	// RestartReplication sets the restart time and resets the failed counters of the initial replication.
-	// The caller then restarts the listing and must hold the user and replication locks.
+	// CheckRestart returns the replication status to pass to MarkRestarted after the listing is restarted.
+	// The caller must hold the user and replication locks until then.
 	// Returns dom.ErrNotFound if the replication or its policy does not exist,
 	// and dom.ErrInvalidArg if it is archived, paused or has a switch in progress.
-	RestartReplication(ctx context.Context, id entity.UniversalReplicationID) error
+	CheckRestart(ctx context.Context, id entity.UniversalReplicationID) (entity.ReplicationStatus, error)
+	// MarkRestarted moves the result of the initial replication from the status to the restart history.
+	// prev is the status returned by CheckRestart. History keeps the last historySize entries, all if it is 0.
+	MarkRestarted(ctx context.Context, id entity.UniversalReplicationID, prev entity.ReplicationStatus, historySize int) error
+	// GetRestartHistory returns the restart history of each given replication, the oldest restart first.
+	GetRestartHistory(ctx context.Context, ids ...entity.UniversalReplicationID) ([][]string, error)
+	// SetInitDone sets init_done_at. The caller must hold the replication lock.
+	// Returns dom.ErrNotFound if the replication status does not exist.
+	SetInitDone(ctx context.Context, id entity.UniversalReplicationID) error
+	// ListReplicationIDs returns all user replications and bucket replications of the given users, archived ones included.
+	ListReplicationIDs(ctx context.Context, users []string) ([]entity.UniversalReplicationID, error)
 	// UpdateReplicationOptions replaces the options of an existing replication. AgentURL and EventSource of opts are ignored.
 	// The caller must hold the user and replication locks.
+	// Returns dom.ErrInvalidArg if the replication is archived, or if opts have a schedule and the replication has a switch.
 	UpdateReplicationOptions(ctx context.Context, id entity.UniversalReplicationID, opts entity.ReplicationOptions) error
 
 	// user replication policies
@@ -190,39 +201,110 @@ func (r *policySvc) IncrementReplicationFailed(ctx context.Context, id entity.Un
 	return nil
 }
 
-func (r *policySvc) RestartReplication(ctx context.Context, id entity.UniversalReplicationID) error {
+func (r *policySvc) CheckRestart(ctx context.Context, id entity.UniversalReplicationID) (entity.ReplicationStatus, error) {
 	info, err := r.GetReplicationPolicyInfoExtended(ctx, id)
 	if err != nil {
-		return err
+		return entity.ReplicationStatus{}, err
 	}
 	if info.IsArchived {
-		return fmt.Errorf("%w: archived replication cannot be restarted", dom.ErrInvalidArg)
+		return entity.ReplicationStatus{}, fmt.Errorf("%w: archived replication cannot be restarted", dom.ErrInvalidArg)
 	}
 	exists, err := r.replicationPolicyExists(ctx, id)
 	if err != nil {
-		return err
+		return entity.ReplicationStatus{}, err
 	}
 	if !exists {
-		return fmt.Errorf("%w: replication policy does not exist: delete of the replication is not complete", dom.ErrNotFound)
+		return entity.ReplicationStatus{}, fmt.Errorf("%w: replication policy does not exist: delete of the replication is not complete", dom.ErrNotFound)
 	}
 	if info.Switch != nil && (info.Switch.LastStatus == entity.StatusInProgress || info.Switch.LastStatus == entity.StatusCheckInProgress) {
-		return fmt.Errorf("%w: replication with a switch in progress cannot be restarted", dom.ErrInvalidArg)
+		return entity.ReplicationStatus{}, fmt.Errorf("%w: replication with a switch in progress cannot be restarted", dom.ErrInvalidArg)
 	}
 	if info.IsPaused {
-		return fmt.Errorf("%w: paused replication cannot be restarted, resume it first", dom.ErrInvalidArg)
+		return entity.ReplicationStatus{}, fmt.Errorf("%w: paused replication cannot be restarted, resume it first", dom.ErrInvalidArg)
 	}
+	if info.InitDoneAt == nil && info.InitDone() {
+		// done since the last pass of the replication schedule task
+		info.InitDoneAt = new(entity.TimeNow())
+	}
+	return *info.ReplicationStatus, nil
+}
+
+func (r *policySvc) MarkRestarted(ctx context.Context, id entity.UniversalReplicationID, prev entity.ReplicationStatus, historySize int) error {
 	tx := r.bucketReplicationStatusStore.TxExecutor()
 	var res store.OperationStatus
 	if bucketPolicy, ok := id.AsBucketID(); ok {
-		res = r.bucketReplicationStatusStore.WithExecutor(tx).MarkRestartedOp(ctx, bucketPolicy)
+		res = r.bucketReplicationStatusStore.WithExecutor(tx).MarkRestartedOp(ctx, bucketPolicy, prev, historySize)
 	} else if userPolicy, ok := id.AsUserID(); ok {
-		res = r.userReplicationStatusStore.WithExecutor(tx).MarkRestartedOp(ctx, userPolicy)
+		res = r.userReplicationStatusStore.WithExecutor(tx).MarkRestartedOp(ctx, userPolicy, prev, historySize)
 	}
 	_ = tx.Exec(ctx) // errors are reported by res
 	if err := res.Get(); err != nil {
 		return fmt.Errorf("unable to mark replication restarted: %w", err)
 	}
 	return nil
+}
+
+func (r *policySvc) GetRestartHistory(ctx context.Context, ids ...entity.UniversalReplicationID) ([][]string, error) {
+	tx := r.bucketReplicationStatusStore.TxExecutor()
+	inBucketTx := r.bucketReplicationStatusStore.WithExecutor(tx)
+	inUserTx := r.userReplicationStatusStore.WithExecutor(tx)
+	histories := make([]store.OperationResult[[]string], len(ids))
+	for i, id := range ids {
+		if bucketPolicy, ok := id.AsBucketID(); ok {
+			histories[i] = inBucketTx.GetRestartHistoryOp(ctx, bucketPolicy)
+		} else if userPolicy, ok := id.AsUserID(); ok {
+			histories[i] = inUserTx.GetRestartHistoryOp(ctx, userPolicy)
+		} else {
+			return nil, fmt.Errorf("%w: invalid replication ID", dom.ErrInvalidArg)
+		}
+	}
+	_ = tx.Exec(ctx) // errors are reported by histories
+	result := make([][]string, len(ids))
+	for i, history := range histories {
+		var err error
+		result[i], err = history.Get()
+		if err != nil {
+			return nil, fmt.Errorf("unable to get restart history: %w", err)
+		}
+	}
+	return result, nil
+}
+
+func (r *policySvc) SetInitDone(ctx context.Context, id entity.UniversalReplicationID) error {
+	if err := id.Validate(); err != nil {
+		return fmt.Errorf("unable to validate replication id: %w", err)
+	}
+	var res store.OperationStatus
+	if bucketPolicy, ok := id.AsBucketID(); ok {
+		res = r.bucketReplicationStatusStore.SetInitDoneOp(ctx, bucketPolicy)
+	} else if userPolicy, ok := id.AsUserID(); ok {
+		res = r.userReplicationStatusStore.SetInitDoneOp(ctx, userPolicy)
+	}
+	if err := res.Get(); err != nil {
+		return fmt.Errorf("unable to set init replication done: %w", err)
+	}
+	return nil
+}
+
+func (r *policySvc) ListReplicationIDs(ctx context.Context, users []string) ([]entity.UniversalReplicationID, error) {
+	userPolicies, err := r.userReplicationStatusStore.ListIDs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("unable to list user replications: %w", err)
+	}
+	var res []entity.UniversalReplicationID
+	for _, policy := range userPolicies {
+		res = append(res, entity.UniversalFromUserReplication(policy))
+	}
+	for _, user := range users {
+		bucketPolicies, err := r.bucketReplicationStatusStore.ListIDs(ctx, user)
+		if err != nil {
+			return nil, fmt.Errorf("unable to list bucket replications of user %q: %w", user, err)
+		}
+		for _, policy := range bucketPolicies {
+			res = append(res, entity.UniversalFromBucketReplication(policy))
+		}
+	}
+	return res, nil
 }
 
 func (r *policySvc) replicationPolicyExists(ctx context.Context, id entity.UniversalReplicationID) (bool, error) {
@@ -250,12 +332,15 @@ func (r *policySvc) UpdateReplicationOptions(ctx context.Context, id entity.Univ
 	if err := id.Validate(); err != nil {
 		return fmt.Errorf("unable to validate replication id: %w", err)
 	}
-	status, err := r.getReplicationStatus(ctx, id)
+	info, err := r.GetReplicationPolicyInfoExtended(ctx, id)
 	if err != nil {
 		return err
 	}
-	if status.IsArchived {
+	if info.IsArchived {
 		return fmt.Errorf("%w: archived replication cannot be updated", dom.ErrInvalidArg)
+	}
+	if opts.Schedule != nil && info.Switch != nil {
+		return fmt.Errorf("%w: cannot set schedule: replication has a switch, delete it first", dom.ErrInvalidArg)
 	}
 	tx := r.bucketReplicationStatusStore.TxExecutor()
 	r.updateReplicationOptionsInTx(ctx, tx, id, entity.StatusFromOptions(opts))

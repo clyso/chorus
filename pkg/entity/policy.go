@@ -53,8 +53,10 @@ type ReplicationOptions struct {
 	Lifecycle         *bool
 	Policy            *bool
 	PreserveACLGrants *bool
-	AgentURL          string
-	EventSource       dom.EventSource
+	// Cron expression. Nil means no scheduled restarts.
+	Schedule    *string
+	AgentURL    string
+	EventSource dom.EventSource
 }
 
 func (p UserReplicationPolicy) LookupID() string {
@@ -106,6 +108,8 @@ type ReplicationStatus struct {
 
 	ArchivedAt  *time.Time `redis:"archived_at,omitempty"`
 	RestartedAt *time.Time `redis:"restarted_at,omitempty"`
+	// When the initial replication was found done, which can be later than it was done.
+	InitDoneAt *time.Time `redis:"init_done_at,omitempty"`
 
 	Versioning        *bool `redis:"versioning,omitempty"`
 	Tagging           *bool `redis:"tagging,omitempty"`
@@ -113,6 +117,8 @@ type ReplicationStatus struct {
 	Lifecycle         *bool `redis:"lifecycle,omitempty"`
 	Policy            *bool `redis:"policy,omitempty"`
 	PreserveACLGrants *bool `redis:"preserve_acl_grants,omitempty"`
+
+	Schedule *string `redis:"schedule,omitempty"`
 
 	// Options belongs to status to store in the same hash in Redis.
 	// Embedded stucts are not supported by redis tag parser.
@@ -140,7 +146,15 @@ func StatusFromOptions(opts ReplicationOptions) ReplicationStatus {
 		Lifecycle:         opts.Lifecycle,
 		Policy:            opts.Policy,
 		PreserveACLGrants: opts.PreserveACLGrants,
+		Schedule:          opts.Schedule,
 	}
+}
+
+func (r *ReplicationStatus) InitStartedAt() time.Time {
+	if r.RestartedAt != nil && r.RestartedAt.After(r.CreatedAt) {
+		return *r.RestartedAt
+	}
+	return r.CreatedAt
 }
 
 type ReplicationStatusExtended struct {
@@ -161,6 +175,17 @@ type ReplicationStatusExtended struct {
 func (r *ReplicationStatusExtended) InitDone() bool {
 	// all listing tasks done and all listed objects processed
 	return r.InitMigrationListing.Unprocessed == 0 && r.InitMigration.Unprocessed == 0
+}
+
+func (r *ReplicationStatusExtended) IsTimeToRestart() (bool, error) {
+	if r.Schedule == nil || r.IsArchived || r.IsPaused {
+		return false, nil
+	}
+	if r.InitMigrationListing.Unprocessed != 0 {
+		// restart drops the listing progress: a listing longer than the cron interval would never finish
+		return false, nil
+	}
+	return isCronTickPassed(*r.Schedule, r.InitStartedAt())
 }
 
 func (r *ReplicationStatusExtended) Latency() time.Duration {

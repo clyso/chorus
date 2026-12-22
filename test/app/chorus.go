@@ -51,6 +51,8 @@ var WorkerRetryConf = handler.Config{
 	SwiftRetryInterval:       asynqRetry * 5,
 	PauseRetryInterval:       asynqRetry * 2,
 	SwitchRetryInterval:      asynqRetry * 2,
+	SchedulePollInterval:     asynqRetry * 2,
+	RestartHistorySize:       100,
 	QueueUpdateInterval:      asynqRetry * 2,
 	TaskCheckInterval:        asynqRetry,
 	DelayedTaskCheckInterval: asynqRetry * 2,
@@ -62,6 +64,7 @@ func workerRetryConf(conf *handler.Config) *handler.Config {
 	res := WorkerRetryConf
 	if conf != nil {
 		res.CustomMaxRetry = conf.CustomMaxRetry
+		res.RestartHistorySize = conf.RestartHistorySize
 	}
 	return &res
 }

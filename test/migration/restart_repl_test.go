@@ -664,8 +664,11 @@ func TestRestartReplication_RedisFailure(t *testing.T) {
 	}{
 		{
 			name: "restart time",
+			// all writes of the transaction: Redis aborts it when it rejects one of them, miniredis does not
 			fail: func(cmd string, args []string) bool {
-				return isEval(cmd) && slices.Contains(args, "restarted_at")
+				return (isEval(cmd) || slices.Contains([]string{"HDEL", "RPUSH", "LTRIM"}, cmd)) && slices.ContainsFunc(args, func(arg string) bool {
+					return strings.HasPrefix(arg, "p:repl_status_bucket:") || strings.HasPrefix(arg, "p:repl_restart_bucket_history:")
+				})
 			},
 		},
 		{
@@ -721,12 +724,15 @@ func TestRestartReplication_RedisFailure(t *testing.T) {
 			repl, err := e.PolicyClient.GetReplication(ctx, id)
 			r.NoError(err)
 			r.False(repl.IsPaused, "failed restart must not pause the replication")
+			r.Nil(repl.RestartedAt)
+			r.Empty(repl.RestartHistory)
 			r.False(queueState(t, insp, listQ).paused)
 
 			_, err = e.PolicyClient.RestartReplication(ctx, id)
 			r.NoError(err, "retried restart must succeed")
 			repl = waitInitDone(t, e, id)
 			r.NotNil(repl.RestartedAt)
+			r.Len(repl.RestartHistory, 1)
 			r.Equal(n, countObjs(e.F1Client, bucket))
 			r.Equal(repl.InitObjListed, repl.InitObjDone)
 			r.Zero(repl.InitObjFailed + repl.InitListFailed)
