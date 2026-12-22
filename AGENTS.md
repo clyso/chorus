@@ -83,6 +83,20 @@ go test ./test/ ./test/migration/   # fake S3 only
 go test ./test/...                  # everything, needs Docker
 ```
 
+**What to test and what to keep:**
+- Cover new features with e2e tests. Use unit tests for logic that needs no running Chorus, such as config, validation and policies.
+- Test hard locally, on real storages too, and try to break the change. Commit only the few tests that would catch a regression, and keep the suite lean: every test adds to each CI run.
+- Before adding a test, look for an existing one to extend with a case or an assert. Do not repeat what another suite covers.
+- Test edge cases on fake S3. If a real storage matters, add a happy-path test on one. Prefer Ceph RGW, unless an existing suite on another storage already fits.
+- Do not wait for real retries, timeouts or long sleeps: make the interval or limit configurable and set it low in the test.
+- Bugs: first reproduce the bug on `main` with a minimal test, then agree on the fix. If a race cannot be reproduced reliably, do not commit a test for it.
+
+**No flaky tests:** a test may fail only if the code broke a promise. Assert what is true in every allowed timing, not what usually happens on your machine.
+- Concurrent calls: find in the code every result the API may return, including busy, timeout and conflict. Retry the temporary ones until a deadline and fail at once on any other error. Run such tests slowly and repeatedly before pushing: `GOMAXPROCS=1 go test -race -count=20 -run <test> <package>`.
+- Require that the action succeeds in the end, otherwise the test can pass without testing anything. Put the strict checks on the final state.
+- If the order matters, force it with a hook, gate or fake clock, never with `sleep`.
+- Check that the test fails for the reason you expect: a timeout does not prove the bug.
+
 **Test style:**
 - Use `r := require.New(t)` at the start of each test/subtest, then `r.NoError()`, `r.Equal()`, etc.
 - Use table-driven tests where appropriate
