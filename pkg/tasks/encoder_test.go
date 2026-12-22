@@ -34,11 +34,25 @@ func Test_toTaskID(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := toTaskID(tt.args...); got != tt.want {
-				t.Errorf("toTaskID() = %v, want %v", got, tt.want)
-			}
+			r := require.New(t)
+			r.Equal(tt.want, toTaskID(tt.args[0], tt.args[1:]))
 		})
 	}
+}
+
+func TestMigrateObjCopyTaskID(t *testing.T) {
+	r := require.New(t)
+	policy := entity.NewBucketReplicationPolicy("alice", "main", "tenant:photos", "east", "tenant%3Aphotos")
+	p := MigrateObjCopyPayload{
+		Bucket: policy.FromBucket,
+		Obj: ObjPayload{
+			Name:      "dir/a:b",
+			VersionID: "v+1",
+		},
+	}
+	p.SetReplicationID(entity.UniversalFromBucketReplication(policy), 1)
+
+	r.Equal("mgr:co:alice:main:east:tenant%3Aphotos:tenant%253Aphotos:tenant%3Aphotos:dir%2Fa%3Ab:v%2B1", migrateObjCopy.taskID(p))
 }
 
 func TestEventQueueWithColonInUser(t *testing.T) {

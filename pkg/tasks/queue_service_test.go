@@ -348,6 +348,48 @@ func Test_queueService_Enqueue(t *testing.T) {
 	r.NoError(err, "expected no error when replication ID is set")
 }
 
+func Test_queueService_SwiftObjectMigrationTaskIDs(t *testing.T) {
+	r := require.New(t)
+	client := testutil.SetupRedis(t)
+	inspector := asynq.NewInspectorFromRedisClient(client)
+	qs := NewQueueService(asynq.NewClientFromRedisClient(client), inspector)
+
+	id := entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy("tenant:alice", "main", "east"))
+	payload := func(container, object string) SwiftObjectMigrationPayload {
+		p := SwiftObjectMigrationPayload{
+			Bucket:  container,
+			ObjName: object,
+		}
+		p.SetReplicationID(id, 1)
+		return p
+	}
+	want := map[string]SwiftObjectMigrationPayload{
+		"mgr:sw:o:tenant%3Aalice:main:east:foo:bar%3Abaz":   payload("foo", "bar:baz"),
+		"mgr:sw:o:tenant%3Aalice:main:east:foo%3Abar:baz":   payload("foo:bar", "baz"),
+		"mgr:sw:o:tenant%3Aalice:main:east:foo:bar%253Abaz": payload("foo", "bar%3Abaz"),
+		"mgr:sw:o:tenant%3Aalice:main:east:foo%253Abar:baz": payload("foo%3Abar", "baz"),
+	}
+
+	t.Log("retrying each Swift object while all copies are still pending")
+	for _, p := range want {
+		for range 2 {
+			r.NoError(qs.EnqueueTask(t.Context(), p))
+		}
+	}
+
+	pending, err := inspector.ListPendingTasks("migr_copy_obj:tenant%3Aalice:main:east")
+	r.NoError(err)
+	r.Len(pending, len(want))
+	got := make(map[string]SwiftObjectMigrationPayload, len(pending))
+	for _, task := range pending {
+		r.Equal(TypeSwiftObjectMigration, task.Type)
+		var p SwiftObjectMigrationPayload
+		r.NoError(json.Unmarshal(task.Payload, &p))
+		got[task.ID] = p
+	}
+	r.Equal(want, got)
+}
+
 func Test_queueService_DiffFixDestinations(t *testing.T) {
 	r := require.New(t)
 	ctx := t.Context()

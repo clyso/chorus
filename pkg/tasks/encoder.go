@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -224,7 +225,7 @@ func enqueueAny(ctx context.Context, taskClient *asynq.Client, payload any) erro
 var (
 	bucketCreate = encoder[BucketCreatePayload]{
 		taskID: func(p BucketCreatePayload) string {
-			return toTaskID("cb", p.ID.AsString(), p.Bucket)
+			return toTaskID("cb", p.ID.AsTokens(), p.Bucket)
 		},
 		queue: func(p BucketCreatePayload) string {
 			return initMigrationListQueue(&p)
@@ -276,7 +277,7 @@ var (
 	}
 	migrateS3User = encoder[MigrateS3UserPayload]{
 		taskID: func(p MigrateS3UserPayload) string {
-			return toTaskID("mgr:s3u", p.ID.AsString())
+			return toTaskID("mgr:s3u", p.ID.AsTokens())
 		},
 		queue: func(p MigrateS3UserPayload) string {
 			return initMigrationListQueue(&p)
@@ -285,7 +286,7 @@ var (
 	}
 	migrateBucketListObjects = encoder[MigrateBucketListObjectsPayload]{
 		taskID: func(p MigrateBucketListObjectsPayload) string {
-			return toTaskID("mgr:lo", p.ID.AsString(), p.Bucket, p.Prefix)
+			return toTaskID("mgr:lo", p.ID.AsTokens(), p.Bucket, p.Prefix)
 		},
 		queue: func(p MigrateBucketListObjectsPayload) string {
 			return initMigrationListQueue(&p)
@@ -294,7 +295,7 @@ var (
 	}
 	migrateObjCopy = encoder[MigrateObjCopyPayload]{
 		taskID: func(p MigrateObjCopyPayload) string {
-			return toTaskID("mgr:co", p.ID.AsString(), p.Bucket, p.Obj.Name, p.Obj.VersionID)
+			return toTaskID("mgr:co", p.ID.AsTokens(), p.Bucket, p.Obj.Name, p.Obj.VersionID)
 		},
 		queue: func(p MigrateObjCopyPayload) string {
 			return initMigrationCopyQueue(&p)
@@ -303,7 +304,7 @@ var (
 	}
 	listObjectVersions = encoder[ListObjectVersionsPayload]{
 		taskID: func(p ListObjectVersionsPayload) string {
-			return toTaskID("mgr:lov", p.ID.AsString(), p.Bucket, p.Prefix)
+			return toTaskID("mgr:lov", p.ID.AsTokens(), p.Bucket, p.Prefix)
 		},
 		queue: func(p ListObjectVersionsPayload) string {
 			return initMigrationListQueue(&p)
@@ -312,7 +313,7 @@ var (
 	}
 	migrateVersionedObject = encoder[MigrateVersionedObjectPayload]{
 		taskID: func(p MigrateVersionedObjectPayload) string {
-			return toTaskID("mgr:cov", p.ID.AsString(), p.Bucket, p.Prefix)
+			return toTaskID("mgr:cov", p.ID.AsTokens(), p.Bucket, p.Prefix)
 		},
 		queue: func(p MigrateVersionedObjectPayload) string {
 			return initMigrationCopyQueue(&p)
@@ -321,7 +322,7 @@ var (
 	}
 	zeroDowntimeReplicationSwitch = encoder[ZeroDowntimeReplicationSwitchPayload]{
 		taskID: func(p ZeroDowntimeReplicationSwitchPayload) string {
-			return toTaskID("api:zdrs", p.ID.AsString())
+			return toTaskID("api:zdrs", p.ID.AsTokens())
 		},
 		queue: func(p ZeroDowntimeReplicationSwitchPayload) string {
 			return string(QueueAPI)
@@ -330,7 +331,7 @@ var (
 	}
 	switchWithDowntime = encoder[SwitchWithDowntimePayload]{
 		taskID: func(p SwitchWithDowntimePayload) string {
-			return toTaskID("api:sd", p.ID.AsString())
+			return toTaskID("api:sd", p.ID.AsTokens())
 		},
 		queue: func(p SwitchWithDowntimePayload) string {
 			return string(QueueAPI)
@@ -339,8 +340,7 @@ var (
 	}
 	diff = encoder[DiffPayload]{
 		taskID: func(p DiffPayload) string {
-			tokens := diffTaskTokens("diff:check", p.DiffID)
-			return toTaskID(tokens...)
+			return toTaskID("diff:check", diffTaskTokens(p.DiffID))
 		},
 		queue: func(p DiffPayload) string {
 			return DiffQueue(p.DiffID)
@@ -349,8 +349,7 @@ var (
 	}
 	diffListObjects = encoder[DiffListObjectsPayload]{
 		taskID: func(p DiffListObjectsPayload) string {
-			tokens := diffTaskTokens("diff:lo", p.DiffID, strconv.Itoa(p.Index), p.Prefix)
-			return toTaskID(tokens...)
+			return toTaskID("diff:lo", diffTaskTokens(p.DiffID), strconv.Itoa(p.Index), p.Prefix)
 		},
 		queue: func(p DiffListObjectsPayload) string {
 			return DiffQueue(p.DiffID)
@@ -359,8 +358,7 @@ var (
 	}
 	diffListVersions = encoder[DiffListVersionsPayload]{
 		taskID: func(p DiffListVersionsPayload) string {
-			tokens := diffTaskTokens("diff:lv", p.DiffID, strconv.Itoa(p.Index), p.Prefix)
-			return toTaskID(tokens...)
+			return toTaskID("diff:lv", diffTaskTokens(p.DiffID), strconv.Itoa(p.Index), p.Prefix)
 		},
 		queue: func(p DiffListVersionsPayload) string {
 			return DiffQueue(p.DiffID)
@@ -369,8 +367,7 @@ var (
 	}
 	diffFixCollectObjectsPayload = encoder[DiffFixCollectObjectsPayload]{
 		taskID: func(p DiffFixCollectObjectsPayload) string {
-			tokens := diffTaskTokens("diff:fixcollect", p.DiffID)
-			return toTaskID(tokens...)
+			return toTaskID("diff:fixcollect", diffTaskTokens(p.DiffID))
 		},
 		queue: func(p DiffFixCollectObjectsPayload) string {
 			return DiffFixQueue(p.DiffID)
@@ -379,8 +376,7 @@ var (
 	}
 	diffFixRemoveObjects = encoder[DiffFixRemoveObjectsPayload]{
 		taskID: func(p DiffFixRemoveObjectsPayload) string {
-			tokens := diffTaskTokens("diff:fixremove", p.DiffID, strconv.Itoa(p.RemoveIndex))
-			return toTaskID(tokens...)
+			return toTaskID("diff:fixremove", diffTaskTokens(p.DiffID), strconv.Itoa(p.RemoveIndex))
 		},
 		queue: func(p DiffFixRemoveObjectsPayload) string {
 			return DiffFixQueue(p.DiffID)
@@ -389,8 +385,7 @@ var (
 	}
 	diffFixEnsureObjectsRemoved = encoder[DiffFixEnsureObjectsRemovedPayload]{
 		taskID: func(p DiffFixEnsureObjectsRemovedPayload) string {
-			tokens := diffTaskTokens("diff:fixensure", p.DiffID, strconv.Itoa(p.RemoveIndex))
-			return toTaskID(tokens...)
+			return toTaskID("diff:fixensure", diffTaskTokens(p.DiffID), strconv.Itoa(p.RemoveIndex))
 		},
 		queue: func(p DiffFixEnsureObjectsRemovedPayload) string {
 			return DiffFixQueue(p.DiffID)
@@ -399,9 +394,8 @@ var (
 	}
 	diffFixS3Copy = encoder[DiffFixS3CopyPayload]{
 		taskID: func(p DiffFixS3CopyPayload) string {
-			tokens := diffTaskTokens("diff:fixcopys3", p.DiffID,
+			return toTaskID("diff:fixcopys3", diffTaskTokens(p.DiffID),
 				strconv.Itoa(p.SourceIndex), strconv.Itoa(p.DestinationIndex), p.Object)
-			return toTaskID(tokens...)
 		},
 		queue: func(p DiffFixS3CopyPayload) string {
 			return DiffFixQueue(p.DiffID)
@@ -410,9 +404,8 @@ var (
 	}
 	diffFixSwiftCopy = encoder[DiffFixSwiftCopyPayload]{
 		taskID: func(p DiffFixSwiftCopyPayload) string {
-			tokens := diffTaskTokens("diff:fixcopyswift", p.DiffID,
+			return toTaskID("diff:fixcopyswift", diffTaskTokens(p.DiffID),
 				strconv.Itoa(p.SourceIndex), strconv.Itoa(p.DestinationIndex), p.Object)
-			return toTaskID(tokens...)
 		},
 		queue: func(p DiffFixSwiftCopyPayload) string {
 			return DiffFixQueue(p.DiffID)
@@ -421,9 +414,8 @@ var (
 	}
 	diffFixS3ListVersions = encoder[DiffFixS3ListVersionsPayload]{
 		taskID: func(p DiffFixS3ListVersionsPayload) string {
-			tokens := diffTaskTokens("diff:fixlistversionss3", p.DiffID,
+			return toTaskID("diff:fixlistversionss3", diffTaskTokens(p.DiffID),
 				strconv.Itoa(p.SourceIndex), strconv.Itoa(p.DestinationIndex), p.Object)
-			return toTaskID(tokens...)
 		},
 		queue: func(p DiffFixS3ListVersionsPayload) string {
 			return DiffFixQueue(p.DiffID)
@@ -432,9 +424,8 @@ var (
 	}
 	diffFixS3CopyVersions = encoder[DiffFixS3CopyVersionsPayload]{
 		taskID: func(p DiffFixS3CopyVersionsPayload) string {
-			tokens := diffTaskTokens("diff:fixcopyversionss3", p.DiffID,
+			return toTaskID("diff:fixcopyversionss3", diffTaskTokens(p.DiffID),
 				strconv.Itoa(p.SourceIndex), strconv.Itoa(p.DestinationIndex), p.Object)
-			return toTaskID(tokens...)
 		},
 		queue: func(p DiffFixS3CopyVersionsPayload) string {
 			return DiffFixQueue(p.DiffID)
@@ -478,7 +469,7 @@ var (
 	}
 	swiftAccountMigration = encoder[SwiftAccountMigrationPayload]{
 		taskID: func(p SwiftAccountMigrationPayload) string {
-			return toTaskID("mgr:sw:a", p.ID.AsString())
+			return toTaskID("mgr:sw:a", p.ID.AsTokens())
 		},
 		queue: func(p SwiftAccountMigrationPayload) string {
 			return initMigrationListQueue(&p)
@@ -487,7 +478,7 @@ var (
 	}
 	swiftContainerMigration = encoder[SwiftContainerMigrationPayload]{
 		taskID: func(p SwiftContainerMigrationPayload) string {
-			return toTaskID("mgr:sw:c", p.ID.AsString(), p.Bucket)
+			return toTaskID("mgr:sw:c", p.ID.AsTokens(), p.Bucket)
 		},
 		queue: func(p SwiftContainerMigrationPayload) string {
 			return initMigrationListQueue(&p)
@@ -496,7 +487,7 @@ var (
 	}
 	swiftObjectMigration = encoder[SwiftObjectMigrationPayload]{
 		taskID: func(p SwiftObjectMigrationPayload) string {
-			return toTaskID("mgr:sw:o", p.ID.AsString(), p.Bucket, p.ObjName)
+			return toTaskID("mgr:sw:o", p.ID.AsTokens(), p.Bucket, p.ObjName)
 		},
 		queue: func(p SwiftObjectMigrationPayload) string {
 			return initMigrationCopyQueue(&p)
@@ -505,21 +496,18 @@ var (
 	}
 )
 
-func diffTaskTokens(prefix string, id entity.DiffID, fields ...string) []string {
-	tokens := make([]string, 0, 1+2*len(id.Locations)+len(fields))
-	tokens = append(tokens, prefix)
+func diffTaskTokens(id entity.DiffID) []string {
+	tokens := make([]string, 0, 2*len(id.Locations))
 	for _, location := range id.Locations {
-		tokens = append(tokens, url.QueryEscape(location.Storage), url.QueryEscape(location.Bucket))
-	}
-	for _, field := range fields {
-		tokens = append(tokens, url.QueryEscape(field))
+		tokens = append(tokens, location.Storage, location.Bucket)
 	}
 	return tokens
 }
 
-func toTaskID(args ...string) string {
-	if len(args) == 0 {
-		panic("toTaskID: no args provided")
+func toTaskID(prefix string, idTokens []string, fields ...string) string {
+	tokens := slices.Concat([]string{prefix}, idTokens, fields)
+	for i := 1; i < len(tokens); i++ {
+		tokens[i] = url.QueryEscape(tokens[i])
 	}
-	return strings.Join(args, ":")
+	return strings.Join(tokens, ":")
 }
