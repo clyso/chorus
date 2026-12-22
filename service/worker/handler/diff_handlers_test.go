@@ -1,0 +1,481 @@
+// Copyright 2026 Clyso GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// DiffCtrl and the migration worker can list the same object before either
+// copy runs. A shared destination exposes missing versions, and reading the
+// other job's list catches a premature deletion even if its copy is skipped.
+
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"testing"
+
+	"github.com/hibiken/asynq"
+	"github.com/stretchr/testify/require"
+
+	"github.com/clyso/chorus/pkg/dom"
+	"github.com/clyso/chorus/pkg/entity"
+	"github.com/clyso/chorus/pkg/ratelimit"
+	"github.com/clyso/chorus/pkg/store"
+	"github.com/clyso/chorus/pkg/tasks"
+	"github.com/clyso/chorus/pkg/testutil"
+	"github.com/clyso/chorus/service/worker/copy"
+)
+
+const (
+	diffUser            = "admin"
+	diffKey             = "photo.jpg"
+	diffSource          = "main"
+	diffTarget          = "east"
+	diffOrigin          = "origin"
+	diffBackup          = "backup"
+	diffMigrationQueue  = "migr_copy_obj:admin:main:east:origin:backup"
+	expectedVersionCopy = `{
+		"Locations":[{"Storage":"east","Bucket":"backup"},{"Storage":"main","Bucket":"origin"}],
+		"User":"admin","SourceIndex":1,"DestinationIndex":0,"Object":"photo.jpg"
+	}`
+	missingCopySource = `{
+		"Locations":[{"Storage":"main","Bucket":"origin"},{"Storage":"west","Bucket":"archive"}],
+		"User":"admin","DestinationIndex":1,"Object":"photo.jpg"
+	}`
+	missingCopyDestination = `{
+		"Locations":[{"Storage":"main","Bucket":"backup"},{"Storage":"main","Bucket":"origin"}],
+		"User":"admin","SourceIndex":1,"Object":"photo.jpg"
+	}`
+	invalidCopyDestination = `{
+		"Locations":[{"Storage":"main","Bucket":"origin"},{"Storage":"west","Bucket":"archive"}],
+		"User":"admin","SourceIndex":0,"DestinationIndex":2,"Object":"photo.jpg"
+	}`
+)
+
+type diffVersionHistory struct {
+	copy.CopySvc
+	listErr     error
+	beforeCopy  func() error
+	failVersion string
+	source      []entity.ObjectVersionInfo
+	target      []string
+	clears      int
+}
+
+func (h *diffVersionHistory) GetVersionInfo(_ context.Context, user string, from copy.File) ([]entity.ObjectVersionInfo, error) {
+	if user != diffUser || from != copy.NewFile(diffSource, diffOrigin, diffKey) {
+		return nil, dom.ErrInvalidArg
+	}
+	return h.source, h.listErr
+}
+
+func (h *diffVersionHistory) GetLastMigratedVersionInfo(_ context.Context, user string, to copy.File) (entity.ObjectVersionInfo, error) {
+	if user != diffUser || to != copy.NewFile(diffTarget, diffBackup, diffKey) {
+		return entity.ObjectVersionInfo{}, dom.ErrInvalidArg
+	}
+	if len(h.target) == 0 {
+		return entity.ObjectVersionInfo{}, dom.ErrNotFound
+	}
+	return entity.ObjectVersionInfo{Version: h.target[len(h.target)-1]}, nil
+}
+
+func (h *diffVersionHistory) ClearDestination(context.Context, string, copy.File, bool) error {
+	h.clears++
+	h.target = nil
+	return nil
+}
+
+func (h *diffVersionHistory) CopyObject(_ context.Context, id entity.UniversalReplicationID, from, to copy.File, resume copy.Resume) error {
+	if h.beforeCopy != nil {
+		before := h.beforeCopy
+		h.beforeCopy = nil
+		if err := before(); err != nil {
+			return err
+		}
+	}
+
+	if from.Version == h.failVersion {
+		return dom.ErrInternal
+	}
+	if resume != copy.ResumeVerified || id != diffObjectID().ReplicationID ||
+		from != copy.NewVersionedFile(diffSource, diffOrigin, diffKey, from.Version) ||
+		to != copy.NewVersionedFile(diffTarget, diffBackup, diffKey, from.Version) {
+		return dom.ErrInvalidArg
+	}
+	h.target = append(h.target, from.Version)
+	return nil
+}
+
+func diffObjectID() entity.VersionedObjectID {
+	policy := entity.NewBucketReplicationPolicy(diffUser, diffSource, diffOrigin, diffTarget, diffBackup)
+	return entity.NewVersionedObjectID(entity.UniversalFromBucketReplication(policy), diffOrigin, diffKey)
+}
+
+func diffReports() (entity.DiffID, entity.DiffID) {
+	main := entity.NewDiffLocation(diffSource, diffOrigin)
+	east := entity.NewDiffLocation(diffTarget, diffBackup)
+	return entity.NewDiffID(main, east), entity.NewDiffID(main, east, entity.NewDiffLocation("west", "archive"))
+}
+
+type versionCopyWorkers struct {
+	diff      *DiffCtrl
+	migration *svc
+	inspector *asynq.Inspector
+	history   *diffVersionHistory
+}
+
+func newVersionCopyWorkers(t *testing.T) *versionCopyWorkers {
+	t.Helper()
+	client := testutil.SetupRedis(t)
+	inspector := asynq.NewInspectorFromRedisClient(client)
+	queue := tasks.NewQueueService(asynq.NewClientFromRedisClient(client), inspector)
+	history := &diffVersionHistory{}
+	locker := store.NewObjectLocker(client, 0)
+	limit := ratelimit.New(client, nil)
+
+	migration := &svc{
+		queueSvc:     queue,
+		versionedSvc: NewVersionedMigrationSvc(history, store.NewObjectVersionInfoStore(client), locker),
+		limit:        limit,
+	}
+	diff := NewDiffSvc(client, nil, queue, history, locker, limit)
+
+	return &versionCopyWorkers{
+		diff:      NewDiffCtrl(diff, nil, nil),
+		migration: migration,
+		inspector: inspector,
+		history:   history,
+	}
+}
+
+func repairListing(t *testing.T, report entity.DiffID) *asynq.Task {
+	t.Helper()
+	r := require.New(t)
+	data, err := json.Marshal(tasks.DiffFixS3ListVersionsPayload{
+		DiffID:           report,
+		User:             diffUser,
+		SourceIndex:      1,
+		DestinationIndex: 0,
+		Object:           diffKey,
+	})
+	r.NoError(err)
+	return asynq.NewTask(tasks.TypeDiffFixS3ListVersions, data)
+}
+
+func migrationListing(t *testing.T) *asynq.Task {
+	t.Helper()
+	r := require.New(t)
+	p := tasks.ListObjectVersionsPayload{
+		Bucket: diffOrigin,
+		Prefix: diffKey,
+	}
+	p.SetReplicationID(diffObjectID().ReplicationID, 1)
+	data, err := json.Marshal(p)
+	r.NoError(err)
+	return asynq.NewTask(tasks.TypeMigrateObjectListVersions, data)
+}
+
+func (w *versionCopyWorkers) pending(t *testing.T, queue string) *asynq.Task {
+	t.Helper()
+	r := require.New(t)
+
+	pending, err := w.inspector.ListPendingTasks(queue)
+	r.NoError(err)
+	r.Len(pending, 1)
+
+	task := pending[0]
+	if queue == diffMigrationQueue {
+		r.Equal(tasks.TypeMigrateVersionedObject, task.Type)
+		r.Equal("mgr:cov:admin:main:east:origin:backup:origin:photo.jpg", task.ID)
+		r.JSONEq(string(migrationListing(t).Payload()), string(task.Payload))
+	} else {
+		r.Equal(tasks.TypeDiffFixS3CopyVersions, task.Type)
+	}
+	return asynq.NewTask(task.Type, task.Payload)
+}
+
+func (w *versionCopyWorkers) copyAndCheck(t *testing.T, task *asynq.Task) {
+	t.Helper()
+	r := require.New(t)
+	ctx := t.Context()
+	if task.Type() == tasks.TypeMigrateVersionedObject {
+		r.NoError(w.migration.HandleVersionedObjectMigration(ctx, task))
+	} else {
+		r.NoError(w.diff.HandleDiffFixS3CopyVersions(ctx, task))
+	}
+	r.Equal([]string{
+		"v1",
+		"v2",
+	}, w.history.target)
+	r.Zero(w.history.clears)
+}
+
+type copyOrder struct {
+	name      string
+	migration bool
+	pairFirst bool
+}
+
+func TestDiffFixVersionCopiesPreserveHistory(t *testing.T) {
+	pair, triple := diffReports()
+	tests := []copyOrder{
+		{
+			name:      "two repairs, smaller report first",
+			pairFirst: true,
+		},
+		{name: "two repairs, larger report first"},
+		{
+			name:      "repair before migration",
+			migration: true,
+			pairFirst: true,
+		},
+		{
+			name:      "migration before repair",
+			migration: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := require.New(t)
+			ctx := t.Context()
+			w := newVersionCopyWorkers(t)
+			w.history.source = []entity.ObjectVersionInfo{
+				{Version: "v2"},
+				{Version: "v1"},
+			}
+
+			t.Log("listing the object for both jobs before either copy runs")
+			r.NoError(w.diff.HandleDiffFixS3ListVersions(ctx, repairListing(t, pair)))
+			first := w.pending(t, tasks.DiffFixQueue(pair))
+
+			other := tasks.DiffFixQueue(triple)
+			if tt.migration {
+				r.NoError(w.migration.HandleObjectVersionList(ctx, migrationListing(t)))
+				other = diffMigrationQueue
+			} else {
+				r.NoError(w.diff.HandleDiffFixS3ListVersions(ctx, repairListing(t, triple)))
+			}
+			second := w.pending(t, other)
+			secondReport := triple
+			if !tt.pairFirst {
+				first, second = second, first
+				secondReport = pair
+			}
+
+			t.Log("the first completion must leave the other job's input intact")
+			w.copyAndCheck(t, first)
+
+			var remaining []entity.ObjectVersionInfo
+			var err error
+			if second.Type() == tasks.TypeMigrateVersionedObject {
+				remaining, err = w.migration.versionedSvc.objectVersionInfoStore.GetAll(ctx, diffObjectID())
+			} else {
+				id := entity.NewDiffFixVersionID(secondReport, diffObjectID())
+				remaining, err = w.diff.diffSvc.fixVersionsStore.GetAll(ctx, id)
+			}
+			r.NoError(err)
+			r.Equal([]entity.ObjectVersionInfo{
+				{Version: "v1"},
+				{Version: "v2"},
+			}, remaining)
+
+			w.copyAndCheck(t, second)
+
+			t.Log("both jobs must release their lists even when the destination is already current")
+			repairs, err := w.diff.diffSvc.fixVersionsStore.GetAllIDs(ctx)
+			r.NoError(err)
+			r.Empty(repairs)
+			migrations, err := w.migration.versionedSvc.objectVersionInfoStore.GetAllIDs(ctx)
+			r.NoError(err)
+			r.Empty(migrations)
+		})
+	}
+}
+
+func TestDiffFixVersionListingSurvivesMigrationCompletion(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	w := newVersionCopyWorkers(t)
+	pair, _ := diffReports()
+	w.history.source = []entity.ObjectVersionInfo{{Version: "v1"}}
+	r.NoError(w.migration.HandleObjectVersionList(ctx, migrationListing(t)))
+
+	t.Log("relisting after the migration has read its page")
+	listing := repairListing(t, pair)
+	w.history.beforeCopy = func() error {
+		w.history.source = []entity.ObjectVersionInfo{
+			{Version: "v2"},
+			{Version: "v1"},
+		}
+		return w.diff.HandleDiffFixS3ListVersions(ctx, listing)
+	}
+	r.NoError(w.migration.HandleVersionedObjectMigration(ctx, w.pending(t, diffMigrationQueue)))
+	r.Equal([]string{"v1"}, w.history.target)
+
+	task := w.pending(t, tasks.DiffFixQueue(pair))
+	r.JSONEq(expectedVersionCopy, string(task.Payload()))
+
+	r.NoError(w.diff.HandleDiffFixS3CopyVersions(ctx, task))
+	r.Equal([]string{
+		"v1",
+		"v2",
+	}, w.history.target)
+	r.Zero(w.history.clears)
+}
+
+func TestDiffFixVersionCopyKeepsReport(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	w := newVersionCopyWorkers(t)
+	pair, triple := diffReports()
+	w.history.source = []entity.ObjectVersionInfo{{Version: "pair"}}
+	r.NoError(w.diff.HandleDiffFixS3ListVersions(ctx, repairListing(t, pair)))
+
+	t.Log("relisting the larger report while both copies are pending")
+	listing := repairListing(t, triple)
+	w.history.source = []entity.ObjectVersionInfo{{Version: "obsolete"}}
+	r.NoError(w.diff.HandleDiffFixS3ListVersions(ctx, listing))
+	w.history.source = []entity.ObjectVersionInfo{{Version: "replacement"}}
+	r.NoError(w.diff.HandleDiffFixS3ListVersions(ctx, listing))
+
+	task := w.pending(t, tasks.DiffFixQueue(triple))
+	r.JSONEq(string(listing.Payload()), string(task.Payload()))
+	r.NoError(w.diff.HandleDiffFixS3CopyVersions(ctx, task))
+	r.Equal([]string{"replacement"}, w.history.target)
+
+	id := entity.NewDiffFixVersionID(pair, diffObjectID())
+	remaining, err := w.diff.diffSvc.fixVersionsStore.GetAll(ctx, id)
+	r.NoError(err)
+	r.Equal([]entity.ObjectVersionInfo{{Version: "pair"}}, remaining)
+}
+
+func TestDiffFixVersionCopyRetry(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	w := newVersionCopyWorkers(t)
+	pair, _ := diffReports()
+	want := make([]string, CMaxBufferedMoveObjectVersions+2)
+	w.history.source = make([]entity.ObjectVersionInfo, len(want))
+	for i := range want {
+		want[i] = strconv.Itoa(i + 1)
+		w.history.source[len(want)-1-i].Version = want[i]
+	}
+	listing := repairListing(t, pair)
+	r.NoError(w.diff.HandleDiffFixS3ListVersions(ctx, listing))
+
+	t.Log("a failed relist must leave the pending versions intact")
+	w.history.listErr = dom.ErrInternal
+	r.ErrorIs(w.diff.HandleDiffFixS3ListVersions(ctx, listing), dom.ErrInternal)
+	task := w.pending(t, tasks.DiffFixQueue(pair))
+
+	t.Log("retrying from the first version of the second page")
+	w.history.failVersion = want[CMaxBufferedMoveObjectVersions]
+	err := w.diff.HandleDiffFixS3CopyVersions(ctx, task)
+	r.ErrorIs(err, dom.ErrInternal)
+	r.NotErrorIs(err, asynq.SkipRetry)
+	r.Equal(want[:CMaxBufferedMoveObjectVersions], w.history.target)
+
+	w.history.failVersion = ""
+	r.NoError(w.diff.HandleDiffFixS3CopyVersions(ctx, task))
+	r.Equal(want, w.history.target)
+
+	t.Log("redelivering the completed copy after cleanup")
+	ids, err := w.diff.diffSvc.fixVersionsStore.GetAllIDs(ctx)
+	r.NoError(err)
+	r.Empty(ids)
+	r.NoError(w.diff.HandleDiffFixS3CopyVersions(ctx, task))
+	r.Equal(want, w.history.target)
+	r.Zero(w.history.clears)
+}
+
+func TestDiffFixVersionListsOnRestart(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	w := newVersionCopyWorkers(t)
+	svc := w.diff.diffSvc
+	pair, triple := diffReports()
+	r.NoError(svc.StartDiff(ctx, pair, entity.NewDiffSettings(diffUser, true, false, false)))
+	w.history.source = []entity.ObjectVersionInfo{{Version: "v1"}}
+	r.NoError(w.diff.HandleDiffFixS3ListVersions(ctx, repairListing(t, pair)))
+	r.NoError(w.diff.HandleDiffFixS3ListVersions(ctx, repairListing(t, triple)))
+	r.NoError(w.migration.HandleObjectVersionList(ctx, migrationListing(t)))
+
+	ids, err := svc.fixVersionsStore.GetAllIDs(ctx)
+	r.NoError(err)
+	r.Len(ids, 2)
+
+	r.NoError(svc.RestartDiff(ctx, pair))
+	ids, err = svc.fixVersionsStore.GetAllIDs(ctx)
+	r.NoError(err)
+	r.Equal([]entity.DiffFixVersionID{entity.NewDiffFixVersionID(triple, diffObjectID())}, ids)
+	got, err := w.migration.versionedSvc.objectVersionInfoStore.GetAll(ctx, diffObjectID())
+	r.NoError(err)
+	r.Equal(w.history.source, got)
+}
+
+func TestDiffFixVersionListingRejectsInvalidIndexes(t *testing.T) {
+	r := require.New(t)
+	ctrl := DiffCtrl{}
+	for _, data := range []string{
+		missingCopySource,
+		missingCopyDestination,
+		invalidCopyDestination,
+		`{"Locations":[{"Storage":"main","Bucket":"origin"}],"User":"admin","SourceIndex":0,"DestinationIndex":0,"Object":"photo.jpg"}`,
+	} {
+		err := ctrl.HandleDiffFixS3ListVersions(t.Context(), asynq.NewTask(tasks.TypeDiffFixS3ListVersions, []byte(data)))
+		r.ErrorIs(err, dom.ErrInvalidArg)
+		r.ErrorIs(err, asynq.SkipRetry)
+	}
+}
+
+func TestDiffFixCopyUsesReportLocations(t *testing.T) {
+	r := require.New(t)
+	policy := entity.NewBucketReplicationPolicy(diffUser, "main", "origin:a", "main", "backup:b")
+	data, err := json.Marshal(tasks.DiffFixCopyPayload{
+		DiffID: entity.NewDiffID(
+			entity.NewDiffLocation("main", "backup:b"),
+			entity.NewDiffLocation("main", "origin:a"),
+		),
+		User:             diffUser,
+		SourceIndex:      1,
+		DestinationIndex: 0,
+		Object:           diffKey,
+	})
+	r.NoError(err)
+
+	var copied []string
+	provider := func(name string) ObjectCopyFunc {
+		return func(_ context.Context, id entity.UniversalReplicationID, object dom.Object) error {
+			r.Equal(entity.UniversalFromBucketReplication(policy), id)
+			r.Equal(dom.Object{
+				Bucket: "origin:a",
+				Name:   diffKey,
+			}, object)
+			copied = append(copied, name)
+			return nil
+		}
+	}
+	ctrl := DiffCtrl{
+		copyS3:    provider("S3"),
+		copySwift: provider("Swift"),
+	}
+
+	s3 := asynq.NewTask(tasks.TypeDiffFixCopyS3, data)
+	swift := asynq.NewTask(tasks.TypeDiffFixCopySwift, data)
+	r.NoError(ctrl.HandleDiffFixS3Copy(t.Context(), s3))
+	r.NoError(ctrl.HandleDiffFixSwiftCopy(t.Context(), swift))
+	r.Equal([]string{
+		"S3",
+		"Swift",
+	}, copied)
+}

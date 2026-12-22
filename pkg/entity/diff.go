@@ -229,6 +229,18 @@ func NewDiffFixID(diffID DiffID, destination DiffLocation) DiffFixID {
 	}
 }
 
+type DiffFixVersionID struct {
+	ObjectID VersionedObjectID
+	DiffID   DiffID
+}
+
+func NewDiffFixVersionID(diffID DiffID, objectID VersionedObjectID) DiffFixVersionID {
+	return DiffFixVersionID{
+		DiffID:   diffID,
+		ObjectID: objectID,
+	}
+}
+
 type DiffFixCopyObject struct {
 	Name  string
 	IsDir bool

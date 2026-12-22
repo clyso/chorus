@@ -2,6 +2,7 @@ package tasks
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -16,7 +17,17 @@ import (
 	"github.com/clyso/chorus/pkg/testutil"
 )
 
-const diffFixBucket = "multiple"
+const (
+	diffFixBucket     = "multiple"
+	diffTaskLocations = "east:multiple:main:multiple:west:multiple"
+	diffFixReport     = `{"Locations":[{"Storage":"east","Bucket":"multiple"},{"Storage":"main","Bucket":"multiple"},{"Storage":"west","Bucket":"multiple"}]}` + "\n"
+	diffFixUser       = "admin"
+	diffFixObject     = "photo.jpg"
+	diffOtherObject   = "other.jpg"
+	diffTaskTimeout   = 5 * time.Second
+	diffTaskPoll      = 10 * time.Millisecond
+	cancelChannel     = "asynq:cancel"
+)
 
 func Test_queueService_UnprocessedCount(t *testing.T) {
 	ctx := t.Context()
@@ -350,12 +361,10 @@ func Test_queueService_DiffFixDestinations(t *testing.T) {
 		entity.NewDiffLocation("west", diffFixBucket),
 	)
 	collect := DiffFixCollectObjectsPayload{
+		DiffID:      id,
 		StorageType: dom.S3,
-		User:        "admin",
+		User:        diffFixUser,
 		SourceIndex: 1,
-	}
-	for _, location := range id.Locations {
-		collect.Locations = append(collect.Locations, MigrateLocation(location))
 	}
 
 	t.Log("retrying the collector while it is still pending")
@@ -373,7 +382,7 @@ func Test_queueService_DiffFixDestinations(t *testing.T) {
 		remove := DiffFixRemoveObjectsPayload{
 			StorageType: collect.StorageType,
 			User:        collect.User,
-			Locations:   collect.Locations,
+			DiffID:      collect.DiffID,
 			SourceIndex: collect.SourceIndex,
 			RemoveIndex: target,
 		}
@@ -420,6 +429,235 @@ func Test_queueService_DiffFixDestinations(t *testing.T) {
 		"diff:fixensure:east:multiple:main:multiple:west:multiple:0": 0,
 		"diff:fixensure:east:multiple:main:multiple:west:multiple:2": 2,
 	}, verifications)
+}
+
+func Test_queueService_DiffTaskIDs(t *testing.T) {
+	r := require.New(t)
+	client := testutil.SetupRedis(t)
+	inspector := asynq.NewInspectorFromRedisClient(client)
+	qs := NewQueueService(asynq.NewClientFromRedisClient(client), inspector)
+
+	id := entity.NewDiffID(
+		entity.NewDiffLocation("west", diffFixBucket),
+		entity.NewDiffLocation("main", diffFixBucket),
+		entity.NewDiffLocation("east", diffFixBucket),
+	)
+	queueID := base64.StdEncoding.EncodeToString([]byte(diffFixReport))
+	checkQueue := "diff:" + queueID
+	fixQueue := "diff_fix:" + queueID
+	r.Equal(checkQueue, DiffQueue(id))
+	r.Equal(fixQueue, DiffFixQueue(id))
+
+	t.Log("submitting each task twice while the first attempt is pending")
+	requirePendingDiffTask(t, qs, checkQueue, TypeDiff, "diff:check:"+diffTaskLocations, DiffPayload{
+		DiffID: id,
+		User:   diffFixUser,
+	})
+	requirePendingDiffTask(t, qs, checkQueue, TypeDiffListObjects, "diff:lo:"+diffTaskLocations+":1:", DiffListObjectsPayload{
+		DiffID: id,
+		User:   diffFixUser,
+		Index:  1,
+	})
+	requirePendingDiffTask(t, qs, checkQueue, TypeDiffListVersions, "diff:lv:"+diffTaskLocations+":1:photo.jpg", DiffListVersionsPayload{
+		DiffID: id,
+		User:   diffFixUser,
+		Index:  1,
+		Prefix: diffFixObject,
+	})
+
+	repair := DiffFixCopyPayload{
+		DiffID:           id,
+		User:             diffFixUser,
+		SourceIndex:      1,
+		DestinationIndex: 0,
+		Object:           diffFixObject,
+	}
+	west := repair
+	west.DestinationIndex = 2
+	fromWest := repair
+	fromWest.SourceIndex = 2
+
+	requirePendingDiffTask(t, qs, fixQueue, TypeDiffFixCopyS3, "diff:fixcopys3:"+diffTaskLocations+":1:0:photo.jpg", DiffFixS3CopyPayload(repair))
+	requirePendingDiffTask(t, qs, fixQueue, TypeDiffFixCopyS3, "diff:fixcopys3:"+diffTaskLocations+":1:2:photo.jpg", DiffFixS3CopyPayload(west))
+	requirePendingDiffTask(t, qs, fixQueue, TypeDiffFixCopyS3, "diff:fixcopys3:"+diffTaskLocations+":2:0:photo.jpg", DiffFixS3CopyPayload(fromWest))
+	requirePendingDiffTask(t, qs, fixQueue, TypeDiffFixCopySwift, "diff:fixcopyswift:"+diffTaskLocations+":1:0:photo.jpg", DiffFixSwiftCopyPayload(repair))
+	requirePendingDiffTask(t, qs, fixQueue, TypeDiffFixS3ListVersions, "diff:fixlistversionss3:"+diffTaskLocations+":1:0:photo.jpg", DiffFixS3ListVersionsPayload(repair))
+	requirePendingDiffTask(t, qs, fixQueue, TypeDiffFixS3CopyVersions, "diff:fixcopyversionss3:"+diffTaskLocations+":1:0:photo.jpg", DiffFixS3CopyVersionsPayload(repair))
+
+	checks, err := inspector.ListPendingTasks(checkQueue)
+	r.NoError(err)
+	r.Len(checks, 3)
+	repairs, err := inspector.ListPendingTasks(fixQueue)
+	r.NoError(err)
+	r.Len(repairs, 6)
+}
+
+func requirePendingDiffTask[T TaskPayload](t *testing.T, qs *queueService, queue, taskType, id string, payload T) {
+	t.Helper()
+	r := require.New(t)
+	for range 2 {
+		r.NoError(qs.EnqueueTask(t.Context(), payload))
+	}
+
+	task, err := qs.inspector.GetTaskInfo(queue, id)
+	r.NoError(err)
+	r.Equal(taskType, task.Type)
+
+	want, err := json.Marshal(payload)
+	r.NoError(err)
+	r.JSONEq(string(want), string(task.Payload))
+}
+
+func Test_queueService_DiffTaskEscaping(t *testing.T) {
+	r := require.New(t)
+	client := testutil.SetupRedis(t)
+	inspector := asynq.NewInspectorFromRedisClient(client)
+	qs := NewQueueService(asynq.NewClientFromRedisClient(client), inspector)
+
+	id := entity.NewDiffID(
+		entity.NewDiffLocation("main", "backup:photos"),
+		entity.NewDiffLocation("main", "origin%3Aphotos"),
+	)
+	queue := DiffFixQueue(id)
+	p := DiffFixSwiftCopyPayload{
+		DiffID:           id,
+		User:             diffFixUser,
+		SourceIndex:      1,
+		DestinationIndex: 0,
+		Object:           "a:b",
+	}
+	requirePendingDiffTask(t, qs, queue, TypeDiffFixCopySwift, "diff:fixcopyswift:main:backup%3Aphotos:main:origin%253Aphotos:1:0:a%3Ab", p)
+
+	p.Object = "a%3Ab"
+	requirePendingDiffTask(t, qs, queue, TypeDiffFixCopySwift, "diff:fixcopyswift:main:backup%3Aphotos:main:origin%253Aphotos:1:0:a%253Ab", p)
+
+	pending, err := inspector.ListPendingTasks(queue)
+	r.NoError(err)
+	r.Len(pending, 2)
+}
+
+func Test_queueService_StopIsolatesQueues(t *testing.T) {
+	east := entity.NewDiffLocation("east", "backup")
+	main := entity.NewDiffLocation("main", "origin")
+	west := entity.NewDiffLocation("west", "archive")
+	pair := entity.NewDiffID(east, main)
+	triple := entity.NewDiffID(east, main, west)
+	firstQueue := DiffFixQueue(pair)
+	secondQueue := DiffFixQueue(triple)
+
+	first := DiffFixS3CopyPayload{
+		DiffID:           pair,
+		User:             diffFixUser,
+		Object:           diffFixObject,
+		SourceIndex:      1,
+		DestinationIndex: 0,
+	}
+	second := first
+	second.DiffID = triple
+
+	t.Run("overlapping repairs", func(t *testing.T) {
+		requireIsolatedStop(t, firstQueue, secondQueue, first, second)
+	})
+	t.Run("different object", func(t *testing.T) {
+		other := second
+		other.Object = diffOtherObject
+		requireIsolatedStop(t, firstQueue, secondQueue, first, other)
+	})
+
+	policy := entity.NewBucketReplicationPolicy(diffFixUser, main.Storage, main.Bucket, east.Storage, east.Bucket)
+	id := entity.UniversalFromBucketReplication(policy)
+	migration := MigrateVersionedObjectPayload{
+		Bucket: main.Bucket,
+		Prefix: diffFixObject,
+	}
+	migration.SetReplicationID(id, 1)
+	repair := DiffFixS3CopyVersionsPayload(first)
+
+	t.Run("versioned repair and migration", func(t *testing.T) {
+		requireIsolatedStop(t, firstQueue, InitMigrationCopyQueue(id), repair, migration)
+	})
+	t.Run("overlapping versioned repairs", func(t *testing.T) {
+		other := DiffFixS3CopyVersionsPayload(second)
+		requireIsolatedStop(t, firstQueue, secondQueue, repair, other)
+	})
+
+	t.Run("version listing with colons in the object name", func(t *testing.T) {
+		a := entity.NewDiffLocation("0", "aaa")
+		b := entity.NewDiffLocation("0", "bbb")
+		c := entity.NewDiffLocation("0", "ccc")
+		short := DiffListVersionsPayload{
+			DiffID: entity.NewDiffID(a, b),
+			Prefix: "ccc:0:" + diffFixObject,
+		}
+		long := DiffListVersionsPayload{
+			DiffID: entity.NewDiffID(a, b, c),
+			Prefix: diffFixObject,
+		}
+		requireIsolatedStop(t, DiffQueue(short.DiffID), DiffQueue(long.DiffID), short, long)
+	})
+}
+
+func requireIsolatedStop[A, B TaskPayload](t *testing.T, stoppedQueue, runningQueue string, stoppedTask A, runningTask B) {
+	t.Helper()
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	inspector := asynq.NewInspectorFromRedisClient(client)
+	qs := NewQueueService(asynq.NewClientFromRedisClient(client), inspector)
+
+	r.NoError(qs.EnqueueTask(ctx, stoppedTask))
+	r.NoError(qs.EnqueueTask(ctx, runningTask))
+
+	finish, release := context.WithCancel(ctx)
+	defer release()
+	start := func(queue string) <-chan context.Context {
+		started := make(chan context.Context, 1)
+		stop := registerHandler(t, ctx, client, queue, func(taskCtx context.Context, _ *asynq.Task) error {
+			started <- taskCtx
+			select {
+			case <-taskCtx.Done():
+				return taskCtx.Err()
+			case <-finish.Done():
+				return nil
+			}
+		})
+		t.Cleanup(stop)
+		return started
+	}
+
+	stopped := start(stoppedQueue)
+	running := start(runningQueue)
+	r.Eventually(func() bool {
+		counts, err := client.PubSubNumSub(ctx, cancelChannel).Result()
+		return err == nil && counts[cancelChannel] == 2 && len(stopped) == 1 && len(running) == 1
+	}, diffTaskTimeout, diffTaskPoll, "both handlers must be active and subscribed before stopping either queue")
+
+	first := <-stopped
+	second := <-running
+	r.NoError(first.Err())
+	r.NoError(second.Err())
+
+	firstID, ok := asynq.GetTaskID(first)
+	r.True(ok)
+	secondID, ok := asynq.GetTaskID(second)
+	r.True(ok)
+
+	r.NoError(qs.Stop(ctx, stoppedQueue))
+	r.NoError(qs.Purge(ctx, stoppedQueue))
+
+	r.ErrorIs(first.Err(), context.Canceled)
+	r.NoError(second.Err(), "stopping %s interrupted the other queue's %s", firstID, secondID)
+	r.NotEqual(firstID, secondID)
+	active, err := inspector.ListActiveTasks(runningQueue)
+	r.NoError(err)
+	r.Len(active, 1)
+	r.Equal(secondID, active[0].ID)
+
+	release()
+	r.Eventually(func() bool {
+		stats, err := qs.Stats(ctx, runningQueue)
+		return err == nil && stats.ProcessedTotal == 1 && stats.FailedTotal == 0 && stats.Unprocessed == 0
+	}, diffTaskTimeout, diffTaskPoll, "the other task must complete on its first attempt")
 }
 
 func Test_queueService_StopPurge(t *testing.T) {

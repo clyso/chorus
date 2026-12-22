@@ -34,6 +34,8 @@ const (
 	diffPhotoObject       = "photo.jpg"
 	diffNotesObject       = "notes.txt"
 	diffObjectETag        = "900150983cd24fb0d6963f7d28e17f72"
+	diffVersionReport     = `{"Locations":[{"Storage":"f1","Bucket":"backup:*"},{"Storage":"main","Bucket":"photos:current"}]}`
+	diffVersionKeySuffix  = ":admin%3Amain%3Af1%3Aphotos%253Acurrent%3Abackup%253A%252A:photos%3Acurrent:photo%3A%5B1%5D%253A.jpg"
 )
 
 type diffStoreSuite struct {
@@ -325,6 +327,83 @@ func (s *diffStoreSuite) TestDiffFixKeyEncoding() {
 
 	_, err = removals.RestoreID(removeKey + ":extra")
 	r.ErrorIs(err, dom.ErrInternal)
+}
+
+func (s *diffStoreSuite) TestDiffFixVersionLists() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	source := entity.NewDiffLocation(diffMainStorage, "photos:current")
+	target := entity.NewDiffLocation(diffSecondaryStorage, "backup:*")
+	report := entity.NewDiffID(source, target)
+	other := entity.NewDiffID(source, target, entity.NewDiffLocation("west", "archive"))
+	policy := entity.NewBucketReplicationPolicy("admin", source.Storage, source.Bucket, target.Storage, target.Bucket)
+	id := entity.NewVersionedObjectID(entity.UniversalFromBucketReplication(policy), source.Bucket, "photo:[1]%3A.jpg")
+
+	migration := NewObjectVersionInfoStore(s.client)
+	repairs := NewDiffFixVersionInfoStore(s.client)
+	pair := entity.NewDiffFixVersionID(report, id)
+	triple := entity.NewDiffFixVersionID(other, id)
+
+	t.Log("checking the report prefix and the existing directed object suffix")
+	key, err := migration.MakeKey(id)
+	r.NoError(err)
+	r.Equal("p:repl:objectversion"+diffVersionKeySuffix, key)
+
+	tokens, err := DiffIDToTokensConverter(report)
+	r.NoError(err)
+	r.Equal([]string{diffVersionReport}, tokens)
+	key, err = repairs.MakeKey(pair)
+	r.NoError(err)
+	r.Equal("cc:fixversions:"+url.QueryEscape(diffVersionReport)+diffVersionKeySuffix, key)
+
+	restored, err := repairs.RestoreID(key)
+	r.NoError(err)
+	r.Equal(pair, restored)
+	_, err = repairs.RestoreID(key + ":extra")
+	r.ErrorIs(err, dom.ErrInternal)
+	_, err = repairs.RestoreID("cc:fixversions:" + url.QueryEscape(tokens[0]))
+	r.ErrorIs(err, dom.ErrInternal)
+
+	t.Log("replacing one report's list within a transaction")
+	r.NoError(migration.AddLeft(ctx, id, entity.ObjectVersionInfo{Version: "migration"}))
+	r.NoError(repairs.AddLeft(ctx, triple, entity.ObjectVersionInfo{Version: "triple"}))
+	r.NoError(repairs.AddLeft(ctx, pair, entity.ObjectVersionInfo{Version: "stale"}))
+
+	tx := repairs.TxExecutor()
+	inTx := repairs.WithExecutor(tx)
+	_ = inTx.DropOp(ctx, pair)
+	_ = inTx.AddLeftOp(ctx, pair, entity.ObjectVersionInfo{Version: "pair"})
+	got, err := repairs.GetAll(ctx, pair)
+	r.NoError(err)
+	r.Equal([]entity.ObjectVersionInfo{{Version: "stale"}}, got)
+	r.NoError(tx.Exec(ctx))
+
+	ids, err := repairs.GetAllIDs(ctx, tokens...)
+	r.NoError(err)
+	r.Equal([]entity.DiffFixVersionID{pair}, ids)
+	got, err = repairs.GetAll(ctx, pair)
+	r.NoError(err)
+	r.Equal([]entity.ObjectVersionInfo{{Version: "pair"}}, got)
+
+	t.Log("purging only the smaller report")
+	exec := repairs.GroupExecutor()
+	drop := repairs.WithExecutor(exec).DropIDsOp(ctx, tokens...)
+	r.NoError(exec.Exec(ctx))
+	count, err := drop.Get()
+	r.NoError(err)
+	r.Equal(uint64(1), count)
+
+	got, err = repairs.GetAll(ctx, pair)
+	r.NoError(err)
+	r.Empty(got)
+	got, err = repairs.GetAll(ctx, triple)
+	r.NoError(err)
+	r.Equal([]entity.ObjectVersionInfo{{Version: "triple"}}, got)
+	got, err = migration.GetAll(ctx, id)
+	r.NoError(err)
+	r.Equal([]entity.ObjectVersionInfo{{Version: "migration"}}, got)
 }
 
 func (s *diffStoreSuite) TestDiffFixIgnoresStorageOnlyKey() {
