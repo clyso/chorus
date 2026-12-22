@@ -69,7 +69,9 @@ func (s *svc) HandleObjectSync(ctx context.Context, t *asynq.Task) (err error) {
 	}
 	isObjDeleted := versions.IsEmpty()
 	if isObjDeleted {
-		return s.objectDelete(ctx, p)
+		return lock.Do(ctx, time.Second*2, func() error {
+			return s.objectDelete(ctx, p)
+		})
 	}
 
 	fromVer, toVer := versions.From, versions.To
