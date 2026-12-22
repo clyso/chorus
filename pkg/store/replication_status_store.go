@@ -304,16 +304,7 @@ func UniversalReplicationIDToTokensConverter(value entity.UniversalReplicationID
 	if err := value.Validate(); err != nil {
 		return nil, err
 	}
-
-	fields := []string{
-		value.User(),
-		value.FromStorage(),
-		value.ToStorage(),
-	}
-	if bucket, ok := value.AsBucketID(); ok {
-		fields = append(fields, bucket.FromBucket, bucket.ToBucket)
-	}
-	return fields, nil
+	return value.AsTokens(), nil
 }
 
 func TokensToUniversalReplicationID(values []string) (entity.UniversalReplicationID, error) {

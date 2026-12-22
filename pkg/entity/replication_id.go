@@ -156,9 +156,10 @@ func (r *UniversalReplicationID) Swap() UniversalReplicationID {
 	}
 }
 
-func (r *UniversalReplicationID) AsString() string {
+// AsTokens returns the unescaped replication fields in their serialized order.
+func (r *UniversalReplicationID) AsTokens() []string {
 	if r.IsEmpty() {
-		return ""
+		return nil
 	}
 
 	parts := []string{
@@ -169,7 +170,11 @@ func (r *UniversalReplicationID) AsString() string {
 	if r.fromBucket != "" {
 		parts = append(parts, r.fromBucket, r.toBucket)
 	}
+	return parts
+}
 
+func (r *UniversalReplicationID) AsString() string {
+	parts := r.AsTokens()
 	for i, part := range parts {
 		parts[i] = url.QueryEscape(part)
 	}
