@@ -187,7 +187,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 					return
 				}
 				if retried >= maxRetry {
-					taskLogger.Error().RawJSON("task_payload", task.Payload()).Err(err).Msg("process task failed. task archived")
+					taskLogger.Error().Str("task_payload", string(task.Payload())).Err(err).Msg("process task failed. task archived")
 					return
 				}
 				var rlErr *dom.ErrRateLimitExceeded
@@ -195,7 +195,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 					taskLogger.Debug().Err(err).Msg("process task failed due to the rate limit")
 					return
 				}
-				taskLogger.Warn().Err(err).Msg("process task failed. task will be retried")
+				taskLogger.Warn().Str("task_payload", string(task.Payload())).Err(err).Msg("process task failed. task will be retried")
 			}),
 			Logger:                     stdLogger,
 			LogLevel:                   asynq.LogLevel(zerolog.GlobalLevel() + 1),
