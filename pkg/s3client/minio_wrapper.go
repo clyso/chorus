@@ -22,6 +22,7 @@ import (
 	"net/http"
 
 	mclient "github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/cors"
 	"github.com/minio/minio-go/v7/pkg/lifecycle"
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"go.opentelemetry.io/otel"
@@ -127,6 +128,26 @@ func (s *S3) SetBucketPolicy(ctx context.Context, bucketName, policy string) err
 	defer span.End()
 	defer s.metricsSvc.Count(xctx.GetFlow(ctx), s.name, s3.PutBucketPolicy.String())
 	return s.Client.SetBucketPolicy(ctx, bucketName, policy)
+}
+
+func (s *S3) GetBucketCors(ctx context.Context, bucketName string) (*cors.Config, error) {
+	ctx, span := otel.Tracer("").Start(ctx, s3.GetBucketCors.String())
+	span.SetAttributes(attribute.String("storage", s.name), attribute.String("user", s.user))
+	defer span.End()
+	defer s.metricsSvc.Count(xctx.GetFlow(ctx), s.name, s3.GetBucketCors.String())
+	return s.Client.GetBucketCors(ctx, bucketName)
+}
+
+func (s *S3) SetBucketCors(ctx context.Context, bucketName string, config *cors.Config) error {
+	method := s3.PutBucketCors
+	if config == nil {
+		method = s3.DeleteBucketCors
+	}
+	ctx, span := otel.Tracer("").Start(ctx, method.String())
+	span.SetAttributes(attribute.String("storage", s.name), attribute.String("user", s.user))
+	defer span.End()
+	defer s.metricsSvc.Count(xctx.GetFlow(ctx), s.name, method.String())
+	return s.Client.SetBucketCors(ctx, bucketName, config)
 }
 
 func (s *S3) GetBucketTagging(ctx context.Context, bucketName string) (*tags.Tags, error) {

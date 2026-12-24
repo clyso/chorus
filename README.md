@@ -38,6 +38,7 @@ For more details, see:
 - Documentation available at [docs.clyso.com](https://docs.clyso.com/docs/products/chorus/overview).
 - Project [Blog](https://docs.clyso.com/blog/tags/chorus/).
 - Before a migration: [what is copied, and what is not](./docs/migration-scope.md).
+- [Backup and restore](./docs/backup-restore.md).
 
 ## Quick start
 

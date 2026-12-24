@@ -27,6 +27,7 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/rs/zerolog"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
@@ -50,6 +51,9 @@ func (s *svc) HandleBucketACL(ctx context.Context, t *asynq.Task) error {
 		return nil
 	}
 	ctx = log.WithBucket(ctx, p.Bucket)
+	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
+		return s.backupBucketEvent(ctx, p.ID, p.Bucket, s3.GetBucketAcl, s3.PutObject, (*bucketBackup).saveACL)
+	}
 	logger := zerolog.Ctx(ctx)
 	// acquire rate limits for source and destination storage before proceeding
 	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3.GetBucketAcl); err != nil {
@@ -92,13 +96,22 @@ func (s *svc) HandleObjectACL(ctx context.Context, t *asynq.Task) error {
 	ctx = log.WithBucket(ctx, p.Object.Bucket)
 	ctx = log.WithObjName(ctx, p.Object.Name)
 	ctx = log.WithUser(ctx, p.ID.User())
+	if s.skipBackupPrefix(ctx, p.Object.Name) {
+		return nil
+	}
 	logger := zerolog.Ctx(ctx)
 
-	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3.GetObjectAcl); err != nil {
+	fromMethods, toMethods := []s3.Method{s3.GetObjectAcl}, []s3.Method{s3.GetObjectAcl, s3.PutObjectAcl}
+	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
+		// the object is copied again if its ACL is saved as metadata
+		fromMethods = []s3.Method{s3.HeadObject, s3.GetObjectAcl, s3.GetObject}
+		toMethods = []s3.Method{s3.HeadObject, s3.PutObject}
+	}
+	if err := s.rateLimit(ctx, p.ID.FromStorage(), fromMethods...); err != nil {
 		logger.Debug().Err(err).Str(log.Storage, p.ID.FromStorage()).Msg("rate limit error")
 		return err
 	}
-	if err := s.rateLimit(ctx, p.ID.ToStorage(), s3.GetObjectAcl, s3.PutObjectAcl); err != nil {
+	if err := s.rateLimit(ctx, p.ID.ToStorage(), toMethods...); err != nil {
 		logger.Debug().Err(err).Str(log.Storage, p.ID.ToStorage()).Msg("rate limit error")
 		return err
 	}
@@ -200,7 +213,7 @@ func (s *svc) syncObjectACL(ctx context.Context, replID entity.UniversalReplicat
 	from := copy.NewVersionedFile(replID.FromStorage(), fromBucket, object.Name, object.Version)
 	to := copy.NewVersionedFile(replID.ToStorage(), toBucket, object.Name, object.Version)
 
-	if err := s.copySvc.CopyACLs(ctx, replID.User(), from, to); err != nil {
+	if err := s.copySvc.CopyACLs(ctx, replID, from, to); err != nil {
 		if errors.Is(err, dom.ErrS3ClientLookup) {
 			err = applyS3ClientRetryPolicy(err)
 		}

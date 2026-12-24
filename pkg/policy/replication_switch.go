@@ -93,6 +93,9 @@ func (r *policySvc) validateDowntimeSwitchCreation(ctx context.Context, requeste
 	if err != nil {
 		return err
 	}
+	if policyInfo.IsBackup() {
+		return fmt.Errorf("%w: cannot create downtime switch: replication is a backup", dom.ErrInvalidArg)
+	}
 	if policyInfo.AgentURL != "" {
 		return fmt.Errorf("%w: cannot create downtime switch: given replication is agent based", dom.ErrInvalidArg)
 	}
@@ -226,6 +229,9 @@ func (r *policySvc) validateZeroDowntimeSwitchCreation(ctx context.Context, requ
 	policyInfo, err := r.GetReplicationPolicyInfoExtended(ctx, requestedPolicy)
 	if err != nil {
 		return err
+	}
+	if policyInfo.IsBackup() {
+		return fmt.Errorf("%w: cannot create zero downtime switch: replication is a backup", dom.ErrInvalidArg)
 	}
 	if policyInfo.AgentURL != "" {
 		return fmt.Errorf("%w: cannot create zero downtime switch: given replication is agent based", dom.ErrInvalidArg)

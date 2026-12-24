@@ -60,8 +60,31 @@ func replicationToPb(id entity.UniversalReplicationID, value entity.ReplicationS
 		InitObjFailed:  value.InitObjFailed,
 		InitListFailed: value.InitListFailed,
 		EventsFailed:   value.EventsFailed,
-		RestartedAt:    tsToPb(value.RestartedAt),
+		InitStartedAt:  timestamppb.New(value.RunStartedAt()),
 		InitDoneAt:     tsToPb(value.InitDoneAt),
+		Mode:           modeToPb(value.Mode),
+	}
+}
+
+func modeToPb(mode entity.ReplicationMode) pb.ReplicationMode {
+	switch mode {
+	case entity.ModeRestore:
+		return pb.ReplicationMode_MODE_RESTORE
+	case entity.ModeBackup:
+		return pb.ReplicationMode_MODE_BACKUP
+	default:
+		return pb.ReplicationMode_MODE_MIGRATION
+	}
+}
+
+func pbToCreateMode(mode pb.ReplicationMode) (entity.ReplicationMode, error) {
+	switch mode {
+	case pb.ReplicationMode_MODE_MIGRATION:
+		return entity.ModeMigration, nil
+	case pb.ReplicationMode_MODE_BACKUP:
+		return entity.ModeBackup, nil
+	default:
+		return 0, fmt.Errorf("%w: replication cannot be created in mode %s", dom.ErrInvalidArg, mode)
 	}
 }
 

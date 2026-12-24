@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awscredentials "github.com/aws/aws-sdk-go-v2/credentials"
@@ -40,6 +41,10 @@ type Client interface {
 	AWS() *awss3.Client
 	SNS() *sns.Client
 	Do(req *http.Request) (*http.Response, bool, error)
+	// Capabilities are detected once, when the client is created.
+	Capabilities() Capabilities
+	// SupportsObjectTags asks the storage with a request for the object, which may not exist, until the answer is known.
+	SupportsObjectTags(ctx context.Context, bucket, object string) (bool, error)
 }
 
 type client struct {
@@ -48,9 +53,11 @@ type client struct {
 	mc          *S3
 	aws         *awss3.Client
 	sns         *sns.Client
+	objectTags  atomic.Pointer[bool]
 	cred        s3.CredentialsV4
 	storageName string
 	userName    string
+	caps        Capabilities
 	conf        s3.StorageAddress
 }
 
@@ -89,6 +96,7 @@ func NewClient(ctx context.Context, metricsSvc metrics.Service, storageConf s3.S
 		Credentials:  awscredentials.NewStaticCredentialsProvider(cred.AccessKeyID, cred.SecretAccessKey, ""),
 		Region:       "default",
 	})
+	c.caps = c.detectCapabilities(ctx)
 
 	return c, nil
 }
@@ -140,4 +148,8 @@ func (c *client) AWS() *awss3.Client {
 
 func (c *client) S3() *S3 {
 	return c.mc
+}
+
+func (c *client) Capabilities() Capabilities {
+	return c.caps
 }

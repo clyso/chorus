@@ -26,6 +26,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/log"
@@ -76,53 +77,92 @@ func listVersions[ID any](ctx context.Context, copier copy.CopySvc, replicationI
 	return nil
 }
 
-func copyVersions[ID any](ctx context.Context, copier copy.CopySvc, locker *store.ObjectLocker, replicationID entity.BucketReplicationPolicy,
-	objectID entity.VersionedObjectID, versions *store.RedisIDKeyList[ID, entity.ObjectVersionInfo], key ID) error {
-	toFile := copy.NewFile(replicationID.ToStorage, replicationID.ToBucket, objectID.Name)
-
-	var destinationIsEmpty bool
-	var shouldClearDestination bool
-	migratedObjectVersionInfo, err := copier.GetLastMigratedVersionInfo(ctx, replicationID.User, toFile)
+// resumePoint returns the index of the version after the last copied one, and whether the destination has another history.
+// The last copied version is the one that is recorded at the destination or, with byContent, the last one with the same content on both sides.
+func resumePoint[ID any](ctx context.Context, copier copy.CopySvc, replicationID entity.BucketReplicationPolicy, objectName string,
+	versions *store.RedisIDKeyList[ID, entity.ObjectVersionInfo], key ID, byContent bool) (first uint64, isDifferent bool, err error) {
+	fromFile := copy.NewFile(replicationID.FromStorage, replicationID.FromBucket, objectName)
+	toFile := copy.NewFile(replicationID.ToStorage, replicationID.ToBucket, objectName)
+	var lastCopied entity.ObjectVersionInfo
+	if byContent {
+		lastCopied, err = copier.MatchVersions(ctx, replicationID.User, fromFile, toFile)
+	} else {
+		lastCopied, err = copier.GetLastMigratedVersionInfo(ctx, replicationID.User, toFile)
+	}
 	switch {
 	case errors.Is(err, dom.ErrNotFound):
-		destinationIsEmpty = true
+		return 0, false, nil
 	case errors.Is(err, dom.ErrInvalidArg):
-		shouldClearDestination = true
+		return 0, true, nil
 	case err != nil:
-		return fmt.Errorf("unable to get migrated object version info: %w", err)
+		return 0, false, fmt.Errorf("unable to get migrated object version info: %w", err)
 	}
-
-	firstVersionToMigrateIdx := uint64(0)
-	if !destinationIsEmpty {
-		if migratedObjectVersionInfo.Version == "" {
-			shouldClearDestination = true
-		} else {
-			versionIdx, err := versions.Find(ctx, key, migratedObjectVersionInfo)
-			if errors.Is(err, dom.ErrNotFound) {
-				shouldClearDestination = true
-			} else if err != nil {
-				return fmt.Errorf("unable to get object version index: %w", err)
-			}
-
-			firstVersionToMigrateIdx = uint64(versionIdx) + 1
-		}
+	if lastCopied.Version == "" {
+		return 0, true, nil
 	}
-
-	if shouldClearDestination {
-		if err := copier.ClearDestination(ctx, replicationID.User, toFile, true); err != nil {
-			return fmt.Errorf("unable to delete destination object: %w", err)
-		}
+	versionIdx, err := versions.Find(ctx, key, lastCopied)
+	if errors.Is(err, dom.ErrNotFound) {
+		return 0, true, nil
 	}
-
-	// Not providing version to lock id, since migration should be performed in particular order
-	objectLockID := entity.NewObjectLockID(replicationID.ToStorage, replicationID.ToBucket, objectID.Name)
-	lock, err := locker.Lock(ctx, objectLockID)
 	if err != nil {
-		return fmt.Errorf("unable to acquire object lock: %w", err)
+		return 0, false, fmt.Errorf("unable to get object version index: %w", err)
+	}
+	return uint64(versionIdx) + 1, false, nil
+}
+
+// prepareDestination returns the index of the first version to copy after it cleared a destination with another history.
+// The caller must hold the object lock. See resumePoint for byContent.
+func prepareDestination[ID any](ctx context.Context, copier copy.CopySvc, replicationID entity.BucketReplicationPolicy, objectName string,
+	versions *store.RedisIDKeyList[ID, entity.ObjectVersionInfo], key ID, byContent bool) (uint64, error) {
+	first, isDifferent, err := resumePoint(ctx, copier, replicationID, objectName, versions, key, byContent)
+	if err != nil || !isDifferent {
+		return first, err
+	}
+	return 0, clearDestination(ctx, copier, replicationID, objectName)
+}
+
+func clearDestination(ctx context.Context, copier copy.CopySvc, replicationID entity.BucketReplicationPolicy, objectName string) error {
+	zerolog.Ctx(ctx).Info().Msg("copying all object versions again: the destination has a different history")
+	toFile := copy.NewFile(replicationID.ToStorage, replicationID.ToBucket, objectName)
+	if err := copier.ClearDestination(ctx, replicationID.User, toFile, true); err != nil {
+		return fmt.Errorf("unable to delete destination object: %w", err)
+	}
+	return nil
+}
+
+func lockVersions(ctx context.Context, locker *store.ObjectLocker, replicationID entity.BucketReplicationPolicy, objectName string) (*store.Lock, error) {
+	// Not providing version to lock id, since migration should be performed in particular order
+	lock, err := locker.Lock(ctx, entity.NewObjectLockID(replicationID.ToStorage, replicationID.ToBucket, objectName))
+	if err != nil {
+		return nil, fmt.Errorf("unable to acquire object lock: %w", err)
+	}
+	return lock, nil
+}
+
+func copyVersions[ID any](ctx context.Context, copier copy.CopySvc, locker *store.ObjectLocker, replicationID entity.BucketReplicationPolicy,
+	objectID entity.VersionedObjectID, versions *store.RedisIDKeyList[ID, entity.ObjectVersionInfo], key ID) error {
+	ctx = log.WithObjName(ctx, objectID.Name)
+	lock, err := lockVersions(ctx, locker, replicationID, objectID.Name)
+	if err != nil {
+		return err
 	}
 	defer lock.Release(ctx)
 
-	pager := store.NewPager(firstVersionToMigrateIdx, CMaxBufferedMoveObjectVersions)
+	byContent := xctx.GetReplicationMode(ctx) == entity.ModeRestore
+	var first uint64
+	err = lock.Do(ctx, time.Second*2, func() (err error) {
+		first, err = prepareDestination(ctx, copier, replicationID, objectID.Name, versions, key, byContent)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return copyVersionsFrom(ctx, copier, lock, replicationID, objectID, versions, key, first)
+}
+
+func copyVersionsFrom[ID any](ctx context.Context, copier copy.CopySvc, lock *store.Lock, replicationID entity.BucketReplicationPolicy,
+	objectID entity.VersionedObjectID, versions *store.RedisIDKeyList[ID, entity.ObjectVersionInfo], key ID, first uint64) error {
+	pager := store.NewPager(first, CMaxBufferedMoveObjectVersions)
 	for {
 		objectVersionInfoList, err := versions.GetPage(ctx, key, pager)
 		if err != nil {

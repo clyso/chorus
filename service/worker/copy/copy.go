@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -33,6 +34,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
@@ -98,10 +100,14 @@ type ObjectInfo struct {
 
 type CopySvc interface {
 	GetVersionInfo(ctx context.Context, user string, to File) ([]entity.ObjectVersionInfo, error)
+	IsBucketVersioned(ctx context.Context, user string, bucket Bucket) (bool, error)
 	ClearDestination(ctx context.Context, user string, to File, versioned bool) error
 	GetLastMigratedVersionInfo(ctx context.Context, user string, to File) (entity.ObjectVersionInfo, error)
+	MatchVersions(ctx context.Context, user string, from File, to File) (entity.ObjectVersionInfo, error)
 	CopyObject(ctx context.Context, id entity.UniversalReplicationID, from File, to File, resume Resume) error
-	CopyACLs(ctx context.Context, user string, from File, to File) error
+	CopyACLs(ctx context.Context, id entity.UniversalReplicationID, from File, to File) error
+	// BackupTags saves changed tags of a backed up object if the backup storage does not support tags. Otherwise, it returns false.
+	BackupTags(ctx context.Context, id entity.UniversalReplicationID, from File, to File) (bool, error)
 }
 
 var _ CopySvc = (*S3CopySvc)(nil)
@@ -124,16 +130,25 @@ type S3CopySvc struct {
 	clientRegistry    objstore.Clients
 	metricsSvc        metrics.WorkerService
 	replicationStatus ReplicationStatusFunc
-	partConcurrency   int
+	// unknownOwners has a storageOwner for each source owner that a backup storage does not know.
+	unknownOwners   sync.Map
+	backupPrefix    string
+	partConcurrency int
+}
+
+type storageOwner struct {
+	storage string
+	owner   string
 }
 
 func NewS3CopySvc(partConcurrency int, credsSvc objstore.CredsService, clientRegistry objstore.Clients, metricsSvc metrics.WorkerService,
-	replicationStatus ReplicationStatusFunc) *S3CopySvc {
+	replicationStatus ReplicationStatusFunc, backupPrefix string) *S3CopySvc {
 	return &S3CopySvc{
 		credsSvc:          credsSvc,
 		clientRegistry:    clientRegistry,
 		metricsSvc:        metricsSvc,
 		replicationStatus: replicationStatus,
+		backupPrefix:      backupPrefix,
 		partConcurrency:   partConcurrency,
 	}
 }
@@ -160,6 +175,15 @@ func (r *S3CopySvc) GetVersionInfo(ctx context.Context, user string, to File) ([
 	}
 
 	return result, nil
+}
+
+// IsBucketVersioned returns false if versioning is suspended.
+func (r *S3CopySvc) IsBucketVersioned(ctx context.Context, user string, bucket Bucket) (bool, error) {
+	client, err := r.clientRegistry.AsCommon(ctx, bucket.Storage, user)
+	if err != nil {
+		return false, fmt.Errorf("unable to get %s storage client: %w", bucket.Storage, err)
+	}
+	return client.IsBucketVersioned(ctx, bucket.Bucket)
 }
 
 func (r *S3CopySvc) GetLastMigratedVersionInfo(ctx context.Context, user string, to File) (entity.ObjectVersionInfo, error) {
@@ -220,6 +244,12 @@ func (r *S3CopySvc) GetLastMigratedVersionInfo(ctx context.Context, user string,
 	}
 
 	sourceVersionID := objectStat.Metadata.Get(CChorusSourceVersionIDMetaHeader)
+	if sourceVersionID == "" && xctx.GetReplicationMode(ctx) == entity.ModeBackup {
+		// copied before versioning was enabled on the source
+		if stored, err := decodeBackup(objectStat.UserMetadata); err == nil && stored != nil {
+			sourceVersionID = nullVersionID
+		}
+	}
 
 	if sourceVersionID == "" {
 		return entity.ObjectVersionInfo{}, dom.ErrInvalidArg
@@ -262,7 +292,17 @@ func (r *S3CopySvc) ClearDestination(ctx context.Context, user string, to File, 
 		})
 	}
 
-	removeErrs := toClient.RemoveVersionedObjects(ctx, to.Bucket, namesAndVersions)
+	var removeErrs []error
+	if xctx.GetReplicationMode(ctx) == entity.ModeRestore {
+		// RGW applies the privileges of a system user to single deletes only
+		for _, object := range namesAndVersions {
+			if err := toClient.RemoveObject(ctx, to.Bucket, object.Name, objstore.WithVersionID(object.Version)); err != nil {
+				removeErrs = append(removeErrs, err)
+			}
+		}
+	} else {
+		removeErrs = toClient.RemoveVersionedObjects(ctx, to.Bucket, namesAndVersions)
+	}
 
 	if len(listErrs) > 0 || len(removeErrs) > 0 {
 		joinErr := errors.Join(errors.Join(listErrs...), errors.Join(removeErrs...))
@@ -273,50 +313,28 @@ func (r *S3CopySvc) ClearDestination(ctx context.Context, user string, to File, 
 }
 
 func (r *S3CopySvc) CopyObject(ctx context.Context, id entity.UniversalReplicationID, from File, to File, resume Resume) error {
-	user := id.User()
-	fromClient, err := r.clientRegistry.AsS3(ctx, from.Storage, user)
-	if err != nil {
-		return fmt.Errorf("unable to get from client: %w", err)
+	switch xctx.GetReplicationMode(ctx) {
+	case entity.ModeBackup:
+		return r.backupObject(ctx, id, from, to, resume, false)
+	case entity.ModeRestore:
+		return r.restoreObject(ctx, id, from, to)
+	default:
+		return r.migrateObject(ctx, id, from, to, resume)
 	}
-	toClient, err := r.clientRegistry.AsS3(ctx, to.Storage, user)
-	if err != nil {
-		return fmt.Errorf("unable to get to client: %w", err)
-	}
+}
 
-	fromObjectStat, err := fromClient.S3().StatObject(ctx, from.Bucket, from.Name, minio.GetObjectOptions{
-		VersionID: from.Version,
-	})
+func (r *S3CopySvc) migrateObject(ctx context.Context, id entity.UniversalReplicationID, from File, to File, resume Resume) error {
+	fromClient, toClient, err := r.s3Clients(ctx, id.User(), from, to)
 	if err != nil {
-		switch {
-		case from.Version != "" && fromObjectStat.IsDeleteMarker:
-			// delete marker version is replicated below
-		case from.Version != "" && isNotFound(err):
-			// Ceph RGW answers a delete marker version with 404 and without the delete marker header:
-			// tell it apart from a missing version by the object versions list.
-			isDeleteMarker, listErr := isDeleteMarkerVersion(ctx, objstore.WrapS3common(fromClient), from)
-			if listErr != nil {
-				return fmt.Errorf("unable to list from object versions: %w", listErr)
-			}
-			if !isDeleteMarker {
-				return dom.ErrNotFound
-			}
-			fromObjectStat.IsDeleteMarker = true
-		case isNotFound(err):
-			return dom.ErrNotFound
-		case !fromObjectStat.IsDeleteMarker:
-			return fmt.Errorf("unable to get from object stat: %w", err)
-		}
+		return err
 	}
-
-	toObjectPresent := true
-	toObjectStat, err := toClient.S3().StatObject(ctx, to.Bucket, to.Name, minio.GetObjectOptions{
-		VersionID: to.Version,
-	})
+	fromObjectStat, err := statSource(ctx, fromClient, from)
 	if err != nil {
-		if !isNotFound(err) {
-			return fmt.Errorf("unable to get to object stat: %w", err)
-		}
-		toObjectPresent = false
+		return err
+	}
+	toObjectStat, toObjectPresent, err := statDestination(ctx, toClient, to)
+	if err != nil {
+		return err
 	}
 
 	if toObjectPresent && fromObjectStat.ETag == toObjectStat.ETag && fromObjectStat.Size == toObjectStat.Size {
@@ -330,19 +348,118 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, id entity.UniversalReplicati
 		return nil
 	}
 
+	ctx, up, err := r.prepareUpload(ctx, id, fromClient, toClient, from, to, fromObjectStat)
+	if err != nil {
+		return err
+	}
+	defer up.finish()
+
+	if to.Version != "" {
+		up.opts.UserMetadata[CChorusSourceVersionIDMetaHeader] = to.Version
+		resume = keepVersionID(&up.opts, up.provider, to.Version, resume)
+	}
+	info, _, err := up.write(up.opts, resume)
+	if err != nil {
+		return err
+	}
+	if info.VersionID != "" {
+		to.Version = info.VersionID
+	}
+
+	if features.ACL(ctx) {
+		// Keep the clients that performed the upload. A retry can skip an
+		// already copied object before it gets another chance to set the ACL.
+		if err := copyObjectACL(ctx, fromClient, toClient, from, to, up.provider); err != nil {
+			return fmt.Errorf("unable to copy object ACL: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func (r *S3CopySvc) s3Clients(ctx context.Context, user string, from, to File) (fromClient, toClient s3client.Client, err error) {
+	fromClient, err = r.clientRegistry.AsS3(ctx, from.Storage, user)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to get from client: %w", err)
+	}
+	toClient, err = r.clientRegistry.AsS3(ctx, to.Storage, user)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to get to client: %w", err)
+	}
+	return fromClient, toClient, nil
+}
+
+// statSource returns dom.ErrNotFound if the object does not exist. A given version can be a delete marker.
+func statSource(ctx context.Context, fromClient s3client.Client, from File) (minio.ObjectInfo, error) {
+	fromObjectStat, err := fromClient.S3().StatObject(ctx, from.Bucket, from.Name, minio.GetObjectOptions{
+		VersionID: from.Version,
+	})
+	if err != nil {
+		switch {
+		case from.Version != "" && fromObjectStat.IsDeleteMarker:
+			// delete marker version is replicated below
+		case from.Version != "" && isNotFound(err):
+			// Ceph RGW answers a delete marker version with 404 and without the delete marker header:
+			// tell it apart from a missing version by the object versions list.
+			isDeleteMarker, listErr := isDeleteMarkerVersion(ctx, objstore.WrapS3common(fromClient), from)
+			if listErr != nil {
+				return minio.ObjectInfo{}, fmt.Errorf("unable to list from object versions: %w", listErr)
+			}
+			if !isDeleteMarker {
+				return minio.ObjectInfo{}, dom.ErrNotFound
+			}
+			fromObjectStat.IsDeleteMarker = true
+		case isNotFound(err):
+			return minio.ObjectInfo{}, dom.ErrNotFound
+		case !fromObjectStat.IsDeleteMarker:
+			return minio.ObjectInfo{}, fmt.Errorf("unable to get from object stat: %w", err)
+		}
+	}
+	return fromObjectStat, nil
+}
+
+func statDestination(ctx context.Context, toClient s3client.Client, to File) (stat minio.ObjectInfo, exists bool, err error) {
+	stat, err = toClient.S3().StatObject(ctx, to.Bucket, to.Name, minio.GetObjectOptions{
+		VersionID: to.Version,
+	})
+	if err != nil {
+		if !isNotFound(err) {
+			return minio.ObjectInfo{}, false, fmt.Errorf("unable to get to object stat: %w", err)
+		}
+		return minio.ObjectInfo{}, false, nil
+	}
+	return stat, true, nil
+}
+
+type uploadFunc func(opts minio.PutObjectOptions, resume Resume) (info minio.UploadInfo, resumed bool, err error)
+
+type objectUpload struct {
+	write uploadFunc
+	// finish must be called when the object and its ACL are copied.
+	finish   func()
+	provider s3.Provider
+	opts     minio.PutObjectOptions
+}
+
+// prepareUpload also returns the context of the trace span of the copy.
+func (r *S3CopySvc) prepareUpload(ctx context.Context, id entity.UniversalReplicationID, fromClient, toClient s3client.Client, from, to File,
+	fromObjectStat minio.ObjectInfo) (_ context.Context, _ *objectUpload, err error) {
 	fromObjectSize := fromObjectStat.Size
 
 	ctx, span := otel.Tracer("").Start(ctx, "copy.CopyToWithVersion")
 	span.SetAttributes(attribute.String("bucket", from.Bucket), attribute.String("object", from.Name),
 		attribute.String("version", from.Version),
 		attribute.String("from", from.Storage), attribute.String("to", to.Storage), attribute.Int64("size", fromObjectSize))
-	defer span.End()
+	defer func() {
+		if err != nil {
+			span.End()
+		}
+	}()
 
 	toStorage, err := r.credsSvc.GetS3Address(to.Storage)
 	if err != nil {
-		return fmt.Errorf("unable to get to storage address: %w", err)
+		return ctx, nil, fmt.Errorf("unable to get to storage address: %w", err)
 	}
-	provider := toStorage.Provider
 
 	putObjectOpts := minio.PutObjectOptions{
 		UserMetadata: fromObjectStat.UserMetadata,
@@ -351,38 +468,9 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, id entity.UniversalReplicati
 	applyStandardHeaders(&putObjectOpts, fromObjectStat)
 
 	if features.Tagging(ctx) {
-		putObjectOpts.UserTags = fromObjectStat.UserTags
-		// AWS S3 and MinIO answer HeadObject with x-amz-tagging-count only, never with
-		// the X-Amz-Tagging header minio-go needs to fill UserTags, so the stat has
-		// no tags even when the object is tagged. Fetch them explicitly in that case.
-		if len(putObjectOpts.UserTags) == 0 && fromObjectStat.UserTagCount > 0 {
-			objTags, err := fromClient.S3().GetObjectTagging(ctx, from.Bucket, from.Name, minio.GetObjectTaggingOptions{VersionID: from.Version})
-			if err != nil {
-				if isNotFound(err) {
-					return dom.ErrNotFound
-				}
-				return fmt.Errorf("unable to get from object tags: %w", err)
-			}
-			putObjectOpts.UserTags = objTags.ToMap()
-		}
-	}
-
-	if to.Version != "" {
-		putObjectOpts.UserMetadata[CChorusSourceVersionIDMetaHeader] = to.Version
-
-		switch provider {
-		case s3.ProviderCeph:
-			putObjectOpts.Internal.CustomQueryParams = url.Values{
-				CRGWVersionMigrationQueryParam: []string{to.Version},
-			}
-		case s3.ProviderMinIO:
-			// minio will accept only uuid as a version id
-			if _, err := uuid.Parse(to.Version); err == nil {
-				putObjectOpts.Internal.SourceVersionID = to.Version
-				// MinIO fixes the version ID at upload creation, so an upload made for another version cannot be reused
-				resume = ResumeNever
-			}
-		default:
+		putObjectOpts.UserTags, err = sourceTags(ctx, fromClient, from, fromObjectStat)
+		if err != nil {
+			return ctx, nil, err
 		}
 	}
 
@@ -405,12 +493,12 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, id entity.UniversalReplicati
 	}
 	objLayout, err := planLayout(fromObjectSize, src.etag)
 	if err != nil {
-		return err
+		return ctx, nil, err
 	}
 	if objLayout.mode == sourceParts {
 		objLayout, err = src.probeParts(ctx, objLayout)
 		if err != nil {
-			return err
+			return ctx, nil, err
 		}
 	}
 
@@ -422,8 +510,56 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, id entity.UniversalReplicati
 		Msg("starting obj copy")
 
 	r.metricsSvc.WorkerInProgressBytesInc(ctx, fromObjectSize)
-	defer r.metricsSvc.WorkerInProgressBytesDec(ctx, fromObjectSize)
-	var info minio.UploadInfo
+	return ctx, &objectUpload{
+		write: func(opts minio.PutObjectOptions, resume Resume) (minio.UploadInfo, bool, error) {
+			return r.upload(ctx, id, src, toClient, to, objLayout, opts, resume)
+		},
+		finish: func() {
+			r.metricsSvc.WorkerInProgressBytesDec(ctx, fromObjectSize)
+			span.End()
+		},
+		provider: toStorage.Provider,
+		opts:     putObjectOpts,
+	}, nil
+}
+
+func sourceTags(ctx context.Context, fromClient s3client.Client, from File, stat minio.ObjectInfo) (map[string]string, error) {
+	// AWS S3 and MinIO answer HeadObject with x-amz-tagging-count only, never with
+	// the X-Amz-Tagging header minio-go needs to fill UserTags, so the stat has
+	// no tags even when the object is tagged. Fetch them explicitly in that case.
+	if len(stat.UserTags) != 0 || stat.UserTagCount == 0 {
+		return stat.UserTags, nil
+	}
+	objTags, err := fromClient.S3().GetObjectTagging(ctx, from.Bucket, from.Name, minio.GetObjectTaggingOptions{VersionID: from.Version})
+	if err != nil {
+		if isNotFound(err) {
+			return nil, dom.ErrNotFound
+		}
+		return nil, fmt.Errorf("unable to get from object tags: %w", err)
+	}
+	return objTags.ToMap(), nil
+}
+
+func keepVersionID(opts *minio.PutObjectOptions, provider s3.Provider, versionID string, resume Resume) Resume {
+	switch provider {
+	case s3.ProviderCeph:
+		opts.Internal.CustomQueryParams = url.Values{
+			CRGWVersionMigrationQueryParam: []string{versionID},
+		}
+	case s3.ProviderMinIO:
+		// minio will accept only uuid as a version id
+		if _, err := uuid.Parse(versionID); err == nil {
+			opts.Internal.SourceVersionID = versionID
+			// MinIO fixes the version ID at upload creation, so an upload made for another version cannot be reused
+			return ResumeNever
+		}
+	default:
+	}
+	return resume
+}
+
+func (r *S3CopySvc) upload(ctx context.Context, id entity.UniversalReplicationID, src source, toClient s3client.Client, to File,
+	objLayout layout, putObjectOpts minio.PutObjectOptions, resume Resume) (info minio.UploadInfo, resumed bool, err error) {
 	mc := &multipartCopy{
 		src:             src,
 		dst:             toClient,
@@ -441,7 +577,7 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, id entity.UniversalReplicati
 	}
 	if objLayout.mode == singlePut {
 		info, err = copySingle(ctx, src, toClient, to.Bucket, to.Name, putObjectOpts)
-		if errors.Is(err, errSourceCut) && ctx.Err() == nil && fromObjectSize > 0 {
+		if errors.Is(err, errSourceCut) && ctx.Err() == nil && src.size > 0 {
 			// the source cannot serve the whole object in one response: copy it in ranges and accept another ETag
 			zerolog.Ctx(ctx).Warn().Err(err).Msg("copying object by ranges, the destination ETag will differ from the source")
 			err = errLayoutUnsupported
@@ -451,26 +587,11 @@ func (r *S3CopySvc) CopyObject(ctx context.Context, id entity.UniversalReplicati
 	}
 	if errors.Is(err, errLayoutUnsupported) {
 		zerolog.Ctx(ctx).Info().Err(err).Msg("copying object by ranges")
-		if mc.layout, err = rangeLayout(fromObjectSize); err == nil {
+		if mc.layout, err = rangeLayout(src.size); err == nil {
 			info, err = mc.run(ctx)
 		}
 	}
-	if err != nil {
-		return err
-	}
-	if info.VersionID != "" {
-		to.Version = info.VersionID
-	}
-
-	if features.ACL(ctx) {
-		// Keep the clients that performed the upload. A retry can skip an
-		// already copied object before it gets another chance to set the ACL.
-		if err := copyObjectACL(ctx, fromClient, toClient, from, to, provider); err != nil {
-			return fmt.Errorf("unable to copy object ACL: %w", err)
-		}
-	}
-
-	return nil
+	return info, mc.resumed, err
 }
 
 // copySingle uses a single PUT so that the destination ETag stays the MD5 of the content.
@@ -534,7 +655,8 @@ func isNotFound(err error) bool {
 
 // CopyACLs resolves current clients for an independent ACL task. Client lookup
 // failures wrap dom.ErrS3ClientLookup so the worker can apply its retry policy.
-func (r *S3CopySvc) CopyACLs(ctx context.Context, user string, from File, to File) error {
+func (r *S3CopySvc) CopyACLs(ctx context.Context, id entity.UniversalReplicationID, from File, to File) error {
+	user := id.User()
 	fromClient, err := r.clientRegistry.AsS3(ctx, from.Storage, user)
 	if err != nil {
 		return fmt.Errorf("unable to get source client for storage %q: %w: %w", from.Storage, dom.ErrS3ClientLookup, err)
@@ -543,6 +665,10 @@ func (r *S3CopySvc) CopyACLs(ctx context.Context, user string, from File, to Fil
 	toClient, err := r.clientRegistry.AsS3(ctx, to.Storage, user)
 	if err != nil {
 		return fmt.Errorf("unable to get destination client for storage %q: %w: %w", to.Storage, dom.ErrS3ClientLookup, err)
+	}
+
+	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
+		return r.backupACL(ctx, id, fromClient, toClient, from, to)
 	}
 
 	toStorage, err := r.credsSvc.GetS3Address(to.Storage)
@@ -575,20 +701,11 @@ func copyObjectACL(ctx context.Context, fromClient, toClient s3client.Client, fr
 		return nil
 	}
 
-	toACL, err := toClient.AWS().GetObjectAcl(ctx, &awss3.GetObjectAclInput{
-		Bucket:    &to.Bucket,
-		Key:       &to.Name,
-		VersionId: to.versionID(),
-	})
-	if err != nil {
-		if s3client.AwsErrRetry(err) {
-			return fmt.Errorf("unable to get to acl: %w", err)
-		}
-		zerolog.Ctx(ctx).Err(err).Msg("skip object ACL sync due to get ACL err")
-		return nil
+	toACL, err := destinationACL(ctx, toClient, to)
+	if err != nil || toACL == nil {
+		return err
 	}
-
-	if IsMinIOPlaceholderACL(fromACL.Owner, fromACL.Grants) || IsMinIOPlaceholderACL(toACL.Owner, toACL.Grants) {
+	if IsMinIOPlaceholderACL(fromACL.Owner, fromACL.Grants) {
 		zerolog.Ctx(ctx).Debug().Msg("skipping object ACL sync for a MinIO placeholder ACL")
 		return nil
 	}
@@ -597,8 +714,32 @@ func copyObjectACL(ctx context.Context, fromClient, toClient s3client.Client, fr
 	if err != nil {
 		return fmt.Errorf("unable to map object ACL: %w", err)
 	}
+	return putACL(ctx, toClient, to, policy)
+}
 
-	_, err = toClient.AWS().PutObjectAcl(ctx, &awss3.PutObjectAclInput{
+// destinationACL returns nil if the ACL must not be changed because it cannot be read or is a placeholder.
+func destinationACL(ctx context.Context, toClient s3client.Client, to File) (*types.AccessControlPolicy, error) {
+	acl, err := toClient.AWS().GetObjectAcl(ctx, &awss3.GetObjectAclInput{
+		Bucket:    &to.Bucket,
+		Key:       &to.Name,
+		VersionId: to.versionID(),
+	})
+	if err != nil {
+		if s3client.AwsErrRetry(err) {
+			return nil, fmt.Errorf("unable to get to acl: %w", err)
+		}
+		zerolog.Ctx(ctx).Err(err).Msg(aclMessage(ctx, "skip object ACL sync due to get ACL err", "unable to get the current one"))
+		return nil, nil
+	}
+	if IsMinIOPlaceholderACL(acl.Owner, acl.Grants) {
+		zerolog.Ctx(ctx).Debug().Msg("skipping object ACL sync for a MinIO placeholder ACL")
+		return nil, nil
+	}
+	return &types.AccessControlPolicy{Owner: acl.Owner, Grants: acl.Grants}, nil
+}
+
+func putACL(ctx context.Context, toClient s3client.Client, to File, policy *types.AccessControlPolicy) error {
+	_, err := toClient.AWS().PutObjectAcl(ctx, &awss3.PutObjectAclInput{
 		AccessControlPolicy: policy,
 		Bucket:              &to.Bucket,
 		Key:                 &to.Name,
@@ -608,11 +749,19 @@ func copyObjectACL(ctx context.Context, fromClient, toClient s3client.Client, fr
 		if s3client.AwsErrRetry(err) {
 			return fmt.Errorf("unable to put to acl: %w", err)
 		}
-		zerolog.Ctx(ctx).Err(err).Msg("skip object ACL sync due to put ACL err")
-		return nil
+		zerolog.Ctx(ctx).Err(err).Msg(aclMessage(ctx, "skip object ACL sync due to put ACL err", aclRejected))
 	}
-
 	return nil
+}
+
+const aclRejected = "the storage rejected it, a user may not exist there"
+
+// aclMessage makes ACL problems of a restore searchable by the same text as other values that are not restored.
+func aclMessage(ctx context.Context, msg, restoreReason string) string {
+	if xctx.GetReplicationMode(ctx) == entity.ModeRestore {
+		return "object ACL is not restored: " + restoreReason
+	}
+	return msg
 }
 
 // An omitted version selects the current object. An explicit empty version is a different request.
@@ -683,6 +832,51 @@ func MapOwnersACL(source *types.Owner, grants []types.Grant, destination *types.
 	}
 
 	return policy, nil
+}
+
+// MapAccessibleACL keeps all grants. If the owner changes, the new one gets full access too:
+// Chorus must be able to read the data again.
+func MapAccessibleACL(source *types.AccessControlPolicy, destination *types.Owner) (*types.AccessControlPolicy, error) {
+	policy, err := MapOwnersACL(source.Owner, source.Grants, destination, true)
+	if err != nil || policy.Owner == nil {
+		return policy, err
+	}
+	if source.Owner == nil || aws.ToString(policy.Owner.ID) != aws.ToString(source.Owner.ID) {
+		grantOwnerAccess(policy)
+	}
+	return policy, nil
+}
+
+// RGW does not let an owner without a grant read the object.
+func grantOwnerAccess(policy *types.AccessControlPolicy) {
+	if policy.Owner == nil || aws.ToString(policy.Owner.ID) == "" {
+		return
+	}
+	owner := aws.ToString(policy.Owner.ID)
+	for _, grant := range policy.Grants {
+		if grant.Permission == types.PermissionFullControl && aws.ToString(grant.Grantee.ID) == owner {
+			return
+		}
+	}
+	policy.Grants = append(policy.Grants, types.Grant{
+		Grantee:    &types.Grantee{Type: types.TypeCanonicalUser, ID: &owner},
+		Permission: types.PermissionFullControl,
+	})
+}
+
+// sameObjectMetadata compares the metadata that a copy sets on an object. The user metadata is given separately because
+// a backup object can store other values than the original.
+func sameObjectMetadata(a minio.ObjectInfo, aUser map[string]string, b minio.ObjectInfo, bUser map[string]string) bool {
+	var aOpts, bOpts minio.PutObjectOptions
+	applyStandardHeaders(&aOpts, a)
+	applyStandardHeaders(&bOpts, b)
+	return a.ContentType == b.ContentType &&
+		aOpts.CacheControl == bOpts.CacheControl &&
+		aOpts.ContentEncoding == bOpts.ContentEncoding &&
+		aOpts.ContentDisposition == bOpts.ContentDisposition &&
+		aOpts.ContentLanguage == bOpts.ContentLanguage &&
+		aOpts.Expires.Equal(bOpts.Expires) &&
+		sameMetadata(aUser, bUser)
 }
 
 func applyStandardHeaders(opts *minio.PutObjectOptions, stat minio.ObjectInfo) {

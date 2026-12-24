@@ -26,6 +26,7 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/rs/zerolog"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/log"
@@ -46,7 +47,7 @@ func (s *svc) HandleMigrationObjCopy(ctx context.Context, t *asynq.Task) error {
 		Name:    p.Obj.Name,
 		Version: p.Obj.VersionID,
 	}
-	if err := s.CopyObject(ctx, p.ID, obj); err != nil {
+	if err := s.CopyObject(ctx, direction(ctx, p.ID), obj); err != nil {
 		return fmt.Errorf("migration obj copy: %w", err)
 	}
 	return nil
@@ -76,11 +77,14 @@ func (s *svc) CopyObject(ctx context.Context, id entity.UniversalReplicationID, 
 	}
 	defer lock.Release(ctx)
 
-	versions, err := s.versionSvc.GetObj(ctx, id, obj)
-	if err != nil {
-		return fmt.Errorf("unable to get obj meta: %w", err)
+	fromVer := 0
+	if xctx.GetReplicationMode(ctx) != entity.ModeRestore {
+		versions, err := s.versionSvc.GetObj(ctx, id, obj)
+		if err != nil {
+			return fmt.Errorf("unable to get obj meta: %w", err)
+		}
+		fromVer = versions.From
 	}
-	fromVer := versions.From
 
 	// Version metadata is not checked: the object may have changed on the source or destination since it was
 	// synced, e.g. before a restart of the initial replication. CopyObject skips objects identical on the destination.

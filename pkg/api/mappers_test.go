@@ -183,6 +183,7 @@ func TestConvertApiErrorMessage(t *testing.T) {
 		{"invalid storage config", fmt.Errorf("%w: no address", dom.ErrInvalidStorageConfig), codes.InvalidArgument, "InvalidStorageConfig: no address", ""},
 		{"routing block", fmt.Errorf("unable to get routing: %w", dom.ErrRoutingBlock), codes.FailedPrecondition, "RoutingBlockedError", ""},
 		{"internal", fmt.Errorf("%w: redis at 10.0.0.1 down", dom.ErrInternal), codes.Internal, dom.ErrInternal.Error(), "10.0.0.1"},
+		{"run not started", fmt.Errorf("%w: redis at 10.0.0.1 down", dom.ErrRunNotStarted), codes.Internal, dom.ErrRunNotStarted.Error(), "10.0.0.1"},
 		{"unexpected", fmt.Errorf("redis at 10.0.0.1 down"), codes.Internal, dom.ErrInternal.Error(), "10.0.0.1"},
 		{"auth", fmt.Errorf("%w: bad key secret", dom.ErrAuth), codes.Unauthenticated, dom.ErrAuth.Error(), "secret"},
 	}

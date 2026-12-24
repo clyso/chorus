@@ -27,6 +27,8 @@ const (
 	Policy_StreamReplication_FullMethodName        = "/chorus.Policy/StreamReplication"
 	Policy_PauseReplication_FullMethodName         = "/chorus.Policy/PauseReplication"
 	Policy_ResumeReplication_FullMethodName        = "/chorus.Policy/ResumeReplication"
+	Policy_RestoreReplication_FullMethodName       = "/chorus.Policy/RestoreReplication"
+	Policy_EndRestore_FullMethodName               = "/chorus.Policy/EndRestore"
 	Policy_RestartReplication_FullMethodName       = "/chorus.Policy/RestartReplication"
 	Policy_DeleteReplication_FullMethodName        = "/chorus.Policy/DeleteReplication"
 	Policy_UpdateReplicationOptions_FullMethodName = "/chorus.Policy/UpdateReplicationOptions"
@@ -62,12 +64,40 @@ type PolicyClient interface {
 	PauseReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Resumes given replication
 	ResumeReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Copies a backup back to its source: buckets, all object versions and saved
+	// bucket settings. The replication changes to MODE_RESTORE and stays in it
+	// until EndRestore is called. Until then, changes of the source are not backed
+	// up and the schedule has no effect.
+	// - Source objects are overwritten if they differ from the backup, and kept if
+	// the backup does not have them. If the version history of an object differs,
+	// all its source versions are replaced.
+	// - Version IDs and owners are restored only on Ceph RGW with a system user.
+	// - To run a restore with failures again, call RestartReplication.
+	// Errors:
+	//   - NOT_FOUND: the replication does not exist.
+	//   - INVALID_ARGUMENT: the replication cannot be restored, see the message.
+	//   E.g. it is not a backup, it is paused, or it has unfinished tasks and
+	//   force is not set.
+	//   - INTERNAL: check the mode. In MODE_RESTORE, call RestartReplication. In
+	//   MODE_BACKUP, repeat the call, or call RestartReplication to continue the
+	//   backup.
+	RestoreReplication(ctx context.Context, in *RestoreReplicationRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Ends a restore: the replication goes back to MODE_BACKUP and copies the
+	// source to the destination again. Check the restored data before.
+	// Errors:
+	//   - NOT_FOUND: the replication does not exist.
+	//   - INVALID_ARGUMENT: the replication is not in MODE_RESTORE, it is paused,
+	//   or the restore is not finished or has failures and force is not set.
+	//   - INTERNAL: check the mode. In MODE_BACKUP, call RestartReplication. In
+	//   MODE_RESTORE, repeat the call with force.
+	EndRestore(ctx context.Context, in *EndRestoreRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Restarts initial replication of given replication: copies source objects
 	// that are missing on the destination or differ in ETag or size. Use it when
 	// destination objects are missing or different, e.g. after fixing the cause
 	// of init_obj_failed or init_list_failed. Does not delete destination
-	// objects deleted from the source. A user-level replication also replicates
-	// buckets created on the source without the Chorus proxy.
+	// objects deleted from the source. In MODE_RESTORE the restore runs again. A
+	// user-level replication also replicates buckets created on the source
+	// without the Chorus proxy.
 	// If the call fails, call it again.
 	// Errors:
 	//   - NOT_FOUND: the replication does not exist.
@@ -100,6 +130,7 @@ type PolicyClient interface {
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
 	//   - replication must not have a schedule (see ReplicationOpts)
+	//   - replication must be in MODE_MIGRATION
 	//   - no existing switch must exist for given replication. Zero downtime
 	//   switch cannot be updated. Use DeleteBucketSwitch in this case.
 	SwitchWithZeroDowntime(ctx context.Context, in *SwitchZeroDowntimeRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -119,6 +150,7 @@ type PolicyClient interface {
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
 	//   - replication must not have a schedule (see ReplicationOpts)
+	//   - replication must be in MODE_MIGRATION
 	//   - switch is not started. Use DeleteBucketSwitch in this case.
 	SwitchWithDowntime(ctx context.Context, in *SwitchDowntimeRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Deletes Switch with following implications:
@@ -233,6 +265,26 @@ func (c *policyClient) ResumeReplication(ctx context.Context, in *ReplicationID,
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
 	err := c.cc.Invoke(ctx, Policy_ResumeReplication_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *policyClient) RestoreReplication(ctx context.Context, in *RestoreReplicationRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Policy_RestoreReplication_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *policyClient) EndRestore(ctx context.Context, in *EndRestoreRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Policy_EndRestore_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -389,12 +441,40 @@ type PolicyServer interface {
 	PauseReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
 	// Resumes given replication
 	ResumeReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
+	// Copies a backup back to its source: buckets, all object versions and saved
+	// bucket settings. The replication changes to MODE_RESTORE and stays in it
+	// until EndRestore is called. Until then, changes of the source are not backed
+	// up and the schedule has no effect.
+	// - Source objects are overwritten if they differ from the backup, and kept if
+	// the backup does not have them. If the version history of an object differs,
+	// all its source versions are replaced.
+	// - Version IDs and owners are restored only on Ceph RGW with a system user.
+	// - To run a restore with failures again, call RestartReplication.
+	// Errors:
+	//   - NOT_FOUND: the replication does not exist.
+	//   - INVALID_ARGUMENT: the replication cannot be restored, see the message.
+	//   E.g. it is not a backup, it is paused, or it has unfinished tasks and
+	//   force is not set.
+	//   - INTERNAL: check the mode. In MODE_RESTORE, call RestartReplication. In
+	//   MODE_BACKUP, repeat the call, or call RestartReplication to continue the
+	//   backup.
+	RestoreReplication(context.Context, *RestoreReplicationRequest) (*emptypb.Empty, error)
+	// Ends a restore: the replication goes back to MODE_BACKUP and copies the
+	// source to the destination again. Check the restored data before.
+	// Errors:
+	//   - NOT_FOUND: the replication does not exist.
+	//   - INVALID_ARGUMENT: the replication is not in MODE_RESTORE, it is paused,
+	//   or the restore is not finished or has failures and force is not set.
+	//   - INTERNAL: check the mode. In MODE_BACKUP, call RestartReplication. In
+	//   MODE_RESTORE, repeat the call with force.
+	EndRestore(context.Context, *EndRestoreRequest) (*emptypb.Empty, error)
 	// Restarts initial replication of given replication: copies source objects
 	// that are missing on the destination or differ in ETag or size. Use it when
 	// destination objects are missing or different, e.g. after fixing the cause
 	// of init_obj_failed or init_list_failed. Does not delete destination
-	// objects deleted from the source. A user-level replication also replicates
-	// buckets created on the source without the Chorus proxy.
+	// objects deleted from the source. In MODE_RESTORE the restore runs again. A
+	// user-level replication also replicates buckets created on the source
+	// without the Chorus proxy.
 	// If the call fails, call it again.
 	// Errors:
 	//   - NOT_FOUND: the replication does not exist.
@@ -427,6 +507,7 @@ type PolicyServer interface {
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
 	//   - replication must not have a schedule (see ReplicationOpts)
+	//   - replication must be in MODE_MIGRATION
 	//   - no existing switch must exist for given replication. Zero downtime
 	//   switch cannot be updated. Use DeleteBucketSwitch in this case.
 	SwitchWithZeroDowntime(context.Context, *SwitchZeroDowntimeRequest) (*emptypb.Empty, error)
@@ -446,6 +527,7 @@ type PolicyServer interface {
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
 	//   - replication must not have a schedule (see ReplicationOpts)
+	//   - replication must be in MODE_MIGRATION
 	//   - switch is not started. Use DeleteBucketSwitch in this case.
 	SwitchWithDowntime(context.Context, *SwitchDowntimeRequest) (*emptypb.Empty, error)
 	// Deletes Switch with following implications:
@@ -506,6 +588,12 @@ func (UnimplementedPolicyServer) PauseReplication(context.Context, *ReplicationI
 }
 func (UnimplementedPolicyServer) ResumeReplication(context.Context, *ReplicationID) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method ResumeReplication not implemented")
+}
+func (UnimplementedPolicyServer) RestoreReplication(context.Context, *RestoreReplicationRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method RestoreReplication not implemented")
+}
+func (UnimplementedPolicyServer) EndRestore(context.Context, *EndRestoreRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method EndRestore not implemented")
 }
 func (UnimplementedPolicyServer) RestartReplication(context.Context, *ReplicationID) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method RestartReplication not implemented")
@@ -681,6 +769,42 @@ func _Policy_ResumeReplication_Handler(srv interface{}, ctx context.Context, dec
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(PolicyServer).ResumeReplication(ctx, req.(*ReplicationID))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Policy_RestoreReplication_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RestoreReplicationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PolicyServer).RestoreReplication(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Policy_RestoreReplication_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PolicyServer).RestoreReplication(ctx, req.(*RestoreReplicationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Policy_EndRestore_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EndRestoreRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PolicyServer).EndRestore(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Policy_EndRestore_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PolicyServer).EndRestore(ctx, req.(*EndRestoreRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -949,6 +1073,14 @@ var Policy_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ResumeReplication",
 			Handler:    _Policy_ResumeReplication_Handler,
+		},
+		{
+			MethodName: "RestoreReplication",
+			Handler:    _Policy_RestoreReplication_Handler,
+		},
+		{
+			MethodName: "EndRestore",
+			Handler:    _Policy_EndRestore_Handler,
 		},
 		{
 			MethodName: "RestartReplication",

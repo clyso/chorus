@@ -233,12 +233,15 @@ func (s *s3CommonClient) RemoveVersionedObjects(ctx context.Context, bucket stri
 func (s *s3CommonClient) removeObjects(ctx context.Context, bucket string, objectInfos []minio.ObjectInfo) []error {
 	infoIter := slices.Values(objectInfos)
 	resultIter, err := s.client.S3().RemoveObjectsWithIter(ctx, bucket, infoIter, minio.RemoveObjectsOptions{})
+	if err != nil {
+		return []error{fmt.Errorf("unable to delete objects: %w", err)}
+	}
 	removeErrs := []error{}
 	for result := range resultIter {
 		if result.Err == nil {
 			continue
 		}
-		removeErrs = append(removeErrs, fmt.Errorf("unable to delete object %s: %w", result.ObjectName, err))
+		removeErrs = append(removeErrs, fmt.Errorf("unable to delete object %s: %w", result.ObjectName, result.Err))
 	}
 	if len(removeErrs) > 0 {
 		return removeErrs

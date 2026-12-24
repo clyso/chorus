@@ -378,7 +378,7 @@ func TestRestartReplication_BucketAfterInitDone(t *testing.T) {
 		repl, err = e.PolicyClient.GetReplication(ctx, id)
 		return err == nil && repl.Events == 1 && repl.EventsDone == 1
 	}, e.WaitLong, e.RetryShort)
-	r.Nil(repl.RestartedAt, "replication that was never restarted has no restart time")
+	r.Equal(repl.CreatedAt.AsTime(), repl.InitStartedAt.AsTime(), "replication that was never restarted has no restart time")
 	r.EqualValues(3, repl.InitObjListed)
 
 	putObj(t, e.MainClient, bucket, "obj-000000", "changed on source")
@@ -393,8 +393,8 @@ func TestRestartReplication_BucketAfterInitDone(t *testing.T) {
 	repl, err = e.PolicyClient.GetReplication(ctx, id)
 	r.NoError(err)
 	r.False(repl.IsInitDone, "restarted initial replication is not done")
-	r.NotNil(repl.RestartedAt)
-	r.WithinRange(repl.RestartedAt.AsTime(), beforeRestart.Add(-time.Second), time.Now().Add(time.Second))
+	r.NotEqual(repl.CreatedAt.AsTime(), repl.InitStartedAt.AsTime())
+	r.WithinRange(repl.InitStartedAt.AsTime(), beforeRestart.Add(-time.Second), time.Now().Add(time.Second))
 
 	r.Eventually(func() bool {
 		repl, err = e.PolicyClient.GetReplication(ctx, id)
@@ -425,7 +425,7 @@ func TestRestartReplication_UserAfterInitDone(t *testing.T) {
 	_, err = e.PolicyClient.RestartReplication(ctx, id)
 	r.NoError(err)
 	repl := waitInitDone(t, e, id)
-	r.NotNil(repl.RestartedAt)
+	r.NotEqual(repl.CreatedAt.AsTime(), repl.InitStartedAt.AsTime())
 	for _, b := range []string{bucket, laterBucket} {
 		requireBucketsEqual(t, e, b)
 	}
@@ -520,7 +520,7 @@ func TestRestartReplication_Rejected(t *testing.T) {
 	repl, err := e.PolicyClient.GetReplication(ctx, ids[paused])
 	r.NoError(err)
 	r.True(repl.IsPaused, "rejected restart keeps replication paused")
-	r.Nil(repl.RestartedAt)
+	r.Equal(repl.CreatedAt.AsTime(), repl.InitStartedAt.AsTime())
 	_, err = e.PolicyClient.ResumeReplication(ctx, ids[paused])
 	r.NoError(err)
 	_, err = e.PolicyClient.RestartReplication(ctx, ids[paused])
@@ -554,7 +554,7 @@ func TestRestartReplication_CustomDestinationBucketDeleted(t *testing.T) {
 	r.Equal(http.StatusOK, resp.StatusCode, "restart over REST")
 
 	repl := waitInitDone(t, e, id)
-	r.NotNil(repl.RestartedAt)
+	r.NotEqual(repl.CreatedAt.AsTime(), repl.InitStartedAt.AsTime())
 	r.Equal(3, countObjs(e.F1Client, dst), "deleted destination bucket must be created again with all objects")
 	for _, name := range []string{"obj-000000", "obj-000001", "obj-000002"} {
 		r.Equal(objContent(t, e.MainClient, src, name), objContent(t, e.F1Client, dst, name), "object %s", name)
@@ -639,7 +639,7 @@ func TestRestartReplication_OtherReplicationsUntouched(t *testing.T) {
 		r.NoError(err, "bucket list checkpoint of %s must stay", o.uid.AsString())
 		after, err := e.PolicyClient.GetReplication(ctx, o.id)
 		r.NoError(err)
-		r.Nil(after.RestartedAt)
+		r.Equal(after.CreatedAt.AsTime(), after.InitStartedAt.AsTime())
 		r.Equal(before[o.uid.AsString()].String(), after.String(), "status of %s must not change", o.uid.AsString())
 	}
 
@@ -667,7 +667,7 @@ func TestRestartReplication_RedisFailure(t *testing.T) {
 			// all writes of the transaction: Redis aborts it when it rejects one of them, miniredis does not
 			fail: func(cmd string, args []string) bool {
 				return (isEval(cmd) || slices.Contains([]string{"HDEL", "RPUSH", "LTRIM"}, cmd)) && slices.ContainsFunc(args, func(arg string) bool {
-					return strings.HasPrefix(arg, "p:repl_status_bucket:") || strings.HasPrefix(arg, "p:repl_restart_bucket_history:")
+					return strings.HasPrefix(arg, "p:repl_status_bucket:") || strings.HasPrefix(arg, "p:repl_init_bucket_history:")
 				})
 			},
 		},
@@ -724,15 +724,15 @@ func TestRestartReplication_RedisFailure(t *testing.T) {
 			repl, err := e.PolicyClient.GetReplication(ctx, id)
 			r.NoError(err)
 			r.False(repl.IsPaused, "failed restart must not pause the replication")
-			r.Nil(repl.RestartedAt)
-			r.Empty(repl.RestartHistory)
+			r.Equal(repl.CreatedAt.AsTime(), repl.InitStartedAt.AsTime())
+			r.Empty(repl.InitHistory)
 			r.False(queueState(t, insp, listQ).paused)
 
 			_, err = e.PolicyClient.RestartReplication(ctx, id)
 			r.NoError(err, "retried restart must succeed")
 			repl = waitInitDone(t, e, id)
-			r.NotNil(repl.RestartedAt)
-			r.Len(repl.RestartHistory, 1)
+			r.NotEqual(repl.CreatedAt.AsTime(), repl.InitStartedAt.AsTime())
+			r.Len(repl.InitHistory, 1)
 			r.Equal(n, countObjs(e.F1Client, bucket))
 			r.Equal(repl.InitObjListed, repl.InitObjDone)
 			r.Zero(repl.InitObjFailed + repl.InitListFailed)

@@ -24,6 +24,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/ratelimit"
@@ -159,4 +160,101 @@ func TestVersionedMigrationSvc_ListVersionsWithoutSourceVersionsDropsStoredList(
 	got, err := versionStore.GetAll(t.Context(), objectID)
 	r.NoError(err)
 	r.Empty(got, "relisting an object without source versions must drop its stored versions")
+}
+
+type backupVersionsCopySvc struct {
+	copy.CopySvc
+	versions  map[string][]entity.ObjectVersionInfo
+	last      entity.ObjectVersionInfo
+	common    string
+	copied    []string
+	cleared   bool
+	suspended bool
+}
+
+func (s *backupVersionsCopySvc) IsBucketVersioned(context.Context, string, copy.Bucket) (bool, error) {
+	return !s.suspended, nil
+}
+
+func (s *backupVersionsCopySvc) GetVersionInfo(_ context.Context, _ string, file copy.File) ([]entity.ObjectVersionInfo, error) {
+	return s.versions[file.Storage], nil
+}
+
+func (s *backupVersionsCopySvc) GetLastMigratedVersionInfo(context.Context, string, copy.File) (entity.ObjectVersionInfo, error) {
+	return s.last, nil
+}
+
+func (s *backupVersionsCopySvc) MatchVersions(context.Context, string, copy.File, copy.File) (entity.ObjectVersionInfo, error) {
+	if s.common == "" {
+		return entity.ObjectVersionInfo{}, dom.ErrInvalidArg
+	}
+	return entity.ObjectVersionInfo{Version: s.common}, nil
+}
+
+func (s *backupVersionsCopySvc) ClearDestination(context.Context, string, copy.File, bool) error {
+	s.cleared = true
+	return nil
+}
+
+func (s *backupVersionsCopySvc) CopyObject(_ context.Context, _ entity.UniversalReplicationID, from, _ copy.File, _ copy.Resume) error {
+	s.copied = append(s.copied, from.Version)
+	return nil
+}
+
+func TestVersionedMigrationSvc_ResumesVersions(t *testing.T) {
+	versions := func(ids ...string) []entity.ObjectVersionInfo {
+		var res []entity.ObjectVersionInfo
+		for _, id := range ids {
+			res = append(res, entity.ObjectVersionInfo{Version: id})
+		}
+		return res
+	}
+	tests := []struct {
+		name        string
+		last        string
+		common      string
+		destination []entity.ObjectVersionInfo
+		// written are source versions added after the listing
+		written     []entity.ObjectVersionInfo
+		wantCopied  []string
+		wantCleared bool
+		suspended   bool
+		mode        entity.ReplicationMode
+	}{
+		{name: "complete", last: "v2", destination: versions("b", "a"), wantCopied: []string{"v3"}, mode: entity.ModeBackup},
+		{name: "more versions than the source", last: "v2", destination: versions("c", "b", "a"), wantCopied: []string{"v3"}, mode: entity.ModeBackup},
+		{name: "an older version is missing", last: "v2", destination: versions("b"), wantCopied: []string{"v1", "v2", "v3"}, wantCleared: true, mode: entity.ModeBackup},
+		{name: "nothing is older than the first version, so the backup is not listed", last: "v1", wantCopied: []string{"v2", "v3"}, mode: entity.ModeBackup},
+		{name: "suspended versioning keeps one version", last: "v2", destination: versions("null"), wantCopied: []string{"v3"}, suspended: true, mode: entity.ModeBackup},
+		{name: "an event copied a new version first", last: "v4", destination: versions("d"), written: versions("v4"), wantCopied: []string{"v1", "v2", "v3", "v4"}, wantCleared: true, mode: entity.ModeBackup},
+		{name: "an event copied a new version to a complete backup", last: "v4", destination: versions("d", "c", "b", "a"), written: versions("v4"), mode: entity.ModeBackup},
+		{name: "last migrated version is deleted from the source", last: "v0", destination: versions("a"), wantCopied: []string{"v1", "v2", "v3"}, wantCleared: true, mode: entity.ModeMigration},
+		{name: "a restore changed the version IDs of the source", last: "old", common: "v2", destination: versions("b", "a"), wantCopied: []string{"v3"}, mode: entity.ModeBackup},
+		{name: "a backup without versioning is overwritten, not cleared", last: "old", destination: versions("null"), wantCopied: []string{"v1", "v2", "v3"}, suspended: true, mode: entity.ModeBackup},
+		{name: "a backup without versioning has the latest restored version", last: "v1", common: "v3", destination: versions("null"), suspended: true, mode: entity.ModeBackup},
+		{name: "restore continues after the last common version", last: "v3", common: "v1", wantCopied: []string{"v2", "v3"}, mode: entity.ModeRestore},
+		{name: "restore replaces another history", last: "v3", wantCopied: []string{"v1", "v2", "v3"}, wantCleared: true, mode: entity.ModeRestore},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := require.New(t)
+			ctx := xctx.SetReplicationMode(t.Context(), tt.mode)
+			client := testutil.SetupRedis(t)
+			copySvc := &backupVersionsCopySvc{
+				versions:  map[string][]entity.ObjectVersionInfo{"src": versions("v3", "v2", "v1"), "dst": tt.destination},
+				last:      entity.ObjectVersionInfo{Version: tt.last},
+				common:    tt.common,
+				suspended: tt.suspended,
+			}
+			svc := NewVersionedMigrationSvc(copySvc, store.NewObjectVersionInfoStore(client), store.NewObjectLocker(client, 0))
+			replicationID := entity.NewBucketReplicationPolicy("user", "src", "bucket", "dst", "bucket")
+			objectID := entity.NewVersionedObjectID(entity.UniversalFromBucketReplication(replicationID), replicationID.FromBucket, "obj")
+
+			r.NoError(svc.ListVersions(ctx, objectID, replicationID))
+			copySvc.versions["src"] = append(tt.written, copySvc.versions["src"]...)
+			r.NoError(svc.MigrateVersions(ctx, replicationID, objectID))
+			r.Equal(tt.wantCopied, copySvc.copied)
+			r.Equal(tt.wantCleared, copySvc.cleared)
+		})
+	}
 }

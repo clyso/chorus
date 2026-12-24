@@ -28,7 +28,7 @@ import (
 
 /*
 Replication generation is a fencing token for replication tasks.
-It is incremented on every replication create and delete. Each replication task carries
+It is incremented on every replication create and delete, and when a restore is started, restarted or ended. Each replication task carries
 the generation of the replication it was created for, and the worker drops tasks
 with a generation different from the current one.
 

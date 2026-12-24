@@ -35,35 +35,41 @@ import (
 
 func NewManager(
 	credsSvc objstore.CredsService,
+	clients objstore.Clients,
 	queueSvc tasks.QueueService,
 	policySvc policy.Service,
 	objectListStateStore *store.MigrationObjectListStateStore,
 	bucketListStateStore *store.MigrationBucketListStateStore,
 	replicationStatusLocker *store.ReplicationStatusLocker,
 	userLocker *store.UserLocker,
-	restartHistorySize int,
+	initHistorySize int,
+	backupPrefix string,
 ) *Manager {
 	return &Manager{
 		credsSvc:                credsSvc,
+		clients:                 clients,
 		queueSvc:                queueSvc,
 		policySvc:               policySvc,
 		objectListStateStore:    objectListStateStore,
 		bucketListStateStore:    bucketListStateStore,
 		replicationStatusLocker: replicationStatusLocker,
 		userLocker:              userLocker,
-		restartHistorySize:      restartHistorySize,
+		initHistorySize:         initHistorySize,
+		backupPrefix:            backupPrefix,
 	}
 }
 
 type Manager struct {
 	credsSvc                objstore.CredsService
+	clients                 objstore.Clients
 	queueSvc                tasks.QueueService
 	policySvc               policy.Service
 	objectListStateStore    *store.MigrationObjectListStateStore
 	bucketListStateStore    *store.MigrationBucketListStateStore
 	replicationStatusLocker *store.ReplicationStatusLocker
 	userLocker              *store.UserLocker
-	restartHistorySize      int
+	backupPrefix            string
+	initHistorySize         int
 }
 
 // InitTask returns the first task of the initial replication. The caller sets its replication ID.
@@ -92,16 +98,72 @@ func (m *Manager) InitTask(uid entity.UniversalReplicationID) (tasks.Replication
 	return nil, fmt.Errorf("%w: invalid replication ID", dom.ErrInvalidArg)
 }
 
+func (m *Manager) firstTask(uid entity.UniversalReplicationID, mode entity.ReplicationMode) (tasks.ReplicationTask, error) {
+	if mode == entity.ModeRestore {
+		return &tasks.RestoreBucketPayload{}, nil
+	}
+	return m.InitTask(uid)
+}
+
+// startRun removes all tasks of the replication before it starts a run in the given mode.
+// Until the first task is enqueued, the status has a failed listing, so that a run without tasks does not look complete.
+// It returns dom.ErrRunNotStarted if the mode is set, but the first task can be missing: the replication has to be restarted.
+// After other errors the mode is usually the previous one, but can be the new one if the answer of Redis is lost.
+func (m *Manager) startRun(ctx context.Context, uid entity.UniversalReplicationID, prev entity.ReplicationStatus, mode entity.ReplicationMode) error {
+	ctx = context.WithoutCancel(ctx)
+	task, err := m.firstTask(uid, mode)
+	if err != nil {
+		return err
+	}
+	// first, so that workers drop tasks created by tasks that are still running
+	generation, err := m.policySvc.InterruptRun(ctx, uid)
+	if err != nil {
+		return err
+	}
+	if err := tasks.StopAndPurgeReplicationQueues(ctx, m.queueSvc, uid); err != nil {
+		// a paused replication would reject the repeated operation
+		return errors.Join(err, m.policySvc.ResumeReplication(ctx, uid))
+	}
+	if err := m.deleteListState(ctx, uid); err != nil {
+		return err
+	}
+	if err := m.policySvc.StartRun(ctx, uid, prev, mode, m.initHistorySize); err != nil {
+		return err
+	}
+	task.SetReplicationID(uid, generation)
+	if err := m.queueSvc.EnqueueTask(ctx, task); err != nil {
+		return fmt.Errorf("%w: unable to enqueue init replication task: %w", dom.ErrRunNotStarted, err)
+	}
+	if err := m.policySvc.ConfirmRun(ctx, uid); err != nil {
+		return fmt.Errorf("%w: %w", dom.ErrRunNotStarted, err)
+	}
+	zerolog.Ctx(ctx).Info().Str("replication_id", uid.AsString()).Stringer("mode", mode).Msg("replication run started")
+	return nil
+}
+
+func (m *Manager) deleteListState(ctx context.Context, uid entity.UniversalReplicationID) error {
+	if err := m.objectListStateStore.DeleteForReplication(ctx, uid); err != nil {
+		return fmt.Errorf("unable to delete list obj metadata: %w", err)
+	}
+	if err := m.bucketListStateStore.DeleteForReplication(ctx, uid); err != nil {
+		return fmt.Errorf("unable to delete list bucket metadata: %w", err)
+	}
+	return nil
+}
+
 // Restart lists the source of the replication again. The caller must hold the user and replication locks.
 // Returns the same errors as policy.Service CheckRestart if the replication cannot be restarted.
 func (m *Manager) Restart(ctx context.Context, uid entity.UniversalReplicationID) error {
 	// a restart canceled halfway leaves the replication without listing tasks
 	ctx = context.WithoutCancel(ctx)
-	task, err := m.InitTask(uid)
+	prev, err := m.policySvc.CheckRestart(ctx, uid)
 	if err != nil {
 		return err
 	}
-	prev, err := m.policySvc.CheckRestart(ctx, uid)
+	if prev.Mode == entity.ModeRestore {
+		return m.startRun(ctx, uid, prev, entity.ModeRestore)
+	}
+	task, err := m.InitTask(uid)
 	if err != nil {
 		return err
 	}
@@ -118,11 +180,8 @@ func (m *Manager) Restart(ctx context.Context, uid entity.UniversalReplicationID
 	if active != 0 {
 		logger.Warn().Int("active_tasks", active).Msg("restart replication: list tasks are still active after cancel")
 	}
-	if err := m.objectListStateStore.DeleteForReplication(ctx, uid); err != nil {
-		return fmt.Errorf("unable to delete list obj metadata: %w", err)
-	}
-	if err := m.bucketListStateStore.DeleteForReplication(ctx, uid); err != nil {
-		return fmt.Errorf("unable to delete list bucket metadata: %w", err)
+	if err := m.deleteListState(ctx, uid); err != nil {
+		return err
 	}
 	// a task with the same ID that is still active lists from the start when it is retried
 	task.SetReplicationID(uid, generation)
@@ -130,7 +189,7 @@ func (m *Manager) Restart(ctx context.Context, uid entity.UniversalReplicationID
 		return fmt.Errorf("unable to enqueue init replication task: %w", err)
 	}
 	// mark after enqueue: if the restart fails before this, a scheduled restart stays due
-	if err := m.policySvc.MarkRestarted(ctx, uid, prev, m.restartHistorySize); err != nil {
+	if err := m.policySvc.MarkRestarted(ctx, uid, prev, m.initHistorySize); err != nil {
 		return err
 	}
 	logger.Info().Msg("replication restarted")

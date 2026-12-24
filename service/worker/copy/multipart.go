@@ -169,6 +169,8 @@ type multipartCopy struct {
 	clientsUpload   func(ctx context.Context) (bool, error)
 	resume          Resume
 	partConcurrency int
+	// resumed is true if the object was completed from an upload of an earlier attempt.
+	resumed bool
 }
 
 type upload struct {
@@ -304,6 +306,7 @@ func (c *multipartCopy) copyTo(ctx context.Context, up upload) (minio.UploadInfo
 		}
 		info, completeErr := c.dst.S3().CompleteMultipartUpload(ctx, c.bucket, c.name, up.id, completeParts, completeOpts)
 		if completeErr == nil {
+			c.resumed = up.resumed
 			if up.resumed && features.Tagging(ctx) {
 				c.resetTags(ctx, info.VersionID)
 			}

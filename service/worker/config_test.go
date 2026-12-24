@@ -124,7 +124,7 @@ func TestGetConfigDefaults(t *testing.T) {
 	r.NoError(err)
 	r.False(conf.Storage.DisableProxy)
 	r.Equal(time.Minute, conf.Worker.SchedulePollInterval)
-	r.Equal(100, conf.Worker.RestartHistorySize)
+	r.Equal(100, conf.Worker.InitHistorySize)
 }
 
 func TestValidateReplicationScheduleConfig(t *testing.T) {
@@ -132,13 +132,25 @@ func TestValidateReplicationScheduleConfig(t *testing.T) {
 	conf, err := GetConfig()
 	r.NoError(err)
 	r.NoError(conf.Worker.Validate())
-	conf.Worker.RestartHistorySize = 0
+	conf.Worker.InitHistorySize = 0
 	r.NoError(conf.Worker.Validate(), "0 keeps all history")
-	conf.Worker.RestartHistorySize = -1
-	r.ErrorContains(conf.Worker.Validate(), "restartHistorySize")
-	conf.Worker.RestartHistorySize = 1
+	conf.Worker.InitHistorySize = -1
+	r.ErrorContains(conf.Worker.Validate(), "initHistorySize")
+	conf.Worker.InitHistorySize = 1
 	conf.Worker.SchedulePollInterval = 0
 	r.ErrorContains(conf.Worker.Validate(), "schedulePollInterval")
+}
+
+func TestValidateBackupPrefix(t *testing.T) {
+	conf, err := GetConfig()
+	require.NoError(t, err)
+	require.Equal(t, ".chorus/", conf.Worker.BackupPrefix)
+	conf.Worker.BackupPrefix = "a/b/"
+	require.NoError(t, conf.Worker.Validate())
+	for _, prefix := range []string{"", "/", "./", ".chorus", "/.chorus/", "a//", "../a/"} {
+		conf.Worker.BackupPrefix = prefix
+		require.ErrorContains(t, conf.Worker.Validate(), "backupPrefix", "prefix %q", prefix)
+	}
 }
 
 func TestGetConfig_DisableProxyEnv(t *testing.T) {

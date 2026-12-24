@@ -109,16 +109,24 @@ func (h *policyHandlers) AddReplication(ctx context.Context, req *pb.AddReplicat
 	if err := validateReplicationOpts(req.Opts); err != nil {
 		return nil, err
 	}
+	mode, err := pbToCreateMode(req.Mode)
+	if err != nil {
+		return nil, err
+	}
+	// a replication from S3 to Swift is already refused, this refuses Swift to Swift
+	if mode == entity.ModeBackup && h.credsSvc.Storages()[uid.FromStorage()] != dom.S3 {
+		return nil, fmt.Errorf("%w: backup is only supported for S3 storages", dom.ErrInvalidArg)
+	}
 	// lock order: user, then replication
 	err = h.inUserLock(ctx, req.Id.User, func() error {
 		// until the first task is enqueued, the initial replication looks done
 		return h.inReplicationLock(ctx, uid, func() error {
 			if userRepl, ok := uid.AsUserID(); ok {
 				// create user replication
-				return h.addUserReplication(ctx, userRepl, req)
+				return h.addUserReplication(ctx, userRepl, req, mode)
 			} else if bucketRepl, ok := uid.AsBucketID(); ok {
 				// create bucket replication
-				return h.addBucketReplication(ctx, bucketRepl, req)
+				return h.addBucketReplication(ctx, bucketRepl, req, mode)
 			} else {
 				return fmt.Errorf("%w: invalid replication ID", dom.ErrInvalidArg)
 			}
@@ -130,7 +138,7 @@ func (h *policyHandlers) AddReplication(ctx context.Context, req *pb.AddReplicat
 	return &emptypb.Empty{}, nil
 }
 
-func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID entity.UserReplicationPolicy, req *pb.AddReplicationRequest) (err error) {
+func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID entity.UserReplicationPolicy, req *pb.AddReplicationRequest, mode entity.ReplicationMode) (err error) {
 	eventSource := req.EventSource
 	if eventSource == pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION {
 		return fmt.Errorf("%w: s3_notification event source is not supported for user-level replication", dom.ErrInvalidArg)
@@ -140,6 +148,7 @@ func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID e
 	}
 	opts := pbToReplicationOpts(req.Opts)
 	opts.EventSource = pbToEventSource(eventSource)
+	opts.Mode = mode
 	if err := h.policySvc.ValidateUserReplicationCreation(ctx, replicationID); err != nil {
 		return err
 	}
@@ -170,11 +179,12 @@ func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID e
 	return h.queueSvc.EnqueueTask(ctx, task)
 }
 
-func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID entity.BucketReplicationPolicy, req *pb.AddReplicationRequest) error {
+func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID entity.BucketReplicationPolicy, req *pb.AddReplicationRequest, mode entity.ReplicationMode) error {
 	storageType := h.credsSvc.Storages()[replicationID.FromStorage]
 	eventSource := req.EventSource
 	opts := pbToReplicationOpts(req.Opts)
 	opts.EventSource = pbToEventSource(eventSource)
+	opts.Mode = mode
 
 	switch eventSource {
 	case pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION:
@@ -210,11 +220,18 @@ func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID
 		}
 	}
 	// check if bucket exists in source
-	ok, err := fromClient.BucketExists(ctx, replicationID.FromBucket)
+	sourceExists, err := fromClient.BucketExists(ctx, replicationID.FromBucket)
 	if err != nil {
 		return fmt.Errorf("%w: unable to validate source bucket", err)
 	}
-	if !ok {
+	restoreOnly := false
+	if !sourceExists && mode == entity.ModeBackup {
+		restoreOnly, err = h.bucketExists(ctx, replicationID.ToStorage, replicationID.User, replicationID.ToBucket)
+		if err != nil {
+			return fmt.Errorf("%w: unable to validate backup bucket", err)
+		}
+	}
+	if !sourceExists && !restoreOnly {
 		return fmt.Errorf("%w: bucket %s not exists in source storage %s", dom.ErrInvalidArg, replicationID.FromBucket, replicationID.FromStorage)
 	}
 
@@ -230,8 +247,9 @@ func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID
 		return fmt.Errorf("%w: unable to add bucket replication policy", err)
 	}
 	// create bucket notification for agent:
-	err = h.createAgentBucketNotification(ctx, replicationID, opts.AgentURL)
-	if err != nil {
+	if restoreOnly && opts.AgentURL != "" {
+		zerolog.Ctx(ctx).Warn().Msg("bucket notifications are not set up: the source bucket does not exist")
+	} else if err := h.createAgentBucketNotification(ctx, replicationID, opts.AgentURL); err != nil {
 		return fmt.Errorf("%w: unable to create agent bucket notification", err)
 	}
 	uid := entity.UniversalFromBucketReplication(replicationID)
@@ -241,6 +259,14 @@ func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID
 	}
 	task.SetReplicationID(uid, generation)
 	return h.queueSvc.EnqueueTask(ctx, task)
+}
+
+func (h *policyHandlers) bucketExists(ctx context.Context, storage, user, bucket string) (bool, error) {
+	client, err := h.clients.AsCommon(ctx, storage, user)
+	if err != nil {
+		return false, err
+	}
+	return client.BucketExists(ctx, bucket)
 }
 
 func (h *policyHandlers) AvailableBuckets(ctx context.Context, req *pb.AvailableBucketsRequest) (*pb.AvailableBucketsResponse, error) {
@@ -433,13 +459,13 @@ func (h *policyHandlers) GetReplication(ctx context.Context, req *pb.Replication
 		return nil, err
 	}
 	res := replicationToPb(uid, status)
-	if err := h.fillRestartHistory(ctx, res); err != nil {
+	if err := h.fillInitHistory(ctx, res); err != nil {
 		return nil, err
 	}
 	return res, nil
 }
 
-func (h *policyHandlers) fillRestartHistory(ctx context.Context, replications ...*pb.Replication) error {
+func (h *policyHandlers) fillInitHistory(ctx context.Context, replications ...*pb.Replication) error {
 	ids := make([]entity.UniversalReplicationID, len(replications))
 	for i, r := range replications {
 		var err error
@@ -448,12 +474,12 @@ func (h *policyHandlers) fillRestartHistory(ctx context.Context, replications ..
 			return err
 		}
 	}
-	histories, err := h.policySvc.GetRestartHistory(ctx, ids...)
+	histories, err := h.policySvc.GetInitHistory(ctx, ids...)
 	if err != nil {
 		return err
 	}
 	for i, r := range replications {
-		r.RestartHistory = histories[i]
+		r.InitHistory = histories[i]
 	}
 	return nil
 }
@@ -494,8 +520,8 @@ func (h *policyHandlers) ListReplications(ctx context.Context, req *pb.ListRepli
 			r.SwitchInfo = nil
 		}
 	}
-	if !req.HideRestartHistory {
-		if err := h.fillRestartHistory(ctx, res...); err != nil {
+	if !req.HideInitHistory {
+		if err := h.fillInitHistory(ctx, res...); err != nil {
 			return nil, err
 		}
 	}
@@ -653,6 +679,43 @@ func (h *policyHandlers) ResumeReplication(ctx context.Context, req *pb.Replicat
 	return &emptypb.Empty{}, nil
 }
 
+func (h *policyHandlers) RestoreReplication(ctx context.Context, req *pb.RestoreReplicationRequest) (*emptypb.Empty, error) {
+	uid, err := pbToReplicationID(req.Id)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.credsSvc.ValidateReplicationID(uid); err != nil {
+		return nil, err
+	}
+	// lock order: user, then replication
+	err = h.inUserLock(ctx, req.Id.User, func() error {
+		return h.inReplicationLock(ctx, uid, func() error {
+			return h.replicationManager.Restore(ctx, uid, req.Force)
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &emptypb.Empty{}, nil
+}
+
+func (h *policyHandlers) EndRestore(ctx context.Context, req *pb.EndRestoreRequest) (*emptypb.Empty, error) {
+	uid, err := pbToReplicationID(req.Id)
+	if err != nil {
+		return nil, err
+	}
+	// lock order: user, then replication
+	err = h.inUserLock(ctx, req.Id.User, func() error {
+		return h.inReplicationLock(ctx, uid, func() error {
+			return h.replicationManager.EndRestore(ctx, uid, req.Force)
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &emptypb.Empty{}, nil
+}
+
 func (h *policyHandlers) RestartReplication(ctx context.Context, req *pb.ReplicationID) (*emptypb.Empty, error) {
 	uid, err := pbToReplicationID(req)
 	if err != nil {
@@ -691,7 +754,7 @@ func (h *policyHandlers) StreamReplication(req *pb.ReplicationID, server grpc.Se
 				return err
 			}
 			curr := replicationToPb(uid, res)
-			if err := h.fillRestartHistory(ctx, curr); err != nil {
+			if err := h.fillInitHistory(ctx, curr); err != nil {
 				return err
 			}
 			if prev == nil || !proto.Equal(prev, curr) {

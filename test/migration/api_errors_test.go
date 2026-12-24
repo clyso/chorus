@@ -43,6 +43,10 @@ func TestApiErrors_RequiredFields(t *testing.T) {
 
 	_, err := e.PolicyClient.DeleteReplication(ctx, &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", ToBucket: new("b")})
 	requireStatus(t, err, codes.InvalidArgument, "InvalidArg: from bucket is required when to bucket is set")
+	_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: bucketReplID("b"), Mode: pb.ReplicationMode_MODE_RESTORE})
+	requireStatus(t, err, codes.InvalidArgument, "InvalidArg: replication cannot be created in mode MODE_RESTORE")
+	_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: bucketReplID("b"), Mode: 9})
+	requireStatus(t, err, codes.InvalidArgument, "InvalidArg: replication cannot be created in mode 9")
 }
 
 func TestApiErrors_Diff(t *testing.T) {
@@ -144,6 +148,10 @@ func TestApiErrors_PauseMissingReplication(t *testing.T) {
 	_, err := e.PolicyClient.PauseReplication(ctx, id)
 	requireStatus(t, err, codes.NotFound, "NotFound: replication test:main:nobucket->f1:nobucket not found")
 	_, err = e.PolicyClient.ResumeReplication(ctx, id)
+	requireStatus(t, err, codes.NotFound, "NotFound: replication test:main:nobucket->f1:nobucket not found")
+	_, err = e.PolicyClient.RestoreReplication(ctx, &pb.RestoreReplicationRequest{Id: id})
+	requireStatus(t, err, codes.NotFound, "NotFound: replication test:main:nobucket->f1:nobucket not found")
+	_, err = e.PolicyClient.EndRestore(ctx, &pb.EndRestoreRequest{Id: id})
 	requireStatus(t, err, codes.NotFound, "NotFound: replication test:main:nobucket->f1:nobucket not found")
 }
 

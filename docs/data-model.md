@@ -114,8 +114,10 @@ Routing logic:
 - `HASH` `p:repl_status_user:<user>:<from storage>:<to storage>` and `HASH` `p:repl_status_bucket:<user>:<from storage>:<to storage>:<from bucket>:<to bucket>` - user-level and bucket-level replication status metadata. Each replication policy has corresponding status `HASH`. Status stores migration progress. See `ReplicationStatus` struct in [pkg/entity/policy.go](../pkg/entity/policy.go). Workers use status to support policy remove/pause/resume feature.
   - `versioning`, `tagging`, `acl`, `lifecycle`, `policy`, `preserve_acl_grants` - replication options. A missing field means the worker's `features` config value is used.
   - `schedule` - cron expression of scheduled restarts. A missing field means no schedule.
-  - `init_done_at` - time when the initial replication queues were found drained. Removed by restart.
-- `LIST` `p:repl_restart_user_history:<user>:<from storage>:<to storage>` and `LIST` `p:repl_restart_bucket_history:<user>:<from storage>:<to storage>:<from bucket>:<to bucket>` - replication restart history, the oldest first. Each restart adds one entry about the initial replication it replaced. Deleted together with the replication status.
+  - `mode` - `0` (also if missing) for a migration, `1` for a backup, `2` for a backup in restore mode.
+  - `init_started_at` - start time of the current run of the initial replication. A missing field or a time before `created_at` means the first run.
+  - `init_done_at` - time when the initial replication queues were found drained. Removed when a new run of the initial replication starts.
+- `LIST` `p:repl_init_user_history:<user>:<from storage>:<to storage>` and `LIST` `p:repl_init_bucket_history:<user>:<from storage>:<to storage>:<from bucket>:<to bucket>` - past runs of the initial replication (migration, backup or restore), the oldest first. Each new run adds one entry about the run it replaced. Deleted together with the replication status.
 - `HASH` `p:switch:<user>:<bucket>` - bucket switch. Created when and if source and destination were switched in proxy. Holds information about previous source and switch status info. Relevant only for switch-replication feature. Cannot be used if replication was done to custom destination bucket. See struct `ReplicationSwitch` in [pkg/policy/service.go](../pkg/policy/service.go).
 
 Replication policy creation logic:

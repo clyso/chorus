@@ -2,13 +2,15 @@
 
 Chorus works through the S3 API with the credentials you give it. It can copy what an S3 client can read on the source and write on the destination. Anything a storage keeps outside the bucket is not copied, and a migration can report success while applications lose access. Read this before you switch clients to the destination.
 
+For a backup, see [Backup and restore](backup-restore.md).
+
 ## Copied
 
 For every bucket of the migrated user:
 
 - the bucket and its objects, with object metadata and tags;
 - bucket and object ACLs (`features.acl`);
-- bucket tags (`features.tagging`), lifecycle (`features.lifecycle`), bucket policy (`features.policy`) and versioning (`features.versioning`).
+- bucket tags (`features.tagging`), lifecycle (`features.lifecycle`), bucket policy (`features.policy`), versioning (`features.versioning`) and CORS.
 
 ACL grants to the source bucket owner are rewritten to the destination bucket owner. With `features.preserveACLGrants` grants keep their source grantee IDs.
 
@@ -18,9 +20,9 @@ ACL grants to the source bucket owner are rewritten to the destination bucket ow
 - **Accounts, IAM users, groups, roles and identity policies** (for example Ceph RGW accounts). Chorus does not see them.
 - **Quotas** and other per-user or per-bucket settings that only an admin API exposes.
 - **Bucket ownership.** The S3 API cannot set an owner. The destination bucket is owned by the user whose credentials Chorus uses on the destination.
-- **Other bucket configuration:** notifications, CORS, encryption, object lock, website and replication settings.
+- **Other bucket configuration:** notifications, encryption, object lock, website and replication settings.
 
-A bucket ACL or policy that the destination rejects is logged by the worker and skipped. The migration continues.
+A bucket setting that the destination rejects, such as an ACL, a policy or CORS, is logged by the worker and skipped. The migration continues.
 
 ## The case to look for
 

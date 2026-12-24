@@ -38,6 +38,9 @@ const (
 	TypeMigrateObjectListVersions = "migrate:object:list_versions"
 	TypeMigrateVersionedObject    = "migrate:object:copy_versioned"
 
+	TypeRestoreBucket         = "restore:bucket"
+	TypeRestoreBucketSettings = "restore:bucket:settings"
+
 	TypeDiff             = "diff"
 	TypeDiffListObjects  = "diff:list_objects"
 	TypeDiffListVersions = "diff:list_versions"
@@ -80,6 +83,8 @@ type TaskPayload interface {
 		MigrateObjCopyPayload |
 		ListObjectVersionsPayload |
 		MigrateVersionedObjectPayload |
+		RestoreBucketPayload |
+		RestoreBucketSettingsPayload |
 		ZeroDowntimeReplicationSwitchPayload |
 		SwitchWithDowntimePayload |
 		ReplicationSchedulePayload |
@@ -225,6 +230,19 @@ type MigrateObjCopyPayload struct {
 	replicationID
 	Bucket string
 	Obj    ObjPayload
+}
+
+type RestoreBucketPayload struct {
+	// Bucket is empty in the first task of a restore, which creates a task for each bucket.
+	Bucket string
+	replicationID
+}
+
+// RestoreBucketSettingsPayload restores the settings that have to wait for the objects.
+type RestoreBucketSettingsPayload struct {
+	// Bucket is empty in the task that waits for all objects and then creates a task for each bucket.
+	Bucket string
+	replicationID
 }
 
 type ObjPayload struct {

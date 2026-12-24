@@ -27,6 +27,7 @@ import (
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/rs/zerolog"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/log"
@@ -41,23 +42,24 @@ func (s *svc) HandleMigrationBucketListObj(ctx context.Context, t *asynq.Task) e
 		return fmt.Errorf("HandleMigrationBucketListObj Unmarshal failed: %w: %w", err, asynq.SkipRetry)
 	}
 	ctx = log.WithBucket(ctx, p.Bucket)
+	id := direction(ctx, p.ID)
 	logger := zerolog.Ctx(ctx)
 	// acquire rate limits for source and destination storage before proceeding
-	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3.ListObjects); err != nil {
-		logger.Debug().Err(err).Str(log.Storage, p.ID.FromStorage()).Msg("rate limit error")
+	if err := s.rateLimit(ctx, id.FromStorage(), s3.ListObjects); err != nil {
+		logger.Debug().Err(err).Str(log.Storage, id.FromStorage()).Msg("rate limit error")
 		return err
 	}
 
 	replicationID := p.GetReplicationID()
 
-	if err := s.limit.StorReq(ctx, p.ID.FromStorage()); err != nil {
-		logger.Debug().Err(err).Str(log.Storage, p.ID.FromStorage()).Msg("rate limit error")
+	if err := s.limit.StorReq(ctx, id.FromStorage()); err != nil {
+		logger.Debug().Err(err).Str(log.Storage, id.FromStorage()).Msg("rate limit error")
 		return err
 	}
 
-	fromClient, err := s.clients.AsS3(ctx, p.ID.FromStorage(), p.ID.User())
+	fromClient, err := s.clients.AsS3(ctx, id.FromStorage(), id.User())
 	if err != nil {
-		return fmt.Errorf("unable to get S3 client for storage %q while listing bucket objects: %w", p.ID.FromStorage(), applyS3ClientRetryPolicy(err))
+		return fmt.Errorf("unable to get S3 client for storage %q while listing bucket objects: %w", id.FromStorage(), applyS3ClientRetryPolicy(err))
 	}
 
 	migrationID := entity.NewMigrationObjectIDFromUniversalReplicationID(p.ID, p.Bucket, p.Prefix)
@@ -66,14 +68,24 @@ func (s *svc) HandleMigrationBucketListObj(ctx context.Context, t *asynq.Task) e
 		return fmt.Errorf("unable to get last listed object: %w", err)
 	}
 
+	// also restores objects that end with a delete marker
+	withVersions := p.Versioned && xctx.GetReplicationMode(ctx) == entity.ModeRestore
 	objects := fromClient.S3().ListObjects(ctx, p.Bucket, mclient.ListObjectsOptions{
 		StartAfter: lastObjName,
 		Prefix:     p.Prefix,
 		Recursive:  true,
+		// StartAfter can include the object itself
+		WithVersions: withVersions,
 	})
 	for object := range objects {
 		if object.Err != nil {
 			return fmt.Errorf("migration bucket list obj: list objects error %w", object.Err)
+		}
+		if withVersions && object.Key == lastObjName {
+			continue
+		}
+		if s.skipBackupPrefix(ctx, object.Key) {
+			continue
 		}
 		isDir := object.Size == 0 && strings.HasSuffix(object.Key, "/")
 		logger.Debug().Str(log.Object, object.Key).Str("obj_version_id", object.VersionID).Bool("is_dir", isDir).Msg("migration bucket list obj: start processing object from the list")
@@ -108,6 +120,7 @@ func (s *svc) HandleMigrationBucketListObj(ctx context.Context, t *asynq.Task) e
 		if err = s.listStateStore.Set(ctx, migrationID, object.Key); err != nil {
 			return fmt.Errorf("migration bucket list obj: unable to update last obj meta: %w", err)
 		}
+		lastObjName = object.Key
 	}
 	_, _ = s.listStateStore.Drop(ctx, migrationID)
 

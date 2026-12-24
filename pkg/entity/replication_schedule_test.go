@@ -39,6 +39,7 @@ func TestReplicationStatusExtended_IsTimeToRestart(t *testing.T) {
 		copying     int
 		paused      bool
 		archived    bool
+		mode        ReplicationMode
 		want        bool
 		wantErr     bool
 	}{
@@ -51,6 +52,7 @@ func TestReplicationStatusExtended_IsTimeToRestart(t *testing.T) {
 		{name: "created after restart time", schedule: new(daily), createdAt: day(10, 2), restartedAt: new(day(1, 0))},
 		{name: "paused", schedule: new(daily), createdAt: day(1, 0), paused: true},
 		{name: "archived", schedule: new(daily), createdAt: day(1, 0), archived: true},
+		{name: "restore mode", schedule: new(daily), createdAt: day(1, 0), mode: ModeRestore},
 		{name: "listing", schedule: new(daily), createdAt: day(1, 0), listing: 1, copying: 1},
 		{name: "only copy tasks left", schedule: new(daily), createdAt: day(1, 0), copying: 1, want: true},
 		{name: "invalid cron", schedule: new("invalid"), createdAt: day(1, 0), wantErr: true},
@@ -59,7 +61,7 @@ func TestReplicationStatusExtended_IsTimeToRestart(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := require.New(t)
 			status := ReplicationStatusExtended{
-				ReplicationStatus:    &ReplicationStatus{Schedule: tt.schedule, CreatedAt: tt.createdAt, RestartedAt: tt.restartedAt, IsArchived: tt.archived},
+				ReplicationStatus:    &ReplicationStatus{Schedule: tt.schedule, CreatedAt: tt.createdAt, InitStartedAt: tt.restartedAt, IsArchived: tt.archived, Mode: tt.mode},
 				IsPaused:             tt.paused,
 				InitMigrationListing: QueueStats{Unprocessed: tt.listing},
 				InitMigration:        QueueStats{Unprocessed: tt.copying},

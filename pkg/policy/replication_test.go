@@ -1716,7 +1716,7 @@ func Test_RestartReplication_Validation(t *testing.T) {
 				}
 				info, err := svc.GetReplicationPolicyInfoExtended(ctx, id)
 				r.NoError(err)
-				r.Equal(tt.wantErr == nil, info.RestartedAt != nil, "restart time is set only if restart is allowed")
+				r.Equal(tt.wantErr == nil, info.InitStartedAt != nil, "restart time is set only if restart is allowed")
 			})
 		}
 	}
@@ -1743,7 +1743,7 @@ func Test_RestartReplication(t *testing.T) {
 			r.NoError(err)
 			info, err := svc.GetReplicationPolicyInfoExtended(ctx, id)
 			r.NoError(err)
-			r.Nil(info.RestartedAt, "replication that was never restarted has no restart time")
+			r.Nil(info.InitStartedAt, "replication that was never restarted has no restart time")
 			for _, q := range []tasks.Queue{tasks.QueueMigrateListObjectsPrefix, tasks.QueueMigrateCopyObjectPrefix, tasks.QueueEventsPrefix} {
 				r.NoError(svc.IncrementReplicationFailed(ctx, id, q))
 			}
@@ -1753,8 +1753,8 @@ func Test_RestartReplication(t *testing.T) {
 
 			info, err = svc.GetReplicationPolicyInfoExtended(ctx, id)
 			r.NoError(err)
-			r.NotNil(info.RestartedAt)
-			r.WithinRange(*info.RestartedAt, before.Add(-time.Second), time.Now().Add(time.Second))
+			r.NotNil(info.InitStartedAt)
+			r.WithinRange(*info.InitStartedAt, before.Add(-time.Second), time.Now().Add(time.Second))
 			r.Zero(info.InitObjFailed)
 			r.Zero(info.InitListFailed)
 			r.EqualValues(1, info.EventsFailed, "restart keeps failed events")

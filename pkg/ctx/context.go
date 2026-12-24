@@ -43,6 +43,7 @@ type routingPolicyKey struct{}
 type replicationsKey struct{}
 type replicationGenerationsKey struct{}
 type inProgressZeroDowntimeKey struct{}
+type replicationModeKey struct{}
 
 type Flow string
 
@@ -265,4 +266,13 @@ func SetInProgressZeroDowntime(ctx context.Context, r entity.ReplicationSwitchIn
 		panic("cannot set empty in progress zero downtime switch info to ctx")
 	}
 	return context.WithValue(ctx, inProgressZeroDowntimeKey{}, &r)
+}
+
+func GetReplicationMode(ctx context.Context) entity.ReplicationMode {
+	mode, _ := ctx.Value(replicationModeKey{}).(entity.ReplicationMode)
+	return mode
+}
+
+func SetReplicationMode(ctx context.Context, mode entity.ReplicationMode) context.Context {
+	return context.WithValue(ctx, replicationModeKey{}, mode)
 }

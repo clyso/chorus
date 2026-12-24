@@ -41,6 +41,10 @@ func prepareUploadCleanup(id entity.UniversalReplicationID, status entity.Replic
 		// archived by a switch: clients write to the destination
 		return nil
 	}
+	if status.Mode == entity.ModeRestore {
+		// a restore aborts its own uploads, others on the source are of clients
+		return nil
+	}
 	inProgress := status.InitMigrationListing.Unprocessed + status.InitMigration.Unprocessed + status.EventMigration.Unprocessed
 	// a copy dropped after a failed last attempt leaves its upload behind
 	if inProgress == 0 && status.InitObjFailed+status.EventsFailed == 0 {

@@ -179,6 +179,8 @@ func convertApiError(ctx context.Context, err error) error {
 		code, msg = codes.Unavailable, dom.ErrCredentialsUnavailable.Error()
 	case errors.Is(err, dom.ErrStorageUnavailable):
 		code, msg = codes.Unavailable, dom.ErrStorageUnavailable.Error()
+	case errors.Is(err, dom.ErrRunNotStarted):
+		code, msg = codes.Internal, dom.ErrRunNotStarted.Error()
 	case errors.Is(err, dom.ErrInternal):
 		code, msg = codes.Internal, dom.ErrInternal.Error()
 	case errors.Is(err, dom.ErrNotImplemented):

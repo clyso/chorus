@@ -82,8 +82,8 @@ func Test_ScheduleCtrl(t *testing.T) {
 				_, err := userLocker.Lock(t.Context(), id.User(), store.WithDuration(time.Minute))
 				r.NoError(err)
 			}
-			manager := replication.NewManager(scheduleCredsStub{}, nil, schedulePolicyStub{err: tt.err}, nil, nil,
-				store.NewReplicationStatusLocker(c, time.Second), userLocker, 0)
+			manager := replication.NewManager(scheduleCredsStub{}, nil, nil, schedulePolicyStub{err: tt.err}, nil, nil,
+				store.NewReplicationStatusLocker(c, time.Second), userLocker, 0, "")
 			ctrl := NewScheduleCtrl(&Config{SchedulePollInterval: time.Minute}, manager)
 
 			var rlErr *dom.ErrRateLimitExceeded

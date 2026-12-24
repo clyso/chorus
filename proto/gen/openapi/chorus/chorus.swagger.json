@@ -406,6 +406,40 @@
         ]
       }
     },
+    "/replication/end-restore": {
+      "put": {
+        "summary": "Ends a restore: the replication goes back to MODE_BACKUP and copies the\nsource to the destination again. Check the restored data before.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is not in MODE_RESTORE, it is paused,\n  or the restore is not finished or has failures and force is not set.\n  - INTERNAL: check the mode. In MODE_BACKUP, call RestartReplication. In\n  MODE_RESTORE, repeat the call with force.",
+        "operationId": "Policy_EndRestore",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googleRpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/chorusEndRestoreRequest"
+            }
+          }
+        ],
+        "tags": [
+          "Policy"
+        ]
+      }
+    },
     "/replication/get": {
       "post": {
         "summary": "Returns replication info by ID.",
@@ -545,7 +579,7 @@
     },
     "/replication/restart": {
       "put": {
-        "summary": "Restarts initial replication of given replication: copies source objects\nthat are missing on the destination or differ in ETag or size. Use it when\ndestination objects are missing or different, e.g. after fixing the cause\nof init_obj_failed or init_list_failed. Does not delete destination\nobjects deleted from the source. A user-level replication also replicates\nbuckets created on the source without the Chorus proxy.\nIf the call fails, call it again.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is paused, archived or has a switch\n  in progress.",
+        "summary": "Restarts initial replication of given replication: copies source objects\nthat are missing on the destination or differ in ETag or size. Use it when\ndestination objects are missing or different, e.g. after fixing the cause\nof init_obj_failed or init_list_failed. Does not delete destination\nobjects deleted from the source. In MODE_RESTORE the restore runs again. A\nuser-level replication also replicates buckets created on the source\nwithout the Chorus proxy.\nIf the call fails, call it again.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is paused, archived or has a switch\n  in progress.",
         "operationId": "Policy_RestartReplication",
         "responses": {
           "200": {
@@ -570,6 +604,40 @@
             "required": true,
             "schema": {
               "$ref": "#/definitions/chorusReplicationID"
+            }
+          }
+        ],
+        "tags": [
+          "Policy"
+        ]
+      }
+    },
+    "/replication/restore": {
+      "put": {
+        "summary": "Copies a backup back to its source: buckets, all object versions and saved\nbucket settings. The replication changes to MODE_RESTORE and stays in it\nuntil EndRestore is called. Until then, changes of the source are not backed\nup and the schedule has no effect.\n- Source objects are overwritten if they differ from the backup, and kept if\nthe backup does not have them. If the version history of an object differs,\nall its source versions are replaced.\n- Version IDs and owners are restored only on Ceph RGW with a system user.\n- To run a restore with failures again, call RestartReplication.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication cannot be restored, see the message.\n  E.g. it is not a backup, it is paused, or it has unfinished tasks and\n  force is not set.\n  - INTERNAL: check the mode. In MODE_RESTORE, call RestartReplication. In\n  MODE_BACKUP, repeat the call, or call RestartReplication to continue the\n  backup.",
+        "operationId": "Policy_RestoreReplication",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googleRpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/chorusRestoreReplicationRequest"
             }
           }
         ],
@@ -616,7 +684,7 @@
     "/replication/switch": {
       "post": {
         "summary": "Schedules downtime window to switch source\u003c-\u003edestination replication\ntargets. See SwitchDowntimeOpts for downtime scheduling options.\nCan be edited if downtime window has not started yet.",
-        "description": "During downtime window all requests to replication target are blocked on\nchorus proxy. When all replication tasks are processed, chorus can perform\noptional data equality check and complete the switch. On completion, proxy\nunblocks requests to target and routes all requests to destination target.\n\nUnlike zero-downtime switch, downtime switch can perform optional data\nequality check and rollback to source target without data loss.\nRequirements:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - replication must not have a schedule (see ReplicationOpts)\n  - switch is not started. Use DeleteBucketSwitch in this case.",
+        "description": "During downtime window all requests to replication target are blocked on\nchorus proxy. When all replication tasks are processed, chorus can perform\noptional data equality check and complete the switch. On completion, proxy\nunblocks requests to target and routes all requests to destination target.\n\nUnlike zero-downtime switch, downtime switch can perform optional data\nequality check and rollback to source target without data loss.\nRequirements:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - replication must not have a schedule (see ReplicationOpts)\n  - replication must be in MODE_MIGRATION\n  - switch is not started. Use DeleteBucketSwitch in this case.",
         "operationId": "Policy_SwitchWithDowntime",
         "responses": {
           "200": {
@@ -722,7 +790,7 @@
     "/replication/switch/zero-downtime": {
       "post": {
         "summary": "Switches source\u003c-\u003edestination replication targets without downtime.\nZero-downtime switch will take effect immediately on chorus proxy:\n- all writes will be now routed to replication destination\n- all reads will be routed to target with latest data\nWhen all replication tasks will be processed, switch will be completed and\nall reads and writes will be routed to destination target only.",
-        "description": "Unlike switch with downtime, zero-downtime switch is not checking bucket\ncontents on completion and cannot be aborted or reverted without risk of\ndata loss.\nRequirements for zero-downtime switch:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - replication must not have a schedule (see ReplicationOpts)\n  - no existing switch must exist for given replication. Zero downtime\n  switch cannot be updated. Use DeleteBucketSwitch in this case.",
+        "description": "Unlike switch with downtime, zero-downtime switch is not checking bucket\ncontents on completion and cannot be aborted or reverted without risk of\ndata loss.\nRequirements for zero-downtime switch:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - replication must not have a schedule (see ReplicationOpts)\n  - replication must be in MODE_MIGRATION\n  - no existing switch must exist for given replication. Zero downtime\n  switch cannot be updated. Use DeleteBucketSwitch in this case.",
         "operationId": "Policy_SwitchWithZeroDowntime",
         "responses": {
           "200": {
@@ -1134,6 +1202,10 @@
         "eventSource": {
           "$ref": "#/definitions/chorusEventSource",
           "description": "Determines how ongoing data change events are captured."
+        },
+        "mode": {
+          "$ref": "#/definitions/chorusReplicationMode",
+          "description": "OPTIONAL: MODE_MIGRATION or MODE_BACKUP. A migration cannot be changed to a\nbackup later, or a backup to a migration."
         }
       },
       "description": "Configures new user-level or bucket-level replication."
@@ -1323,6 +1395,19 @@
         }
       }
     },
+    "chorusEndRestoreRequest": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/chorusReplicationID",
+          "description": "REQUIRED: replication in MODE_RESTORE."
+        },
+        "force": {
+          "type": "boolean",
+          "description": "OPTIONAL: if true, a restore that is not finished is canceled and its\nunfinished tasks are deleted, and failures are accepted. Object versions\nthat were not restored can be permanently deleted from the backup."
+        }
+      }
+    },
     "chorusEventSource": {
       "type": "string",
       "enum": [
@@ -1445,9 +1530,9 @@
           "type": "boolean",
           "description": "if true, replications will be listed without switch info."
         },
-        "hideRestartHistory": {
+        "hideInitHistory": {
           "type": "boolean",
-          "description": "if true, replications will be listed without restart history."
+          "description": "if true, replications will be listed without init history."
         },
         "filter": {
           "$ref": "#/definitions/chorusListReplicationsRequestFilter",
@@ -1546,7 +1631,7 @@
         },
         "isInitDone": {
           "type": "boolean",
-          "description": "true if initial replication phase is done.\nInitial phase copies all data existing in source at the moment of\nreplication creation or of the last RestartReplication call.\nCan be true while init_obj_failed or init_list_failed is not 0."
+          "description": "true if initial replication phase is done.\nInitial phase copies all data existing in source at the moment of\nreplication creation or of the last RestartReplication call. In\nMODE_RESTORE, it is the restore of all data existing in the backup.\nCan be true while init_obj_failed or init_list_failed is not 0."
         },
         "initObjListed": {
           "type": "string",
@@ -1602,34 +1687,38 @@
         "initObjFailed": {
           "type": "string",
           "format": "int64",
-          "description": "Number of objects initial replication could not copy. Errors are in the\nworker logs. Reset to 0 by RestartReplication."
+          "description": "Number of objects initial replication could not copy. Errors are in the\nworker logs. Reset to 0 when a new run starts."
         },
         "initListFailed": {
           "type": "string",
           "format": "int64",
-          "description": "Number of buckets initial replication could not create and object\nlistings it could not complete. Objects in them are not copied. Errors are\nin the worker logs. Reset to 0 by RestartReplication."
+          "description": "Number of buckets initial replication could not create and object\nlistings it could not complete. Objects in them are not copied. In\nMODE_RESTORE, also buckets whose settings could not be restored. Errors are\nin the worker logs. Reset to 0 when a new run starts."
         },
         "eventsFailed": {
           "type": "string",
           "format": "int64",
-          "description": "Number of source data change events that could not be synced to\ndestination. Errors are in the worker logs. Not reset by\nRestartReplication."
+          "description": "Number of source data change events that could not be synced to\ndestination. Errors are in the worker logs. Reset to 0\nwhen a restore is started, restarted or ended. Not reset by other calls of\nRestartReplication."
         },
-        "restartedAt": {
+        "initStartedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Time of the last restart, by a RestartReplication call or by schedule."
+          "description": "Time when the current run of initial replication was started: by creation,\nrestart or schedule, by RestoreReplication or by EndRestore."
         },
         "initDoneAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Time when initial replication was found done. It is checked periodically,\nso it can be set some time after is_init_done becomes true. Not set until\nthen, and removed by a restart."
+          "description": "Time when initial replication was found done. It is checked periodically,\nso it can be set some time after is_init_done becomes true. Not set until\nthen, and removed when a new run starts."
         },
-        "restartHistory": {
+        "initHistory": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Past restarts, the oldest first. Each entry describes the initial\nreplication that the restart replaced: when it started and was done (empty\nif it was not), and its init_obj_failed and init_list_failed. The number of\nentries is limited by the chorus worker config."
+          "description": "Past runs of initial replication, the oldest first. Each entry has the mode\nof the run, when it started and was done (empty if it was not), and its\ninit_obj_failed and init_list_failed. The number of entries is limited by\nthe chorus worker config."
+        },
+        "mode": {
+          "$ref": "#/definitions/chorusReplicationMode",
+          "description": "Changed only by RestoreReplication and EndRestore."
         }
       },
       "description": "Represents specification and status of user-level or bucket-level\nreplication."
@@ -1659,6 +1748,16 @@
         }
       },
       "description": "Represents user-level and bucket-level replication source and destination\ntargets.\n- User-level replicates all existing and future buckets of the user.\n- Bucket-level  replicates a single bucket."
+    },
+    "chorusReplicationMode": {
+      "type": "string",
+      "enum": [
+        "MODE_MIGRATION",
+        "MODE_BACKUP",
+        "MODE_RESTORE"
+      ],
+      "default": "MODE_MIGRATION",
+      "description": " - MODE_MIGRATION: Default. Copies source to destination, to move there. Only a migration can\nhave a switch.\n - MODE_BACKUP: Copies source to destination, to be able to copy it back. Only a backup can\nbe restored, see RestoreReplication. Events and a restart schedule work as\nin MODE_MIGRATION. Both storages must be S3.\n- Lifecycle, policy, owner and ACL of a source bucket are not applied to\nthe destination bucket, but saved in it, in a settings object under the\n`worker.backupPrefix` of the worker config. The same goes for tags, CORS\nand versioning if the destination storage rejects them. The replication\noptions still choose what is saved.\n- Source objects under that prefix are not copied.\n- A bucket-level backup can be created without the source bucket if the\ndestination bucket exists.\n - MODE_RESTORE: Copies a backup from destination back to source. Set by RestoreReplication,\nnot allowed in AddReplicationRequest."
     },
     "chorusReplicationOpts": {
       "type": "object",
@@ -1746,6 +1845,19 @@
       ],
       "default": "NOT_STARTED",
       "description": " - NOT_STARTED: Switch is not started yet\n - IN_PROGRESS: Switch is in progress. Draining replication events queue.\nFor switch with downtime, requests to target are blocked at this point.\n - CHECK_IN_PROGRESS: Switch is in progress. Queue is drained. Checking if source and\ndestination targets are the same. Requests are still blocked. Used only\nfor switch with downtime with enabled bucket check.\n - ERROR: Switch failed to complete in downtime window and was aborted.\nRequests to target are unblocked. Used only for switch with downtime.\nIf cron downtime_window is used, switch will be retried on next cron\nexecution.\n - SKIPPED: Switch was not able to start in given downtime window because conditions\nwere not met. Used only for switch with downtime. If cron downtime_window\nis used, switch will be retried on next cron execution.\n - DONE: Switch was successfully completed.\nAll data was replicated to replication destination target and all read\nand all requests are now routed to it."
+    },
+    "chorusRestoreReplicationRequest": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/chorusReplicationID",
+          "description": "REQUIRED: replication to restore. Its source is the target of the restore."
+        },
+        "force": {
+          "type": "boolean",
+          "description": "OPTIONAL: if true, unfinished tasks of the replication are deleted. The\nnext backup run finds these changes again if the source still has them."
+        }
+      }
     },
     "chorusRoutingID": {
       "type": "object",

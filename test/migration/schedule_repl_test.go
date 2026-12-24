@@ -63,7 +63,7 @@ func makeRestartDue(t *testing.T, id *pb.ReplicationID) time.Time {
 	key := replStatusKey(id)
 	past := time.Now().AddDate(-2, 0, 0).Truncate(time.Second)
 	r.EqualValues(1, configDB.Exists(t.Context(), key).Val(), "status key %s", key)
-	r.NoError(configDB.HSet(t.Context(), key, "created_at", past, "restarted_at", past).Err())
+	r.NoError(configDB.HSet(t.Context(), key, "created_at", past, "init_started_at", past).Err())
 	return past
 }
 
@@ -96,34 +96,34 @@ func TestSchedule_DueRestartFiresOnce(t *testing.T) {
 	repl := waitInitDoneAt(t, e, id)
 	r.Equal(3, countObjs(e.F1Client, bucket), "init_done_at is set after all objects are copied")
 	r.Equal(*schedule, repl.Opts.GetSchedule())
-	r.Nil(repl.RestartedAt)
-	r.Empty(repl.RestartHistory)
+	r.Equal(repl.CreatedAt.AsTime(), repl.InitStartedAt.AsTime())
+	r.Empty(repl.InitHistory)
 
 	putObj(t, e.MainClient, bucket, "added", "added on source")
 	past := makeRestartDue(t, id)
 	r.Eventually(func() bool {
 		repl, err = e.PolicyClient.GetReplication(ctx, id)
-		return err == nil && repl.RestartedAt.AsTime().After(past) && repl.InitDoneAt != nil
+		return err == nil && repl.InitStartedAt.AsTime().After(past) && repl.InitDoneAt != nil
 	}, e.WaitLong, e.RetryShort, "due replication must be restarted and done")
 	requireBucketsEqual(t, e, bucket)
-	r.False(repl.InitDoneAt.AsTime().Before(repl.RestartedAt.AsTime()), "init_done_at belongs to the restarted replication")
-	r.Len(repl.RestartHistory, 1)
-	r.Contains(repl.RestartHistory[0], "started_at: "+past.Format(time.RFC3339))
-	r.NotContains(repl.RestartHistory[0], "init_done_at: ,")
+	r.False(repl.InitDoneAt.AsTime().Before(repl.InitStartedAt.AsTime()), "init_done_at belongs to the restarted replication")
+	r.Len(repl.InitHistory, 1)
+	r.Contains(repl.InitHistory[0], "mode: migration, started_at: "+past.Format(time.RFC3339))
+	r.NotContains(repl.InitHistory[0], "init_done_at: ,")
 
-	restartedAt := repl.RestartedAt.AsTime()
+	restartedAt := repl.InitStartedAt.AsTime()
 	time.Sleep(schedulePolls)
 	repl, err = e.PolicyClient.GetReplication(ctx, id)
 	r.NoError(err)
-	r.Equal(restartedAt, repl.RestartedAt.AsTime(), "due restart fires once")
-	r.Len(repl.RestartHistory, 1)
+	r.Equal(restartedAt, repl.InitStartedAt.AsTime(), "due restart fires once")
+	r.Len(repl.InitHistory, 1)
 
 	list, err := e.PolicyClient.ListReplications(ctx, &pb.ListReplicationsRequest{})
 	r.NoError(err)
-	r.Equal(repl.RestartHistory, list.Replications[0].RestartHistory)
-	list, err = e.PolicyClient.ListReplications(ctx, &pb.ListReplicationsRequest{HideRestartHistory: true})
+	r.Equal(repl.InitHistory, list.Replications[0].InitHistory)
+	list, err = e.PolicyClient.ListReplications(ctx, &pb.ListReplicationsRequest{HideInitHistory: true})
 	r.NoError(err)
-	r.Empty(list.Replications[0].RestartHistory)
+	r.Empty(list.Replications[0].InitHistory)
 
 	_, err = e.PolicyClient.UpdateReplicationOptions(ctx, &pb.UpdateReplicationOptionsRequest{Id: id})
 	r.NoError(err)
@@ -132,15 +132,15 @@ func TestSchedule_DueRestartFiresOnce(t *testing.T) {
 	repl, err = e.PolicyClient.GetReplication(ctx, id)
 	r.NoError(err)
 	r.Nil(repl.Opts.Schedule)
-	r.True(past.Equal(repl.RestartedAt.AsTime()), "replication without schedule is not restarted")
+	r.True(past.Equal(repl.InitStartedAt.AsTime()), "replication without schedule is not restarted")
 
 	_, err = e.PolicyClient.DeleteReplication(ctx, id)
 	r.NoError(err)
 	_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
 	r.NoError(err)
 	repl = waitInitDoneAt(t, e, id)
-	r.Empty(repl.RestartHistory, "history of the deleted replication is removed")
-	r.Nil(repl.RestartedAt)
+	r.Empty(repl.InitHistory, "history of the deleted replication is removed")
+	r.Equal(repl.CreatedAt.AsTime(), repl.InitStartedAt.AsTime())
 }
 
 func TestSchedule_DelayedWhilePaused(t *testing.T) {
@@ -160,13 +160,13 @@ func TestSchedule_DelayedWhilePaused(t *testing.T) {
 	time.Sleep(schedulePolls)
 	repl, err := e.PolicyClient.GetReplication(ctx, id)
 	r.NoError(err)
-	r.True(past.Equal(repl.RestartedAt.AsTime()), "paused replication is not restarted")
+	r.True(past.Equal(repl.InitStartedAt.AsTime()), "paused replication is not restarted")
 
 	_, err = e.PolicyClient.ResumeReplication(ctx, id)
 	r.NoError(err)
 	r.Eventually(func() bool {
 		repl, err = e.PolicyClient.GetReplication(ctx, id)
-		return err == nil && repl.RestartedAt.AsTime().After(past)
+		return err == nil && repl.InitStartedAt.AsTime().After(past)
 	}, e.WaitLong, e.RetryShort, "resumed replication must be restarted")
 }
 
@@ -200,14 +200,14 @@ func TestSchedule_DelayedWhileListing(t *testing.T) {
 	r.NoError(err)
 	r.False(repl.IsInitDone)
 	r.Nil(repl.InitDoneAt, "restart removes init_done_at until initial replication is done again")
-	r.True(past.Equal(repl.RestartedAt.AsTime()), "replication is not restarted while the source is listed")
+	r.True(past.Equal(repl.InitStartedAt.AsTime()), "replication is not restarted while the source is listed")
 
 	openGate()
 	r.Eventually(func() bool {
 		repl, err = e.PolicyClient.GetReplication(ctx, id)
-		return err == nil && repl.RestartedAt.AsTime().After(past) && repl.InitDoneAt != nil
+		return err == nil && repl.InitStartedAt.AsTime().After(past) && repl.InitDoneAt != nil
 	}, e.WaitLong, e.RetryShort, "replication must be restarted after listing")
-	r.Len(repl.RestartHistory, 2, "manual and scheduled restart")
+	r.Len(repl.InitHistory, 2, "manual and scheduled restart")
 }
 
 func TestSchedule_ContinuesWhenReplicationFails(t *testing.T) {
@@ -230,7 +230,7 @@ func TestSchedule_ContinuesWhenReplicationFails(t *testing.T) {
 		t.Helper()
 		r.Eventually(func() bool {
 			repl, err := e.PolicyClient.GetReplication(ctx, id)
-			return err == nil && repl.RestartedAt.AsTime().After(past)
+			return err == nil && repl.InitStartedAt.AsTime().After(past)
 		}, e.WaitLong, e.RetryShort, "due replication must be restarted")
 	}
 
@@ -239,7 +239,7 @@ func TestSchedule_ContinuesWhenReplicationFails(t *testing.T) {
 	time.Sleep(schedulePolls)
 	repl, err := e.PolicyClient.GetReplication(ctx, broken)
 	r.NoError(err)
-	r.True(brokenPast.Equal(repl.RestartedAt.AsTime()), "replication with invalid schedule is not restarted")
+	r.True(brokenPast.Equal(repl.InitStartedAt.AsTime()), "replication with invalid schedule is not restarted")
 
 	_, err = e.PolicyClient.UpdateReplicationOptions(ctx, &pb.UpdateReplicationOptionsRequest{Id: broken, Opts: opts})
 	r.NoError(err)
@@ -280,7 +280,7 @@ func TestSchedule_API(t *testing.T) {
 	r.Equal(codes.InvalidArgument, status.Code(err), "schedule for replication with switch")
 }
 
-func TestRestartHistory_ReadOnlyWhenShown(t *testing.T) {
+func TestInitHistory_ReadOnlyWhenShown(t *testing.T) {
 	r := require.New(t)
 	e := app.SetupEmbedded(t, workerConf, proxyConf)
 	if e.Redis == nil {
@@ -298,7 +298,7 @@ func TestRestartHistory_ReadOnlyWhenShown(t *testing.T) {
 
 	var historyReads, statusReads atomic.Int64
 	e.Redis.Server().SetPreHook(func(_ *server.Peer, cmd string, args ...string) bool {
-		if len(args) > 0 && strings.EqualFold(cmd, "LRANGE") && strings.HasPrefix(args[0], "p:repl_restart_") {
+		if len(args) > 0 && strings.EqualFold(cmd, "LRANGE") && strings.HasPrefix(args[0], "p:repl_init_") {
 			historyReads.Add(1)
 		}
 		if len(args) > 0 && strings.EqualFold(cmd, "HGETALL") && args[0] == replStatusKey(id) {
@@ -310,15 +310,15 @@ func TestRestartHistory_ReadOnlyWhenShown(t *testing.T) {
 	r.Eventually(func() bool { return statusReads.Load() >= 3 }, e.WaitLong, e.RetryShort, "schedule task must check the replication")
 	r.Zero(historyReads.Load(), "schedule task must not read the history")
 
-	list, err := e.PolicyClient.ListReplications(ctx, &pb.ListReplicationsRequest{HideRestartHistory: true})
+	list, err := e.PolicyClient.ListReplications(ctx, &pb.ListReplicationsRequest{HideInitHistory: true})
 	r.NoError(err)
 	r.Len(list.Replications, 1)
-	r.Empty(list.Replications[0].RestartHistory)
+	r.Empty(list.Replications[0].InitHistory)
 	r.Zero(historyReads.Load(), "hidden history must not be read")
 
 	list, err = e.PolicyClient.ListReplications(ctx, &pb.ListReplicationsRequest{})
 	r.NoError(err)
-	r.Len(list.Replications[0].RestartHistory, 1)
+	r.Len(list.Replications[0].InitHistory, 1)
 	r.EqualValues(1, historyReads.Load())
 
 	streamCtx, cancel := context.WithCancel(ctx)
@@ -327,14 +327,14 @@ func TestRestartHistory_ReadOnlyWhenShown(t *testing.T) {
 	r.NoError(err)
 	repl, err := stream.Recv()
 	r.NoError(err)
-	r.Len(repl.RestartHistory, 1)
+	r.Len(repl.InitHistory, 1)
 }
 
-func TestRestartHistorySize_FromConfig(t *testing.T) {
+func TestInitHistorySize_FromConfig(t *testing.T) {
 	r := require.New(t)
 	conf, err := app.DeepCopyStruct(workerConf)
 	r.NoError(err)
-	conf.Worker.RestartHistorySize = 1
+	conf.Worker.InitHistorySize = 1
 	e := app.SetupEmbedded(t, conf, proxyConf)
 
 	const bucket = "history-size"
@@ -348,7 +348,7 @@ func TestRestartHistorySize_FromConfig(t *testing.T) {
 	}
 	repl, err := e.PolicyClient.GetReplication(t.Context(), id)
 	r.NoError(err)
-	r.Len(repl.RestartHistory, 1)
+	r.Len(repl.InitHistory, 1)
 }
 
 func TestScheduleAPI_TakesReplicationLock(t *testing.T) {

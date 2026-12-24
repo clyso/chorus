@@ -145,6 +145,14 @@ func enqueueAny(ctx context.Context, taskClient *asynq.Client, payload any) erro
 		return migrateVersionedObject.Enqueue(ctx, taskClient, *p)
 	case MigrateVersionedObjectPayload:
 		return migrateVersionedObject.Enqueue(ctx, taskClient, p)
+	case *RestoreBucketPayload:
+		return restoreBucket.Enqueue(ctx, taskClient, *p)
+	case RestoreBucketPayload:
+		return restoreBucket.Enqueue(ctx, taskClient, p)
+	case *RestoreBucketSettingsPayload:
+		return restoreBucketSettings.Enqueue(ctx, taskClient, *p)
+	case RestoreBucketSettingsPayload:
+		return restoreBucketSettings.Enqueue(ctx, taskClient, p)
 	case *ZeroDowntimeReplicationSwitchPayload:
 		return zeroDowntimeReplicationSwitch.Enqueue(ctx, taskClient, *p)
 	case ZeroDowntimeReplicationSwitchPayload:
@@ -335,6 +343,24 @@ var (
 			return initMigrationCopyQueue(&p)
 		},
 		taskType: TypeMigrateVersionedObject,
+	}
+	restoreBucket = encoder[RestoreBucketPayload]{
+		taskID: func(p RestoreBucketPayload) string {
+			return toTaskID("rst:b", p.ID.AsTokens(), p.Bucket)
+		},
+		queue: func(p RestoreBucketPayload) string {
+			return initMigrationListQueue(&p)
+		},
+		taskType: TypeRestoreBucket,
+	}
+	restoreBucketSettings = encoder[RestoreBucketSettingsPayload]{
+		taskID: func(p RestoreBucketSettingsPayload) string {
+			return toTaskID("rst:bs", p.ID.AsTokens(), p.Bucket)
+		},
+		queue: func(p RestoreBucketSettingsPayload) string {
+			return initMigrationListQueue(&p)
+		},
+		taskType: TypeRestoreBucketSettings,
 	}
 	zeroDowntimeReplicationSwitch = encoder[ZeroDowntimeReplicationSwitchPayload]{
 		taskID: func(p ZeroDowntimeReplicationSwitchPayload) string {
