@@ -68,6 +68,8 @@ var restRoutes = map[string]route{
 	pb.Policy_PauseReplication_FullMethodName:         {http.MethodPut, "/replication/pause"},
 	pb.Policy_ResumeReplication_FullMethodName:        {http.MethodPut, "/replication/resume"},
 	pb.Policy_RestartReplication_FullMethodName:       {http.MethodPut, "/replication/restart"},
+	pb.Policy_RestoreReplication_FullMethodName:       {http.MethodPut, "/replication/restore"},
+	pb.Policy_EndRestore_FullMethodName:               {http.MethodPut, "/replication/end-restore"},
 	pb.Policy_DeleteReplication_FullMethodName:        {http.MethodPut, "/replication/delete"},
 	pb.Policy_UpdateReplicationOptions_FullMethodName: {http.MethodPut, "/replication/options"},
 	pb.Policy_SwitchWithZeroDowntime_FullMethodName:   {http.MethodPost, "/replication/switch/zero-downtime"},

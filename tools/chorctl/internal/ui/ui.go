@@ -114,7 +114,7 @@ func (u *UI) loadMigrations() tea.Msg {
 			case <-u.ctx.Done():
 				return
 			case <-ticker.C:
-				res, err := u.client.ListReplications(u.ctx, &pb.ListReplicationsRequest{HideRestartHistory: true})
+				res, err := u.client.ListReplications(u.ctx, &pb.ListReplicationsRequest{HideInitHistory: true})
 				if err != nil {
 					u.events <- errMsg(err)
 					return

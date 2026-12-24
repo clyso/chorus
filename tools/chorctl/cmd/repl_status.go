@@ -36,13 +36,12 @@ var (
 
 var replStatusCmd = &cobra.Command{
 	Use:   "status",
-	Short: "show one replication policy with its restart history",
-	Long: `Show one replication policy with its restart history.
+	Short: "show one replication policy with its past runs",
+	Long: `Show one replication policy with its past runs.
 
 INIT_DONE_AT is not set until the worker finds the initial replication done,
-which can be some time after it is. RESTART_HISTORY has one line per past
-restart, the oldest first, describing the initial replication that the restart
-replaced.
+which can be some time after it is. INIT_HISTORY has one line per past run
+of the initial replication, the oldest first: migration, backup or restore.
 
 User-level policy:
   chorctl repl status --from main --to follower --user admin
