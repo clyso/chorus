@@ -1,11 +1,20 @@
 # Contributing to Chorus
 
-Thank you for your interest in contributing to Chorus! We welcome contributions from the community, including code, documentation, bug reports, and feature suggestions.
+Thank you for your interest in contributing to Chorus! Bug reports and feature requests are the most helpful contributions. Pull requests are limited, see below.
 
 ## How to Contribute
 
 ### Code of Conduct
 Please follow our [Code of Conduct](CODE_OF_CONDUCT.md) to ensure a welcoming and inclusive environment for everyone.
+
+### Who Can Open a Pull Request
+
+- **Code owners and Clyso members**: any pull request.
+- **Everyone else**: only for an open issue that you opened or that a maintainer assigned to you. Mention it in the PR description, e.g. `Closes #123`.
+
+Other pull requests are closed automatically. This includes small fixes without an issue and fixes for someone else's issue that is not assigned to you. The number of external pull requests is growing, and each one needs a careful review, also to protect Chorus users from supply chain attacks. This often takes longer than fixing the issue ourselves, so a good issue helps more than a patch. To help with an existing issue, comment there with your findings, use case or steps to reproduce. If you want to fix it, ask to be assigned first.
+
+These rules also apply to pull requests created by AI agents.
 
 ### Getting Started
 
@@ -28,13 +37,13 @@ make test
 Check [README.md](./README.md) and [Makefile](./Makefile) for details.
 
 ### Submitting Changes
-1. **Create an Issue**: For bugs or feature requests, open a GitHub issue to discuss your idea before submitting a pull request (PR). Small fixes can go without corresponding issue.
+1. **Create an Issue**: For bugs or feature requests, open a GitHub issue to discuss your idea before submitting a pull request (PR). See [who can open a pull request](#who-can-open-a-pull-request).
 2. **Fork and Branch**: Fork the repository and create a feature branch (`git checkout -b your-feature-name`).
 3. **Sign Off Commits**: Chorus uses the [Developer Certificate of Origin (DCO)](https://developercertificate.org/). Add a `Signed-off-by: Your Name <your.email@example.com>` line to every commit:
    ```
    git commit -s -m "Your commit message"
    ```
-5. **Submit a Pull Request**: Push your branch to your fork and submit a PR against the main branch of clyso/chorus
+4. **Submit a Pull Request**: Push your branch to your fork and submit a PR against the main branch of clyso/chorus. Mention your issue in the description.
 
 ### Reporting Bugs
 

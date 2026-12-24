@@ -113,7 +113,7 @@ Proxy and worker expose Prometheus metrics - see [exposed metrics](./deploy/chor
 
 Chorus is written in Go—no other dependencies are required to build, run, or test.
 
-Want to contribute? See our [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+Found a bug or need a feature? Please open an issue. External pull requests are accepted only for issues you opened or were assigned to, others are closed automatically. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ### Test
 [Test](./test) package contains e2e tests for replications between S3 storages.

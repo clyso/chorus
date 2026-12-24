@@ -6,7 +6,11 @@ Describe the changes in this pull request and the problem it solves or feature i
 -->
 
 ### Related Issue
-Link to the GitHub issue (if applicable): #[issue number]
+<!--
+External contributors: mention an open issue that you opened or that is assigned to you, otherwise the PR is closed automatically.
+See "Who Can Open a Pull Request" in CONTRIBUTING.md.
+-->
+Closes #[issue number]
 
 ### Checklist
 - [ ] I have read the [CONTRIBUTING.md](CONTRIBUTING.md) file.
