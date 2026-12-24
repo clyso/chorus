@@ -1,0 +1,73 @@
+name: PR policy
+# Closes external PRs that do not follow the "Who Can Open a Pull Request" rules in CONTRIBUTING.md.
+#
+# pull_request_target has a write token for PRs from forks. Never check out or run PR code here,
+# and pass PR content only through env, never through ${{ }} inside the script.
+on:
+  pull_request_target:
+    # Only "opened": a PR reopened by a maintainer stays open.
+    types: [opened]
+permissions:
+  contents: read
+  issues: read
+  pull-requests: write
+jobs:
+  check-author:
+    if: github.event.pull_request.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close PR if the author may not open it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          allow() { echo "PR allowed: $1"; exit 0; }
+
+          case "$ASSOCIATION" in
+            OWNER|MEMBER|COLLABORATOR) allow "author is $ASSOCIATION" ;;
+          esac
+
+          codeowners=$(gh api -H "Accept: application/vnd.github.raw" "repos/$GH_REPO/contents/.github/CODEOWNERS")
+          if grep -v '^#' <<<"$codeowners" | tr -s '[:space:]' '\n' | grep -Fxiq -- "@$PR_AUTHOR"; then
+            allow "author is a code owner"
+          fi
+
+          # Private org membership is not visible to the workflow token, write access is.
+          permission=$(gh api "repos/$GH_REPO/collaborators/$PR_AUTHOR/permission" --jq .permission)
+          case "$permission" in
+            admin|write) allow "author has $permission access" ;;
+          esac
+
+          # Only open issues count. Issues of this repository are mentioned as #1, owner/repo#1 or by URL.
+          issues=$(grep -oiE "(^|[^[:alnum:]_/&-])#[0-9]+|(^|[^[:alnum:]_/-])$GH_REPO#[0-9]+|github\.com/$GH_REPO/issues/[0-9]+" <<<"$PR_BODY" \
+            | grep -oE '[0-9]+$' | sort -un | head -n 20 || true)
+          for issue in $issues; do
+            if ! issue_users=$(gh api "repos/$GH_REPO/issues/$issue" --jq 'select(.pull_request == null and .state == "open") | .user.login, .assignees[].login' 2>err.txt); then
+              grep -qE 'HTTP (404|410)' err.txt && continue
+              cat err.txt >&2
+              exit 1
+            fi
+            if grep -Fxq -- "$PR_AUTHOR" <<<"$issue_users"; then
+              allow "author opened or is assigned to issue #$issue"
+            fi
+          done
+
+          if [[ -z "$issues" ]]; then
+            reason="its description does not mention an issue."
+          else
+            reason="its description does not mention an open issue that you opened or that is assigned to you."
+          fi
+          gh pr close "$PR_NUMBER" --comment "Hi @$PR_AUTHOR, thank you for your interest in Chorus. This PR was closed automatically because $reason
+
+          We accept external pull requests only for open issues that you opened or that a maintainer assigned to you. We do this to keep the review load manageable and to reduce the risk of supply chain attacks. It is not a judgement of your change.
+
+          - **You found a bug or need a feature:** [open an issue](https://github.com/$GH_REPO/issues/new/choose). If you also want to fix it yourself, open a new PR that mentions your issue, e.g. \`Closes #123\`.
+          - **You want to help with an existing issue:** comment there with your findings, use case or steps to reproduce. If you want to fix it, ask to be assigned and wait for a maintainer to assign you before you open a PR.
+
+          See [CONTRIBUTING.md](https://github.com/$GH_REPO/blob/$DEFAULT_BRANCH/CONTRIBUTING.md#who-can-open-a-pull-request) for details. If you think this is a mistake, comment here and a maintainer can reopen the PR."
