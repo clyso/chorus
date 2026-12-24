@@ -37,6 +37,7 @@ var (
 	raToBucket       string
 	raOpts           = map[string]*bool{}
 	raSchedule       string
+	raBackup         bool
 )
 
 // addCmd represents the add command
@@ -66,7 +67,12 @@ Copy tags but not ACLs:
   chorctl repl add --from main --to follower --user admin --tagging --acl=false
 
 Restart the replication every day at 02:00 (worker's local time):
-  chorctl repl add --from main --to follower --user admin --schedule "0 2 * * *"`,
+  chorctl repl add --from main --to follower --user admin --schedule "0 2 * * *"
+
+Backup: lifecycle, policy, owner and ACL of the source buckets are saved in the
+destination buckets but not applied to them. Cannot be changed later, and a
+backup cannot be switched:
+  chorctl repl add --from main --to follower --user admin --backup --lifecycle --policy`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		if raToBucket != "" && raFromBucket == "" {
 			return fmt.Errorf("--from-bucket must be set when --to-bucket is set")
@@ -86,10 +92,15 @@ Restart the replication every day at 02:00 (worker's local time):
 		defer conn.Close()
 
 		id := buildReplicationID(raUser, raFrom, raTo, raFromBucket, raToBucket)
+		mode := pb.ReplicationMode_MODE_MIGRATION
+		if raBackup {
+			mode = pb.ReplicationMode_MODE_BACKUP
+		}
 		req := &pb.AddReplicationRequest{
 			Id:          id,
 			Opts:        buildAddReplOpts(changedReplOptions(cmd, raOpts), changedSchedule(cmd, raSchedule)),
 			EventSource: raEventSourceVal,
+			Mode:        mode,
 		}
 
 		_, err := client.AddReplication(ctx, req)
@@ -108,6 +119,7 @@ func init() {
 	addCmd.Flags().StringVar(&raEventSource, "event-source", "", "event source: "+eventSourceValues())
 	addCmd.Flags().StringVarP(&raFromBucket, "from-bucket", "b", "", "source bucket name; omit for user-level policies")
 	addCmd.Flags().StringVar(&raToBucket, "to-bucket", "", "destination bucket name; defaults to from-bucket for bucket-level policies")
+	addCmd.Flags().BoolVar(&raBackup, "backup", false, "create a backup: save bucket settings that can break the backup instead of applying them")
 	addReplOptionFlags(addCmd, raOpts)
 	addScheduleFlag(addCmd, &raSchedule)
 

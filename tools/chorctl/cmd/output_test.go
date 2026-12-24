@@ -330,7 +330,7 @@ func TestCLIScheduleRequests(t *testing.T) {
 	}
 }
 
-func TestCLIListsHideRestartHistory(t *testing.T) {
+func TestCLIListsHideInitHistory(t *testing.T) {
 	server, backend := newPolicyTestGateway(t, &policyTestServer{})
 	for _, args := range [][]string{{"repl"}, {"repl", "switch"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
@@ -339,7 +339,7 @@ func TestCLIListsHideRestartHistory(t *testing.T) {
 			r.NoError(err, out)
 			reqs := backend.takeRequests()
 			r.Len(reqs, 1)
-			r.True(reqs[0].(*pb.ListReplicationsRequest).HideRestartHistory)
+			r.True(reqs[0].(*pb.ListReplicationsRequest).HideInitHistory)
 		})
 	}
 }
@@ -347,14 +347,42 @@ func TestCLIListsHideRestartHistory(t *testing.T) {
 func TestCLIReplStatus(t *testing.T) {
 	r := require.New(t)
 	server, _ := newPolicyTestGateway(t, &policyTestServer{repl: &pb.Replication{
-		Opts:           &pb.ReplicationOpts{Schedule: proto.String("0 2 * * *")},
-		RestartHistory: []string{"started_at: first", "started_at: second"},
+		Opts:        &pb.ReplicationOpts{Schedule: proto.String("0 2 * * *")},
+		Mode:        pb.ReplicationMode_MODE_RESTORE,
+		InitHistory: []string{"started_at: first", "started_at: second"},
 	}})
 	out, err := runTestChorctl(t, server.URL, "repl", "status", "-f", "one", "-t", "two", "-u", "u1", "-b", "b1")
 	r.NoError(err, out)
 	r.Regexp(`(?m)^NAME: +u1:one:b1->two:b1$`, out)
+	r.Regexp(`(?m)^MODE: +restore$`, out)
 	r.Regexp(`(?m)^OPTIONS: +schedule="0 2 \* \* \*"$`, out)
-	r.Regexp(`(?m)^RESTART_HISTORY: +started_at: first\n +started_at: second$`, out)
+	r.Regexp(`(?m)^INIT_HISTORY: +started_at: first\n +started_at: second$`, out)
+}
+
+func TestCLIBackupRequests(t *testing.T) {
+	server, backend := newPolicyTestGateway(t, &policyTestServer{})
+	id := &pb.ReplicationID{User: "u1", FromStorage: "one", ToStorage: "two", FromBucket: proto.String("b1"), ToBucket: proto.String("b2")}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want proto.Message
+	}{
+		{"restore", []string{"restore"}, &pb.RestoreReplicationRequest{Id: id}},
+		{"forced restore", []string{"restore", "--force"}, &pb.RestoreReplicationRequest{Id: id, Force: true}},
+		{"add a backup", []string{"add", "--backup"}, &pb.AddReplicationRequest{Id: id, Mode: pb.ReplicationMode_MODE_BACKUP}},
+		{"end restore", []string{"end-restore"}, &pb.EndRestoreRequest{Id: id}},
+		{"forced end restore", []string{"end-restore", "--force"}, &pb.EndRestoreRequest{Id: id, Force: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			args := append([]string{"repl"}, tc.args...)
+			out, err := runTestChorctl(t, server.URL, append(args, "-f", "one", "-t", "two", "-u", "u1", "-b", "b1", "--to-bucket", "b2")...)
+			r.NoError(err, out)
+			reqs := backend.takeRequests()
+			r.Len(reqs, 1)
+			r.True(proto.Equal(tc.want, reqs[0]), "want %v, got %v", tc.want, reqs[0])
+		})
+	}
 }
 
 func TestCLIWorkerEndsWithNewline(t *testing.T) {
@@ -429,6 +457,14 @@ func (s *policyTestServer) PauseReplication(_ context.Context, req *pb.Replicati
 }
 
 func (s *policyTestServer) ResumeReplication(_ context.Context, req *pb.ReplicationID) (*emptypb.Empty, error) {
+	return s.empty(req)
+}
+
+func (s *policyTestServer) RestoreReplication(_ context.Context, req *pb.RestoreReplicationRequest) (*emptypb.Empty, error) {
+	return s.empty(req)
+}
+
+func (s *policyTestServer) EndRestore(_ context.Context, req *pb.EndRestoreRequest) (*emptypb.Empty, error) {
 	return s.empty(req)
 }
 

@@ -76,33 +76,33 @@ func TestReplRow_HasOptionsColumn(t *testing.T) {
 
 func TestReplRow_FailedAndRestarted(t *testing.T) {
 	tests := []struct {
-		in            *pb.Replication
-		name          string
-		wantFailed    string
-		wantRestarted string
+		in          *pb.Replication
+		name        string
+		wantFailed  string
+		wantStarted string
 	}{
-		{name: "no failures, never restarted", in: &pb.Replication{}, wantFailed: "-", wantRestarted: "-"},
+		{name: "no failures, never restarted", in: &pb.Replication{}, wantFailed: "-", wantStarted: "-"},
 		{
-			name:          "all failure kinds, restarted",
-			in:            &pb.Replication{InitObjFailed: 2, InitListFailed: 1, EventsFailed: 3, RestartedAt: timestamppb.New(time.Now().Add(-5 * time.Minute))},
-			wantFailed:    "objects=2,listings=1,events=3",
-			wantRestarted: "5m",
+			name:        "all failure kinds, restarted",
+			in:          &pb.Replication{InitObjFailed: 2, InitListFailed: 1, EventsFailed: 3, InitStartedAt: timestamppb.New(time.Now().Add(-5 * time.Minute))},
+			wantFailed:  "objects=2,listings=1,events=3",
+			wantStarted: "5m",
 		},
-		{name: "only events failed", in: &pb.Replication{EventsFailed: 1}, wantFailed: "events=1", wantRestarted: "-"},
+		{name: "only events failed", in: &pb.Replication{EventsFailed: 1}, wantFailed: "events=1", wantStarted: "-"},
 	}
 	header := strings.Split(ReplHeader(), "\t")
 	failedCol := slices.Index(header, "FAILED")
-	restartedCol := slices.Index(header, "RESTARTED")
+	restartedCol := slices.Index(header, "STARTED")
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := require.New(t)
 			r.NotEqual(-1, failedCol, "FAILED column in header")
-			r.NotEqual(-1, restartedCol, "RESTARTED column in header")
+			r.NotEqual(-1, restartedCol, "STARTED column in header")
 			tt.in.Id = &pb.ReplicationID{User: "u", FromStorage: "a", ToStorage: "b"}
 			row := strings.Split(ReplRow(tt.in), "\t")
 			r.Len(row, len(header), "header and row column count")
 			r.Equal(tt.wantFailed, row[failedCol])
-			r.Equal(tt.wantRestarted, row[restartedCol])
+			r.Equal(tt.wantStarted, row[restartedCol])
 		})
 	}
 }
@@ -171,17 +171,17 @@ func TestPrintReplStatus(t *testing.T) {
 		{
 			name: "restarted with history",
 			in: &pb.Replication{
-				Id:             id,
-				RestartedAt:    timestamppb.New(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)),
-				InitDoneAt:     timestamppb.New(time.Date(2026, 6, 1, 0, 5, 0, 0, time.UTC)),
-				RestartHistory: []string{"started_at: first", "started_at: second"},
+				Id:            id,
+				InitStartedAt: timestamppb.New(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)),
+				InitDoneAt:    timestamppb.New(time.Date(2026, 6, 1, 0, 5, 0, 0, time.UTC)),
+				InitHistory:   []string{"started_at: first", "started_at: second"},
 			},
-			want: "RESTARTED_AT:\t2026-06-01 01:00:00 CET\nINIT_DONE_AT:\t2026-06-01 01:05:00 CET\nRESTART_HISTORY:\tstarted_at: first\n\tstarted_at: second\n",
+			want: "INIT_STARTED_AT:\t2026-06-01 01:00:00 CET\nINIT_DONE_AT:\t2026-06-01 01:05:00 CET\nINIT_HISTORY:\tstarted_at: first\n\tstarted_at: second\n",
 		},
 		{
 			name: "never restarted",
 			in:   &pb.Replication{Id: id},
-			want: "RESTARTED_AT:\t-\nINIT_DONE_AT:\t-\nRESTART_HISTORY:\t-\n",
+			want: "INIT_STARTED_AT:\t-\nINIT_DONE_AT:\t-\nINIT_HISTORY:\t-\n",
 		},
 	}
 	for _, tt := range tests {

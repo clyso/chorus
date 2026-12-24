@@ -82,7 +82,7 @@ Examples:
 		conn, client := newPolicyClient(ctx)
 		defer conn.Close()
 
-		req := &pb.ListReplicationsRequest{HideRestartHistory: true}
+		req := &pb.ListReplicationsRequest{HideInitHistory: true}
 		filter := &pb.ListReplicationsRequest_Filter{}
 
 		// type filter: user/bucket/all

@@ -45,7 +45,7 @@ func StorageRow(in *pb.Storage) string {
 	return fmt.Sprintf("%s\t%s\t%s\t%s", name, in.Address, in.Provider, strings.Join(users, ","))
 }
 
-var ReplColumns = []string{"NAME", "PROGRESS", "OBJECTS", "EVENTS", "FAILED", "LAG", "PAUSED", "AGE", "RESTARTED", "ARCHIVED", "HAS_SWITCH", "OPTIONS"}
+var ReplColumns = []string{"NAME", "PROGRESS", "OBJECTS", "EVENTS", "FAILED", "LAG", "PAUSED", "AGE", "STARTED", "ARCHIVED", "HAS_SWITCH", "MODE", "OPTIONS"}
 
 // DashColumnCount is the number of leading ReplColumns, up to AGE, that fit the dashboard width.
 const DashColumnCount = 8
@@ -72,9 +72,10 @@ func ReplFields(in *pb.Replication) []string {
 		DurationToStr(in.EventLag.AsDuration()),
 		strconv.FormatBool(in.IsPaused),
 		DateToAge(in.CreatedAt),
-		DateToAge(in.RestartedAt),
+		DateToAge(in.InitStartedAt),
 		strconv.FormatBool(in.IsArchived),
 		switchStatus,
+		strings.ToLower(strings.TrimPrefix(in.Mode.String(), "MODE_")),
 		ReplOptsToString(in.Opts),
 	}
 }
@@ -139,13 +140,13 @@ func PrintReplStatus(w io.Writer, in *pb.Replication) {
 	for i, col := range ReplColumns {
 		fmt.Fprintf(w, "%s:\t%s\n", col, fields[i])
 	}
-	fmt.Fprintf(w, "RESTARTED_AT:\t%s\n", DateToStr(in.RestartedAt))
+	fmt.Fprintf(w, "INIT_STARTED_AT:\t%s\n", DateToStr(in.InitStartedAt))
 	fmt.Fprintf(w, "INIT_DONE_AT:\t%s\n", DateToStr(in.InitDoneAt))
 	history := "-"
-	if len(in.RestartHistory) != 0 {
-		history = strings.Join(in.RestartHistory, "\n\t")
+	if len(in.InitHistory) != 0 {
+		history = strings.Join(in.InitHistory, "\n\t")
 	}
-	fmt.Fprintf(w, "RESTART_HISTORY:\t%s\n", history)
+	fmt.Fprintf(w, "INIT_HISTORY:\t%s\n", history)
 }
 
 func ReplIDToString(in *pb.ReplicationID) string {

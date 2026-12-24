@@ -43,7 +43,7 @@ var restartCmd = &cobra.Command{
 All source data is listed again. Objects missing or different on the
 destination are copied, identical ones are skipped. Objects deleted from
 the source stay on the destination. A user-level policy also picks up
-buckets created since it was added.
+buckets created since it was added. In restore mode, the restore runs again.
 
 A paused or archived policy, or one with a switch in progress, cannot be
 restarted; resume a paused policy first.

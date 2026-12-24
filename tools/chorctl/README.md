@@ -69,8 +69,19 @@ chorctl repl update -u <user> -b <bucket> -f <from storage> -t <to storage> --ac
 # Remove the schedule with --unset schedule.
 chorctl repl update -u <user> -b <bucket> -f <from storage> -t <to storage> --schedule "0 2 * * *"
 
-# Show one replication with its restart history
+# Show one replication with its past runs
 chorctl repl status -u <user> -b <bucket> -f <from storage> -t <to storage>
+
+# Create a backup, see docs/backup-restore.md
+chorctl repl add -u <user> -b <bucket> -f <source storage> -t <backup storage> --backup
+
+# Copy a backup back to its source. Follow the progress with repl status.
+# With --force, unfinished tasks of the backup are deleted.
+chorctl repl restore -u <user> -b <bucket> -f <source storage> -t <backup storage>
+
+# After the restore is done, continue the backup.
+# With --force, a restore that is not finished is canceled, and failures are accepted.
+chorctl repl end-restore -u <user> -b <bucket> -f <source storage> -t <backup storage>
 
 # See all repl subcommands
 chorctl repl --help
