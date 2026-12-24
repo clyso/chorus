@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/minio/minio-go/v7/pkg/notification"
 
@@ -165,7 +166,11 @@ func (s *Service) findTopicARNByName(ctx context.Context, name string, client *s
 		return "", dom.ErrNotFound
 	}
 	for _, topic := range topics.Topics {
-		if topic.TopicArn != nil && strings.HasSuffix(*topic.TopicArn, name) {
+		if topic.TopicArn == nil {
+			continue
+		}
+		parsed, err := arn.Parse(*topic.TopicArn)
+		if err == nil && parsed.Resource == name {
 			return *topic.TopicArn, nil
 		}
 	}
