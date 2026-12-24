@@ -17,10 +17,14 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/hibiken/asynq"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/store"
@@ -34,11 +38,12 @@ func (s *svc) HandleObjectVersionList(ctx context.Context, t *asynq.Task) error 
 		return fmt.Errorf("unable to unmarshal payload: %w: %w", err, asynq.SkipRetry)
 	}
 
-	user := listVersionsPayload.ID.User()
-	fromBucket, toBucket := listVersionsPayload.ID.FromToBuckets(listVersionsPayload.Bucket)
+	id := direction(ctx, listVersionsPayload.ID)
+	user := id.User()
+	fromBucket, toBucket := id.FromToBuckets(listVersionsPayload.Bucket)
 
 	objectVersionID := entity.NewVersionedObjectID(listVersionsPayload.ID, fromBucket, listVersionsPayload.Prefix)
-	replicationID := entity.NewBucketReplicationPolicy(user, listVersionsPayload.ID.FromStorage(), fromBucket, listVersionsPayload.ID.ToStorage(), toBucket)
+	replicationID := entity.NewBucketReplicationPolicy(user, id.FromStorage(), fromBucket, id.ToStorage(), toBucket)
 
 	if err := s.versionedSvc.ListVersions(ctx, objectVersionID, replicationID); err != nil {
 		return fmt.Errorf("unable to list object versions: %w", err)
@@ -60,10 +65,11 @@ func (s *svc) HandleVersionedObjectMigration(ctx context.Context, t *asynq.Task)
 	}
 	ctx = log.WithBucket(ctx, migratePayload.Bucket)
 	ctx = log.WithUser(ctx, migratePayload.ID.User())
-	user := migratePayload.ID.User()
-	fromBucket, toBucket := migratePayload.ID.FromToBuckets(migratePayload.Bucket)
+	id := direction(ctx, migratePayload.ID)
+	user := id.User()
+	fromBucket, toBucket := id.FromToBuckets(migratePayload.Bucket)
 	objectVersionID := entity.NewVersionedObjectID(migratePayload.ID, fromBucket, migratePayload.Prefix)
-	replicationID := entity.NewBucketReplicationPolicy(user, migratePayload.ID.FromStorage(), fromBucket, migratePayload.ID.ToStorage(), toBucket)
+	replicationID := entity.NewBucketReplicationPolicy(user, id.FromStorage(), fromBucket, id.ToStorage(), toBucket)
 
 	if err := checkVersionCopyLimits(ctx, s.limit, replicationID); err != nil {
 		return err
@@ -101,5 +107,107 @@ func (r *VersionedMigrationSvc) ListVersions(ctx context.Context, objectID entit
 }
 
 func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replicationID entity.BucketReplicationPolicy, objectID entity.VersionedObjectID) error {
-	return copyVersions(ctx, r.copySvc, r.objectLocker, replicationID, objectID, &r.objectVersionInfoStore.RedisIDKeyList, objectID)
+	versions := &r.objectVersionInfoStore.RedisIDKeyList
+	if xctx.GetReplicationMode(ctx) != entity.ModeBackup {
+		return copyVersions(ctx, r.copySvc, r.objectLocker, replicationID, objectID, versions, objectID)
+	}
+	ctx = log.WithObjName(ctx, objectID.Name)
+	lock, err := lockVersions(ctx, r.objectLocker, replicationID, objectID.Name)
+	if err != nil {
+		return err
+	}
+	defer lock.Release(ctx)
+
+	var first uint64
+	err = lock.Do(ctx, time.Second*2, func() (err error) {
+		first, err = r.prepareBackup(ctx, replicationID, objectID)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return copyVersionsFrom(ctx, r.copySvc, lock, replicationID, objectID, versions, objectID, first)
+}
+
+// prepareBackup is prepareDestination for a backup, which can have versions copied by events or before a restore.
+func (r *VersionedMigrationSvc) prepareBackup(ctx context.Context, replicationID entity.BucketReplicationPolicy, objectID entity.VersionedObjectID) (uint64, error) {
+	first, isDifferent, err := r.backupResumePoint(ctx, replicationID, objectID, false)
+	if err != nil {
+		return 0, err
+	}
+	if isDifferent {
+		// events can copy versions that were written after the listing
+		if err := r.ListVersions(ctx, objectID, replicationID); err != nil {
+			return 0, err
+		}
+		first, isDifferent, err = r.backupResumePoint(ctx, replicationID, objectID, false)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if !isDifferent {
+		if first == 0 {
+			return 0, nil
+		}
+		_, err := r.objectVersionInfoStore.GetOne(ctx, objectID, first)
+		if errors.Is(err, dom.ErrNotFound) {
+			return first, nil
+		}
+		if err != nil {
+			return 0, fmt.Errorf("unable to get next object version: %w", err)
+		}
+	}
+	versioned, err := r.copySvc.IsBucketVersioned(ctx, replicationID.User, copy.NewBucket(replicationID.ToStorage, replicationID.ToBucket))
+	if err != nil {
+		return 0, fmt.Errorf("unable to get backup bucket versioning: %w", err)
+	}
+	if !isDifferent && versioned {
+		return first, nil
+	}
+	// a restore can create the same versions with new IDs
+	firstNew, isDifferent, err := r.backupResumePoint(ctx, replicationID, objectID, true)
+	if err != nil {
+		return 0, err
+	}
+	if !isDifferent {
+		return firstNew, nil
+	}
+	if !versioned {
+		// the copy overwrites the only version
+		return first, nil
+	}
+	return first, clearDestination(ctx, r.copySvc, replicationID, objectID.Name)
+}
+
+// backupResumePoint also reports a different history if the backup misses older versions.
+func (r *VersionedMigrationSvc) backupResumePoint(ctx context.Context, replicationID entity.BucketReplicationPolicy, objectID entity.VersionedObjectID,
+	byContent bool) (first uint64, isDifferent bool, err error) {
+	first, isDifferent, err = resumePoint(ctx, r.copySvc, replicationID, objectID.Name, &r.objectVersionInfoStore.RedisIDKeyList, objectID, byContent)
+	// nothing is older than the first version
+	if err != nil || isDifferent || first <= 1 {
+		return first, isDifferent, err
+	}
+	backup := copy.NewFile(replicationID.ToStorage, replicationID.ToBucket, objectID.Name)
+	incomplete, err := missesOlderVersions(ctx, r.copySvc, replicationID.User, backup, first)
+	if err != nil || incomplete {
+		return 0, incomplete, err
+	}
+	return first, false, nil
+}
+
+// Events copy only the current version, so a backup can miss older ones.
+func missesOlderVersions(ctx context.Context, copier copy.CopySvc, user string, backup copy.File, sourceVersions uint64) (bool, error) {
+	versions, listErr := copier.GetVersionInfo(ctx, user, backup)
+	if listErr == nil && uint64(len(versions)) >= sourceVersions {
+		return false, nil
+	}
+	// a bucket without enabled versioning cannot keep older versions, and its storage may not support the listing
+	versioned, err := copier.IsBucketVersioned(ctx, user, copy.NewBucket(backup.Storage, backup.Bucket))
+	if err != nil {
+		return false, fmt.Errorf("unable to get backup bucket versioning: %w", err)
+	}
+	if versioned && listErr != nil {
+		return false, fmt.Errorf("unable to get backup versions: %w", listErr)
+	}
+	return versioned, nil
 }

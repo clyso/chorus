@@ -127,8 +127,8 @@ github.com/OpenPeeDeeP/depguard/v2 v2.3.0 h1:AzcyrJSVScO5DztG8NB5XSKNeuxqgFsLQf+
 github.com/OpenPeeDeeP/depguard/v2 v2.3.0/go.mod h1:s0C87mbhDHS0xxt0K9kkxb+w+W1mdvgUyajfFs4AcfI=
 github.com/adhocore/gronx v1.20.15 h1:pnpaPkmCvw55WHULtixqGkLoPXSBnGHA76wSh1VMbfw=
 github.com/adhocore/gronx v1.20.15/go.mod h1:7oUY1WAU8rEJWmAxXR2DN0JaO4gi9khSgKjiRypqteg=
-github.com/aiivashchenko/minio-go/v7 v7.0.0-20261218125233-eda577f2b716 h1:kRe9fWD6xTVfQmwHoznEXctHjjD/mB7XvA1qwX7m2Ns=
-github.com/aiivashchenko/minio-go/v7 v7.0.0-20261218125233-eda577f2b716/go.mod h1:nQnQi7zTfXR4lREtYXZQWqo5aw0Rqv+ZqCGrTORygRk=
+github.com/aiivashchenko/minio-go/v7 v7.0.0-20261224103754-2370e692db9b h1:3bFhdXt08XsyM+CQTX5FcLq4+eDye0n+Sghtci+2LpE=
+github.com/aiivashchenko/minio-go/v7 v7.0.0-20261224103754-2370e692db9b/go.mod h1:nQnQi7zTfXR4lREtYXZQWqo5aw0Rqv+ZqCGrTORygRk=
 github.com/alecthomas/assert/v2 v2.11.0 h1:2Q9r3ki8+JYXvGsDyBXwH3LcJ+WK5D0gc5E8vS6K3D0=
 github.com/alecthomas/assert/v2 v2.11.0/go.mod h1:Bze95FyfUr7x34QZrjL+XP+0qgp/zg8yS+TtBj1WA3k=
 github.com/alecthomas/chroma/v2 v2.27.0 h1:FodwmyOBgJULFYmDqibcp9pvfDLWdtPRh9v/r5BXYZs=

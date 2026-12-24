@@ -52,11 +52,12 @@ var WorkerRetryConf = handler.Config{
 	PauseRetryInterval:       asynqRetry * 2,
 	SwitchRetryInterval:      asynqRetry * 2,
 	SchedulePollInterval:     asynqRetry * 2,
-	RestartHistorySize:       100,
+	InitHistorySize:          100,
 	QueueUpdateInterval:      asynqRetry * 2,
 	TaskCheckInterval:        asynqRetry,
 	DelayedTaskCheckInterval: asynqRetry * 2,
 	CopyPartConcurrency:      4,
+	BackupPrefix:             ".chorus/",
 	CustomErrRetryInterval:   &asynqRetry,
 }
 
@@ -64,7 +65,7 @@ func workerRetryConf(conf *handler.Config) *handler.Config {
 	res := WorkerRetryConf
 	if conf != nil {
 		res.CustomMaxRetry = conf.CustomMaxRetry
-		res.RestartHistorySize = conf.RestartHistorySize
+		res.InitHistorySize = conf.InitHistorySize
 	}
 	return &res
 }

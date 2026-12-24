@@ -146,12 +146,14 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	bucketLocker := store.NewBucketLocker(lockRedis, conf.Lock.Overlap)
 
 	objectVersionInfoStore := store.NewObjectVersionInfoStore(confRedis)
-	copySvc := copy.NewS3CopySvc(conf.Worker.CopyPartConcurrency, credsSvc, clientRegistry, metricsSvc, policySvc.GetReplicationGenerationAndStatus)
+	copySvc := copy.NewS3CopySvc(conf.Worker.CopyPartConcurrency, credsSvc, clientRegistry, metricsSvc, policySvc.GetReplicationGenerationAndStatus, conf.Worker.BackupPrefix)
 	versionedMigrationSvc := handler.NewVersionedMigrationSvc(copySvc, objectVersionInfoStore, objectLocker)
 
 	checkSvc := handler.NewDiffSvc(confRedis, clientRegistry, queueSvc, copySvc, objectLocker, limiter)
 
-	workerSvc := handler.New(conf.Worker, credsSvc, clientRegistry, versionSvc, copySvc, queueSvc, limiter, objectListStateStore, objectLocker, bucketLocker, replicationStatusLocker, versionedMigrationSvc)
+	notificationSvc := notifications.NewService(clientRegistry)
+	workerSvc := handler.New(conf.Worker, credsSvc, clientRegistry, versionSvc, copySvc, queueSvc, limiter, objectListStateStore, objectLocker, bucketLocker, replicationStatusLocker, versionedMigrationSvc,
+		notificationSvc, policySvc)
 
 	stdLogger := log.NewStdLogger()
 	redis.SetLogger(stdLogger)
@@ -220,7 +222,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	switchWorker := handler.NewSwitchSvc(conf.Worker, policySvc, clientRegistry, replicationStatusLocker)
 	mux.HandleFunc(tasks.TypeApiZeroDowntimeSwitch, switchWorker.HandleZeroDowntimeReplicationSwitch)
 	mux.HandleFunc(tasks.TypeApiSwitchWithDowntime, switchWorker.HandleSwitchWithDowntime)
-	replicationManager := replication.NewManager(credsSvc, queueSvc, policySvc, objectListStateStore, bucketListStateStore, replicationStatusLocker, userLocker, conf.Worker.RestartHistorySize)
+	replicationManager := replication.NewManager(credsSvc, clientRegistry, queueSvc, policySvc, objectListStateStore, bucketListStateStore, replicationStatusLocker, userLocker, conf.Worker.InitHistorySize, conf.Worker.BackupPrefix)
 	scheduleCtrl := handler.NewScheduleCtrl(conf.Worker, replicationManager)
 	mux.HandleFunc(tasks.TypeApiReplicationSchedule, scheduleCtrl.HandleReplicationSchedule)
 	mux.HandleFunc(tasks.TypeApiReplicationRestart, scheduleCtrl.HandleReplicationRestart)
@@ -239,6 +241,8 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 		mux.HandleFunc(tasks.TypeMigrateS3User, workerSvc.HandleMigrationS3User)
 		mux.HandleFunc(tasks.TypeMigrateBucketListObjects, workerSvc.HandleMigrationBucketListObj)
 		mux.HandleFunc(tasks.TypeMigrateObjCopy, workerSvc.HandleMigrationObjCopy)
+		mux.HandleFunc(tasks.TypeRestoreBucket, workerSvc.HandleRestoreBucket)
+		mux.HandleFunc(tasks.TypeRestoreBucketSettings, workerSvc.HandleRestoreBucketSettings)
 		logger.Info().Msg("registered S3 workers")
 
 		// versioned object migration workers
@@ -321,7 +325,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 		if conf.Api.Webhook.Enabled {
 			webhookConf = &conf.Api.Webhook
 		}
-		policyHandler := api.PolicyHandlers(credsSvc, clientRegistry, queueSvc, policySvc, versionSvc, objectListStateStore, bucketListStateStore, notifications.NewService(clientRegistry), replicationStatusLocker, userLocker, replicationManager, webhookConf)
+		policyHandler := api.PolicyHandlers(credsSvc, clientRegistry, queueSvc, policySvc, versionSvc, objectListStateStore, bucketListStateStore, notificationSvc, replicationStatusLocker, userLocker, replicationManager, webhookConf)
 
 		webhookEnabled := conf.Api.Webhook.Enabled
 		webhookOnSeparatePorts := webhookEnabled && conf.Api.Webhook.GrpcPort > 0

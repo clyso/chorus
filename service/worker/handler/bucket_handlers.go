@@ -29,6 +29,8 @@ import (
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/rs/zerolog"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
+	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/log"
 	s3api "github.com/clyso/chorus/pkg/s3"
@@ -43,12 +45,21 @@ func (s *svc) HandleBucketCreate(ctx context.Context, t *asynq.Task) (err error)
 	}
 	ctx = log.WithBucket(ctx, p.Bucket)
 	logger := zerolog.Ctx(ctx)
+	if xctx.GetReplicationMode(ctx) == entity.ModeRestore {
+		// a restore creates buckets with its own tasks
+		logger.Info().Msg("skip bucket create: replication is in restore mode")
+		return nil
+	}
 	// acquire rate limits for source and destination storage before proceeding
-	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3api.HeadBucket, s3api.GetBucketAcl, s3api.GetBucketVersioning, s3api.GetBucketLifecycle, s3api.GetBucketPolicy); err != nil {
+	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3api.HeadBucket, s3api.GetBucketAcl, s3api.GetBucketVersioning, s3api.GetBucketLifecycle, s3api.GetBucketPolicy, s3api.GetBucketCors); err != nil {
 		logger.Debug().Err(err).Str(log.Storage, p.ID.FromStorage()).Msg("rate limit error")
 		return err
 	}
-	if err := s.rateLimit(ctx, p.ID.ToStorage(), s3api.HeadBucket, s3api.CreateBucket, s3api.PutBucketAcl, s3api.PutBucketVersioning, s3api.PutBucketLifecycle, s3api.PutBucketPolicy); err != nil {
+	toMethods := []s3api.Method{s3api.HeadBucket, s3api.CreateBucket, s3api.PutBucketAcl, s3api.PutBucketVersioning, s3api.PutBucketLifecycle, s3api.PutBucketPolicy, s3api.PutBucketCors}
+	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
+		toMethods = []s3api.Method{s3api.HeadBucket, s3api.CreateBucket, s3api.PutBucketVersioning, s3api.PutBucketCors, s3api.GetObject, s3api.PutObject}
+	}
+	if err := s.rateLimit(ctx, p.ID.ToStorage(), toMethods...); err != nil {
 		logger.Debug().Err(err).Str(log.Storage, p.ID.ToStorage()).Msg("rate limit error")
 		return err
 	}
@@ -77,32 +88,16 @@ func (s *svc) HandleBucketCreate(ctx context.Context, t *asynq.Task) (err error)
 		return err
 	}
 
-	// 2. copy tags
-	err = s.syncBucketTagging(ctx, fromClient, toClient, p.ID, p.Bucket)
+	// 2. copy settings
+	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
+		err = s.backupBucketSettings(ctx, fromClient, toClient, p.ID, p.Bucket, versioningConfig)
+	} else {
+		err = s.copyBucketSettings(ctx, fromClient, toClient, p)
+	}
 	if err != nil {
 		return err
 	}
-	// 3. copy ACL
-	err = s.syncBucketACL(ctx, fromClient, toClient, p.ID, p.Bucket)
-	if err != nil {
-		return err
-	}
-	// 4. copy lifecycle
-	err = s.bucketCopyLC(ctx, fromClient, toClient, p)
-	if err != nil {
-		return err
-	}
-	// 5. copy policy
-	err = s.bucketCopyPolicy(ctx, fromClient, toClient, p)
-	if err != nil {
-		return err
-	}
-	// 6. copy versioning
-	err = s.bucketCopyVersioning(ctx, fromClient, toClient, p)
-	if err != nil {
-		return err
-	}
-	// 7. create list obj task
+	// 3. create list obj task
 	task := tasks.MigrateBucketListObjectsPayload{
 		Bucket:    p.Bucket,
 		Prefix:    "",
@@ -118,6 +113,25 @@ func (s *svc) HandleBucketCreate(ctx context.Context, t *asynq.Task) (err error)
 	logger.Info().Msg("create bucket: done")
 
 	return nil
+}
+
+func (s *svc) copyBucketSettings(ctx context.Context, fromClient, toClient s3client.Client, p tasks.BucketCreatePayload) error {
+	if err := s.syncBucketTagging(ctx, fromClient, toClient, p.ID, p.Bucket); err != nil {
+		return err
+	}
+	if err := s.syncBucketACL(ctx, fromClient, toClient, p.ID, p.Bucket); err != nil {
+		return err
+	}
+	if err := s.bucketCopyLC(ctx, fromClient, toClient, p); err != nil {
+		return err
+	}
+	if err := s.bucketCopyPolicy(ctx, fromClient, toClient, p); err != nil {
+		return err
+	}
+	if err := s.bucketCopyCORS(ctx, fromClient, toClient, p); err != nil {
+		return err
+	}
+	return s.bucketCopyVersioning(ctx, fromClient, toClient, p)
 }
 
 func (s *svc) createBucketIfNotExists(ctx context.Context, toClient s3client.Client, p tasks.BucketCreatePayload) error {
@@ -231,6 +245,31 @@ func (s *svc) bucketCopyPolicy(ctx context.Context, fromClient, toClient s3clien
 	return nil
 }
 
+func (s *svc) bucketCopyCORS(ctx context.Context, fromClient, toClient s3client.Client, p tasks.BucketCreatePayload) error {
+	logger := zerolog.Ctx(ctx)
+	fromBucket, toBucket := p.ID.FromToBuckets(p.Bucket)
+
+	fromCORS, err := fromClient.S3().GetBucketCors(ctx, fromBucket)
+	if err != nil {
+		if mclient.IsNetworkOrHostDown(err, true) {
+			return fmt.Errorf("create bucket: unable to get CORS: %w", err)
+		}
+		logger.Warn().Err(err).Msg("create bucket: skip CORS copy due to get CORS err")
+		return nil
+	}
+	if fromCORS == nil {
+		return nil
+	}
+	err = toClient.S3().SetBucketCors(ctx, toBucket, fromCORS)
+	if err != nil {
+		if mclient.IsNetworkOrHostDown(err, true) {
+			return fmt.Errorf("create bucket: unable to set CORS: %w", err)
+		}
+		logger.Warn().Err(err).Msg("create bucket: skip CORS copy due to set CORS err")
+	}
+	return nil
+}
+
 func (s *svc) bucketCopyVersioning(ctx context.Context, fromClient, toClient s3client.Client, p tasks.BucketCreatePayload) error {
 	logger := zerolog.Ctx(ctx)
 	if !features.Versioning(ctx) {
@@ -288,6 +327,10 @@ func (s *svc) HandleBucketDelete(ctx context.Context, t *asynq.Task) (err error)
 	if srcExists {
 		zerolog.Ctx(ctx).Warn().Msg("skip bucket delete: bucket still exists in source storage")
 		return nil
+	}
+
+	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
+		return s.deleteBackupBucket(ctx, p.ID, s.newBucketBackup(fromClient, toClient, p.ID, p.Bucket))
 	}
 
 	return toClient.S3().RemoveBucket(ctx, toBucket)

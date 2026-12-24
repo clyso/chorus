@@ -20,13 +20,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/hibiken/asynq"
 
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/meta"
+	"github.com/clyso/chorus/pkg/notifications"
 	"github.com/clyso/chorus/pkg/objstore"
+	"github.com/clyso/chorus/pkg/policy"
 	"github.com/clyso/chorus/pkg/ratelimit"
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/s3client"
@@ -44,7 +48,8 @@ type Config struct {
 	TaskCheckInterval        time.Duration  `yaml:"taskCheckInterval"`
 	DelayedTaskCheckInterval time.Duration  `yaml:"delayedTaskCheckInterval"`
 	CopyPartConcurrency      int            `yaml:"copyPartConcurrency"`
-	RestartHistorySize       int            `yaml:"restartHistorySize"`
+	InitHistorySize          int            `yaml:"initHistorySize"`
+	BackupPrefix             string         `yaml:"backupPrefix"`
 	CustomErrRetryInterval   *time.Duration `yaml:"customErrRetryInterval,omitempty"`
 	// CustomMaxRetry lowers the max retry of replication tasks: a task is dropped after this many retries.
 	CustomMaxRetry *int `yaml:"customMaxRetry,omitempty"`
@@ -63,8 +68,8 @@ func (c *Config) Validate() error {
 	if c.SchedulePollInterval <= 0 {
 		return fmt.Errorf("schedulePollInterval must be greater than 0")
 	}
-	if c.RestartHistorySize < 0 {
-		return fmt.Errorf("restartHistorySize must not be negative")
+	if c.InitHistorySize < 0 {
+		return fmt.Errorf("initHistorySize must not be negative")
 	}
 	if c.QueueUpdateInterval <= 0 {
 		return fmt.Errorf("queueUpdateInterval must be greater than 0")
@@ -77,6 +82,10 @@ func (c *Config) Validate() error {
 	}
 	if c.CopyPartConcurrency <= 0 {
 		return fmt.Errorf("copyPartConcurrency must be greater than 0")
+	}
+	prefix, isDir := strings.CutSuffix(c.BackupPrefix, "/")
+	if !isDir || prefix == "." || !fs.ValidPath(prefix) {
+		return fmt.Errorf("backupPrefix must be a relative path ending with '/', e.g. '.chorus/', got %q", c.BackupPrefix)
 	}
 	if c.CustomMaxRetry != nil && *c.CustomMaxRetry < 0 {
 		return fmt.Errorf("customMaxRetry must not be negative")
@@ -96,6 +105,8 @@ type svc struct {
 	bucketLocker            *store.BucketLocker
 	replicationstatusLocker *store.ReplicationStatusLocker
 	versionedSvc            *VersionedMigrationSvc
+	notificationSvc         *notifications.Service
+	policySvc               policy.Service
 	conf                    *Config
 }
 
@@ -103,7 +114,8 @@ func New(conf *Config, credsSvc objstore.CredsService, clients objstore.Clients,
 	copySvc copy.CopySvc, queueSvc tasks.QueueService,
 	limit ratelimit.RPM, listStateStore *store.MigrationObjectListStateStore,
 	objectLocker *store.ObjectLocker, bucketLocker *store.BucketLocker,
-	replicationstatusLocker *store.ReplicationStatusLocker, versionedSvc *VersionedMigrationSvc) *svc {
+	replicationstatusLocker *store.ReplicationStatusLocker, versionedSvc *VersionedMigrationSvc,
+	notificationSvc *notifications.Service, policySvc policy.Service) *svc {
 	return &svc{
 		conf:                    conf,
 		credsSvc:                credsSvc,
@@ -117,6 +129,8 @@ func New(conf *Config, credsSvc objstore.CredsService, clients objstore.Clients,
 		bucketLocker:            bucketLocker,
 		versionedSvc:            versionedSvc,
 		replicationstatusLocker: replicationstatusLocker,
+		notificationSvc:         notificationSvc,
+		policySvc:               policySvc,
 	}
 }
 

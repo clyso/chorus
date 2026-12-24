@@ -19,6 +19,7 @@ package replication
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -101,7 +102,7 @@ func newManagerTest(t *testing.T) managerTest {
 		replLocker: store.NewReplicationStatusLocker(c, time.Second),
 		userLocker: store.NewUserLocker(c, time.Second),
 	}
-	res.manager = NewManager(scheduleCredsStub{}, res.queue, res.policy, nil, nil, res.replLocker, res.userLocker, 0)
+	res.manager = NewManager(scheduleCredsStub{}, nil, res.queue, res.policy, nil, nil, res.replLocker, res.userLocker, 0, "")
 	return res
 }
 
@@ -166,7 +167,7 @@ func Test_RestartIfDue(t *testing.T) {
 			name: "restarted by user while in the queue",
 			get: func(entity.UniversalReplicationID) (entity.ReplicationStatusExtended, error) {
 				res := dueStatus()
-				res.RestartedAt = new(time.Now().Add(time.Hour))
+				res.InitStartedAt = new(time.Now().Add(time.Hour))
 				return res, nil
 			},
 		},
@@ -258,16 +259,16 @@ func Test_RestartIfDue_Interrupted(t *testing.T) {
 			queue.Paused = map[string]bool{}
 			policySvc, err := policy.NewService(ctx, c, queue, "main", false, []string{"user"})
 			r.NoError(err)
-			manager := NewManager(scheduleCredsStub{}, queue, policySvc,
+			manager := NewManager(scheduleCredsStub{}, nil, queue, policySvc,
 				store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c),
-				store.NewReplicationStatusLocker(c, time.Second), store.NewUserLocker(c, time.Second), 0)
+				store.NewReplicationStatusLocker(c, time.Second), store.NewUserLocker(c, time.Second), 0, "")
 			getStatus := func() entity.ReplicationStatusExtended {
 				res, err := policySvc.GetReplicationPolicyInfoExtended(ctx, id)
 				r.NoError(err)
 				return res
 			}
 			getHistory := func() []string {
-				res, err := policySvc.GetRestartHistory(ctx, id)
+				res, err := policySvc.GetInitHistory(ctx, id)
 				r.NoError(err)
 				return res[0]
 			}
@@ -286,7 +287,7 @@ func Test_RestartIfDue_Interrupted(t *testing.T) {
 			r.NoError(manager.CheckSchedules(ctx))
 			after := getStatus()
 			r.Equal(before.InitDoneAt, after.InitDoneAt, "failed restart must not look like a finished initial replication")
-			r.Nil(after.RestartedAt)
+			r.Nil(after.InitStartedAt)
 			r.Empty(getHistory())
 			r.Equal(2, queue.restartTasks, "failed restart is still due")
 
@@ -295,7 +296,7 @@ func Test_RestartIfDue_Interrupted(t *testing.T) {
 			queue.onRemoveTasks = cancel
 			r.NoError(manager.RestartIfDue(canceled, id), "canceled context does not stop a restart halfway")
 			after = getStatus()
-			r.NotNil(after.RestartedAt)
+			r.NotNil(after.InitStartedAt)
 			r.Nil(after.InitDoneAt)
 			r.Len(getHistory(), 1)
 		})
@@ -338,6 +339,41 @@ func (f *failingSteps) MarkRestarted(ctx context.Context, id entity.UniversalRep
 	return f.Service.MarkRestarted(ctx, id, prev, historySize)
 }
 
+func (f *failingSteps) InterruptRun(ctx context.Context, id entity.UniversalReplicationID) (int64, error) {
+	if err := f.fail("interrupt run"); err != nil {
+		return 0, err
+	}
+	return f.Service.InterruptRun(ctx, id)
+}
+
+func (f *failingSteps) Stop(ctx context.Context, queues ...string) error {
+	if err := f.fail("stop queues"); err != nil {
+		return errors.Join(err, f.Pause(ctx, queues[0]))
+	}
+	return f.QueueService.Stop(ctx, queues...)
+}
+
+func (f *failingSteps) Purge(ctx context.Context, queues ...string) error {
+	if err := f.fail("purge queues"); err != nil {
+		return errors.Join(err, f.QueueService.Purge(ctx, queues[0]))
+	}
+	return f.QueueService.Purge(ctx, queues...)
+}
+
+func (f *failingSteps) StartRun(ctx context.Context, id entity.UniversalReplicationID, prev entity.ReplicationStatus, mode entity.ReplicationMode, historySize int) error {
+	if err := f.fail("start run"); err != nil {
+		return err
+	}
+	return f.Service.StartRun(ctx, id, prev, mode, historySize)
+}
+
+func (f *failingSteps) ConfirmRun(ctx context.Context, id entity.UniversalReplicationID) error {
+	if err := f.fail("confirm run"); err != nil {
+		return err
+	}
+	return f.Service.ConfirmRun(ctx, id)
+}
+
 func (f *failingSteps) DialHook(next redis.DialHook) redis.DialHook { return next }
 
 func (f *failingSteps) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
@@ -377,8 +413,8 @@ func Test_Restart_RepeatAfterFailure(t *testing.T) {
 				r.NoError(err)
 				steps := &failingSteps{QueueService: queueSvc, Service: policySvc}
 				c.AddHook(steps)
-				manager := NewManager(scheduleCredsStub{}, steps, steps,
-					store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), nil, nil, 0)
+				manager := NewManager(scheduleCredsStub{}, nil, steps, steps,
+					store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), nil, nil, 0, "")
 
 				var generation int64
 				if _, ok := id.AsBucketID(); ok {
@@ -396,7 +432,7 @@ func Test_Restart_RepeatAfterFailure(t *testing.T) {
 				getState := func() (entity.ReplicationStatus, []string) {
 					_, status, err := policySvc.GetReplicationGenerationAndStatus(ctx, id)
 					r.NoError(err)
-					history, err := policySvc.GetRestartHistory(ctx, id)
+					history, err := policySvc.GetInitHistory(ctx, id)
 					r.NoError(err)
 					return status, history[0]
 				}
@@ -411,7 +447,7 @@ func Test_Restart_RepeatAfterFailure(t *testing.T) {
 				steps.step = ""
 				r.NoError(manager.Restart(ctx, id), "repeated restart must succeed")
 				status, history = getState()
-				r.NotNil(status.RestartedAt)
+				r.NotNil(status.InitStartedAt)
 				r.Zero(status.InitObjFailed + status.InitListFailed)
 				r.Len(history, 1)
 				r.Contains(history[0], "init_obj_failed: 1, init_list_failed: 1")
@@ -422,6 +458,101 @@ func Test_Restart_RepeatAfterFailure(t *testing.T) {
 				info, err := inspector.GetQueueInfo(queue)
 				r.NoError(err)
 				r.Equal(1, info.Size)
+			})
+		}
+	}
+}
+
+func Test_ChangeMode_RepeatAfterFailure(t *testing.T) {
+	bucketID := entity.NewBucketReplicationPolicy("user", "main", "bucket", "follower", "bucket")
+	id := entity.UniversalFromBucketReplication(bucketID)
+	// the check of the storages needs S3 and does not change anything
+	restore := func(m *Manager) error {
+		prev, err := m.policySvc.CheckModeChange(t.Context(), id, entity.ModeRestore, true)
+		if err != nil {
+			return err
+		}
+		return m.startRun(t.Context(), id, prev, entity.ModeRestore)
+	}
+	restart := func(m *Manager) error { return m.Restart(t.Context(), id) }
+	endRestore := func(m *Manager) error { return m.EndRestore(t.Context(), id, true) }
+	for _, step := range []string{"interrupt run", "stop queues", "purge queues", "delete object list state", "delete bucket list state", "start run", "enqueue", "confirm run"} {
+		for _, tt := range []struct {
+			name      string
+			call      func(m *Manager) error
+			mode      entity.ReplicationMode
+			firstTask string
+		}{
+			{"restore", restore, entity.ModeRestore, tasks.TypeRestoreBucket},
+			{"restart of a restore", restart, entity.ModeRestore, tasks.TypeRestoreBucket},
+			{"end of a restore", endRestore, entity.ModeBackup, tasks.TypeBucketCreate},
+		} {
+			t.Run(step+"/"+tt.name, func(t *testing.T) {
+				r := require.New(t)
+				ctx := t.Context()
+				c := testutil.SetupRedis(t)
+				inspector := asynq.NewInspectorFromRedisClient(c)
+				defer inspector.Close()
+				client := asynq.NewClientFromRedisClient(c)
+				defer client.Close()
+				queueSvc := tasks.NewQueueService(client, inspector)
+				policySvc, err := policy.NewService(ctx, c, queueSvc, "main", false, []string{"user"})
+				r.NoError(err)
+				steps := &failingSteps{QueueService: queueSvc, Service: policySvc}
+				c.AddHook(steps)
+				manager := NewManager(scheduleCredsStub{}, nil, steps, steps,
+					store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), store.NewReplicationStatusLocker(c, time.Second), nil, 0, "")
+
+				_, err = policySvc.AddBucketReplicationPolicy(ctx, bucketID, entity.ReplicationOptions{Mode: entity.ModeBackup})
+				r.NoError(err)
+				if tt.name != "restore" {
+					r.NoError(restore(manager))
+				}
+				oldEvent := &tasks.ObjectSyncPayload{Object: dom.Object{Bucket: "bucket", Name: "obj"}}
+				oldEvent.SetReplicationID(id, 1)
+				r.NoError(queueSvc.EnqueueTask(ctx, oldEvent))
+				r.NoError(policySvc.IncrementReplicationFailed(ctx, id, tasks.QueueEventsPrefix))
+				before, err := policySvc.GetReplicationPolicyInfoExtended(ctx, id)
+				r.NoError(err)
+
+				steps.step = step
+				err = tt.call(manager)
+				r.ErrorIs(err, errStepFailed)
+				steps.step = ""
+				after, err := policySvc.GetReplicationPolicyInfoExtended(ctx, id)
+				r.NoError(err)
+				r.False(after.IsPaused, "a paused replication would reject the repeated call")
+				if step != "interrupt run" {
+					r.EqualValues(1, after.InitListFailed, "a run without its tasks must not look complete")
+				}
+				if after.Mode == entity.ModeRestore {
+					r.ErrorIs(manager.EndRestore(ctx, id, false), dom.ErrInvalidArg, "an interrupted restore must not end without force")
+				}
+				r.NoError(policySvc.IncrementReplicationFailed(ctx, id, tasks.QueueMigrateCopyObjectPrefix))
+				if step == "enqueue" || step == "confirm run" {
+					r.Equal(tt.mode, after.Mode)
+					r.NoError(restart(manager), "restart must create the missing first task")
+				} else {
+					after.InitListFailed = before.InitListFailed
+					r.Equal(before.ReplicationStatus, after.ReplicationStatus, "a failed call must not change other fields of the status")
+					r.NoError(tt.call(manager), "repeated call must succeed")
+				}
+
+				generation, status, err := policySvc.GetReplicationGenerationAndStatus(ctx, id)
+				r.NoError(err)
+				r.Equal(tt.mode, status.Mode)
+				r.Zero(status.InitObjFailed + status.InitListFailed + status.EventsFailed)
+				var left []*asynq.TaskInfo
+				for _, queue := range tasks.AllReplicationQueues(id) {
+					pending, err := inspector.ListPendingTasks(queue)
+					if !errors.Is(err, asynq.ErrQueueNotFound) {
+						r.NoError(err)
+					}
+					left = append(left, pending...)
+				}
+				r.Len(left, 1, "only the first task")
+				r.Equal(tt.firstTask, left[0].Type)
+				r.Contains(string(left[0].Payload), fmt.Sprintf(`"Generation":%d`, generation))
 			})
 		}
 	}

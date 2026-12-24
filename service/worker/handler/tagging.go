@@ -22,11 +22,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/hibiken/asynq"
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/rs/zerolog"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
@@ -35,6 +37,7 @@ import (
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/s3client"
 	"github.com/clyso/chorus/pkg/tasks"
+	"github.com/clyso/chorus/service/worker/copy"
 )
 
 func (s *svc) HandleBucketTags(ctx context.Context, t *asynq.Task) error {
@@ -47,6 +50,9 @@ func (s *svc) HandleBucketTags(ctx context.Context, t *asynq.Task) error {
 		return nil
 	}
 	ctx = log.WithBucket(ctx, p.Bucket)
+	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
+		return s.backupBucketEvent(ctx, p.ID, p.Bucket, s3.GetBucketTagging, s3.PutBucketTagging, (*bucketBackup).saveTags)
+	}
 	logger := zerolog.Ctx(ctx)
 	// acquire rate limits for source and destination storage before proceeding
 	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3.GetBucketTagging); err != nil {
@@ -88,13 +94,23 @@ func (s *svc) HandleObjectTags(ctx context.Context, t *asynq.Task) error {
 	}
 	ctx = log.WithBucket(ctx, p.Object.Bucket)
 	ctx = log.WithObjName(ctx, p.Object.Name)
+	ctx = log.WithUser(ctx, p.ID.User())
+	if s.skipBackupPrefix(ctx, p.Object.Name) {
+		return nil
+	}
 	logger := zerolog.Ctx(ctx)
 	// acquire rate limits for source and destination storage before proceeding
-	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3.GetObjectTagging); err != nil {
+	fromMethods, toMethods := []s3.Method{s3.GetObjectTagging}, []s3.Method{s3.GetObjectTagging, s3.PutObjectTagging}
+	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
+		// the object is copied again if its tags are saved as metadata
+		fromMethods = append(fromMethods, s3.HeadObject, s3.GetObject)
+		toMethods = append(toMethods, s3.HeadObject, s3.PutObject)
+	}
+	if err := s.rateLimit(ctx, p.ID.FromStorage(), fromMethods...); err != nil {
 		logger.Debug().Err(err).Str(log.Storage, p.ID.FromStorage()).Msg("rate limit error")
 		return err
 	}
-	if err := s.rateLimit(ctx, p.ID.ToStorage(), s3.GetObjectTagging, s3.PutObjectTagging); err != nil {
+	if err := s.rateLimit(ctx, p.ID.ToStorage(), toMethods...); err != nil {
 		logger.Debug().Err(err).Str(log.Storage, p.ID.ToStorage()).Msg("rate limit error")
 		return err
 	}
@@ -112,11 +128,9 @@ func (s *svc) HandleObjectTags(ctx context.Context, t *asynq.Task) error {
 	}
 	defer lock.Release(ctx)
 
-	err = s.syncObjectTagging(ctx, fromClient, toClient, p.ID, p.Object)
-	if err != nil {
-		return err
-	}
-	return nil
+	return lock.Do(ctx, time.Second*2, func() error {
+		return s.syncObjectTagging(ctx, fromClient, toClient, p.ID, p.Object)
+	})
 }
 
 func (s *svc) syncBucketTagging(ctx context.Context, fromClient, toClient s3client.Client, replID entity.UniversalReplicationID, bucket string) error {
@@ -191,6 +205,21 @@ func (s *svc) syncObjectTagging(ctx context.Context, fromClient, toClient s3clie
 		zerolog.Ctx(ctx).Info().Msg("skip object Tagging sync: already synced")
 		return nil
 	}
+	destination := meta.Destination{Storage: replID.ToStorage(), Bucket: toBucket}
+	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
+		from := copy.NewVersionedFile(replID.FromStorage(), fromBucket, object.Name, object.Version)
+		to := copy.NewVersionedFile(replID.ToStorage(), toBucket, object.Name, object.Version)
+		isSaved, err := s.copySvc.BackupTags(ctx, replID, from, to)
+		if err != nil {
+			return fmt.Errorf("unable to back up object tags: %w", err)
+		}
+		if isSaved {
+			if fromVer == 0 {
+				return nil
+			}
+			return s.versionSvc.UpdateTagsIfGreater(ctx, replID, object, destination, fromVer)
+		}
+	}
 
 	fromTags, err := fromClient.S3().GetObjectTagging(ctx, fromBucket, object.Name, mclient.GetObjectTaggingOptions{VersionID: object.Version})
 
@@ -226,9 +255,7 @@ func (s *svc) syncObjectTagging(ctx context.Context, fromClient, toClient s3clie
 		return nil
 	}
 	if fromVer != 0 {
-		destination := meta.Destination{Storage: replID.ToStorage(), Bucket: toBucket}
 		return s.versionSvc.UpdateTagsIfGreater(ctx, replID, object, destination, fromVer)
-
 	}
 	return nil
 }

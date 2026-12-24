@@ -17,6 +17,7 @@ package entity
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/clyso/chorus/pkg/dom"
@@ -57,6 +58,8 @@ type ReplicationOptions struct {
 	Schedule    *string
 	AgentURL    string
 	EventSource dom.EventSource
+	// Set on creation only: ModeMigration or ModeBackup.
+	Mode ReplicationMode
 }
 
 func (p UserReplicationPolicy) LookupID() string {
@@ -103,11 +106,39 @@ func NewBucketRoutingPolicyID(user string, bucket string) BucketRoutingPolicyID 
 	}
 }
 
+// ReplicationMode is stored in Redis as a number, so the values must not change.
+type ReplicationMode uint8
+
+const (
+	// ModeMigration is also the mode of a status without the field.
+	ModeMigration ReplicationMode = 0
+	ModeBackup    ReplicationMode = 1
+	// ModeRestore is the mode of a backup whose initial replication copies from destination to source.
+	ModeRestore ReplicationMode = 2
+)
+
+func (m ReplicationMode) String() string {
+	switch m {
+	case ModeBackup:
+		return "backup"
+	case ModeRestore:
+		return "restore"
+	default:
+		return "migration"
+	}
+}
+
+// MarshalBinary is used by the Redis client, which does not write custom number types.
+func (m ReplicationMode) MarshalBinary() ([]byte, error) {
+	return strconv.AppendUint(nil, uint64(m), 10), nil
+}
+
 type ReplicationStatus struct {
 	CreatedAt time.Time `redis:"created_at"`
 
-	ArchivedAt  *time.Time `redis:"archived_at,omitempty"`
-	RestartedAt *time.Time `redis:"restarted_at,omitempty"`
+	ArchivedAt *time.Time `redis:"archived_at,omitempty"`
+	// Nil or before CreatedAt in the first run of the initial replication, see RunStartedAt.
+	InitStartedAt *time.Time `redis:"init_started_at,omitempty"`
 	// When the initial replication was found done, which can be later than it was done.
 	InitDoneAt *time.Time `redis:"init_done_at,omitempty"`
 
@@ -128,6 +159,8 @@ type ReplicationStatus struct {
 	DisableProxy bool   `redis:"disable_proxy,omitempty"`
 
 	IsArchived bool `redis:"archived"`
+	// A migration never changes its mode, a backup only changes between ModeBackup and ModeRestore.
+	Mode ReplicationMode `redis:"mode"`
 
 	// Tasks dropped after their last failed attempt, per replication queue.
 	InitListFailed int64 `redis:"init_list_failed"`
@@ -147,14 +180,20 @@ func StatusFromOptions(opts ReplicationOptions) ReplicationStatus {
 		Policy:            opts.Policy,
 		PreserveACLGrants: opts.PreserveACLGrants,
 		Schedule:          opts.Schedule,
+		Mode:              opts.Mode,
 	}
 }
 
-func (r *ReplicationStatus) InitStartedAt() time.Time {
-	if r.RestartedAt != nil && r.RestartedAt.After(r.CreatedAt) {
-		return *r.RestartedAt
+func (r *ReplicationStatus) RunStartedAt() time.Time {
+	if r.InitStartedAt != nil && r.InitStartedAt.After(r.CreatedAt) {
+		return *r.InitStartedAt
 	}
 	return r.CreatedAt
+}
+
+// IsBackup is also true while the backup is in restore mode.
+func (r *ReplicationStatus) IsBackup() bool {
+	return r.Mode != ModeMigration
 }
 
 type ReplicationStatusExtended struct {
@@ -162,7 +201,7 @@ type ReplicationStatusExtended struct {
 
 	Switch *ReplicationSwitchInfo `redis:"-"`
 
-	// True if at least one of the queues is paused.
+	// True if at least one of the queues is paused by a user.
 	IsPaused bool
 	// Aggregated stats for initial migration list buckets/object tasks.
 	InitMigrationListing QueueStats
@@ -178,14 +217,14 @@ func (r *ReplicationStatusExtended) InitDone() bool {
 }
 
 func (r *ReplicationStatusExtended) IsTimeToRestart() (bool, error) {
-	if r.Schedule == nil || r.IsArchived || r.IsPaused {
+	if r.Schedule == nil || r.IsArchived || r.IsPaused || r.Mode == ModeRestore {
 		return false, nil
 	}
 	if r.InitMigrationListing.Unprocessed != 0 {
 		// restart drops the listing progress: a listing longer than the cron interval would never finish
 		return false, nil
 	}
-	return isCronTickPassed(*r.Schedule, r.InitStartedAt())
+	return isCronTickPassed(*r.Schedule, r.RunStartedAt())
 }
 
 func (r *ReplicationStatusExtended) Latency() time.Duration {

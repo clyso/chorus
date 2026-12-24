@@ -32,12 +32,41 @@ service Policy {
   rpc PauseReplication(ReplicationID) returns (google.protobuf.Empty);
   // Resumes given replication
   rpc ResumeReplication(ReplicationID) returns (google.protobuf.Empty);
+  // Copies a backup back to its source: buckets, all object versions and saved
+  // bucket settings. The replication changes to MODE_RESTORE and stays in it
+  // until EndRestore is called. Until then, changes of the source are not backed
+  // up and the schedule has no effect.
+  // - Source objects are overwritten if they differ from the backup, and kept if
+  // the backup does not have them. If the version history of an object differs,
+  // all its source versions are replaced.
+  // - Version IDs and owners are restored only on Ceph RGW with a system user.
+  // - To run a restore with failures again, call RestartReplication.
+  // Errors:
+  //   - NOT_FOUND: the replication does not exist.
+  //   - INVALID_ARGUMENT: the replication cannot be restored, see the message.
+  //   E.g. it is not a backup, it is paused, or it has unfinished tasks and
+  //   force is not set.
+  //   - INTERNAL: check the mode. In MODE_RESTORE, call RestartReplication. In
+  //   MODE_BACKUP, repeat the call, or call RestartReplication to continue the
+  //   backup.
+  rpc RestoreReplication(RestoreReplicationRequest)
+      returns (google.protobuf.Empty);
+  // Ends a restore: the replication goes back to MODE_BACKUP and copies the
+  // source to the destination again. Check the restored data before.
+  // Errors:
+  //   - NOT_FOUND: the replication does not exist.
+  //   - INVALID_ARGUMENT: the replication is not in MODE_RESTORE, it is paused,
+  //   or the restore is not finished or has failures and force is not set.
+  //   - INTERNAL: check the mode. In MODE_BACKUP, call RestartReplication. In
+  //   MODE_RESTORE, repeat the call with force.
+  rpc EndRestore(EndRestoreRequest) returns (google.protobuf.Empty);
   // Restarts initial replication of given replication: copies source objects
   // that are missing on the destination or differ in ETag or size. Use it when
   // destination objects are missing or different, e.g. after fixing the cause
   // of init_obj_failed or init_list_failed. Does not delete destination
-  // objects deleted from the source. A user-level replication also replicates
-  // buckets created on the source without the Chorus proxy.
+  // objects deleted from the source. In MODE_RESTORE the restore runs again. A
+  // user-level replication also replicates buckets created on the source
+  // without the Chorus proxy.
   // If the call fails, call it again.
   // Errors:
   //   - NOT_FOUND: the replication does not exist.
@@ -73,6 +102,7 @@ service Policy {
   //   - replication must be proxy-based (agent replication is not supported)
   //   - for bucket-level replication, from/to bucket names must be the same
   //   - replication must not have a schedule (see ReplicationOpts)
+  //   - replication must be in MODE_MIGRATION
   //   - no existing switch must exist for given replication. Zero downtime
   //   switch cannot be updated. Use DeleteBucketSwitch in this case.
   rpc SwitchWithZeroDowntime(SwitchZeroDowntimeRequest)
@@ -94,6 +124,7 @@ service Policy {
   //   - replication must be proxy-based (agent replication is not supported)
   //   - for bucket-level replication, from/to bucket names must be the same
   //   - replication must not have a schedule (see ReplicationOpts)
+  //   - replication must be in MODE_MIGRATION
   //   - switch is not started. Use DeleteBucketSwitch in this case.
   rpc SwitchWithDowntime(SwitchDowntimeRequest) returns (google.protobuf.Empty);
 
@@ -159,6 +190,23 @@ message ReplicationID {
   optional string to_bucket = 5;
 }
 
+message RestoreReplicationRequest {
+  // REQUIRED: replication to restore. Its source is the target of the restore.
+  ReplicationID id = 1;
+  // OPTIONAL: if true, unfinished tasks of the replication are deleted. The
+  // next backup run finds these changes again if the source still has them.
+  bool force = 2;
+}
+
+message EndRestoreRequest {
+  // REQUIRED: replication in MODE_RESTORE.
+  ReplicationID id = 1;
+  // OPTIONAL: if true, a restore that is not finished is canceled and its
+  // unfinished tasks are deleted, and failures are accepted. Object versions
+  // that were not restored can be permanently deleted from the backup.
+  bool force = 2;
+}
+
 // Configures new user-level or bucket-level replication.
 message AddReplicationRequest {
   // REQUIRED: Specifies replication source and destination.
@@ -167,6 +215,9 @@ message AddReplicationRequest {
   ReplicationOpts opts = 2;
   // Determines how ongoing data change events are captured.
   EventSource event_source = 3;
+  // OPTIONAL: MODE_MIGRATION or MODE_BACKUP. A migration cannot be changed to a
+  // backup later, or a backup to a migration.
+  ReplicationMode mode = 4;
 }
 
 message UpdateReplicationOptionsRequest {
@@ -195,6 +246,7 @@ message ReplicationOpts {
 
   // The options below choose what is copied besides object data. An option
   // that is not set uses the worker's default from its `features` config.
+  // Bucket CORS has no option, it is always copied.
 
   // OPTIONAL: if true, bucket versioning is copied to the destination
   // bucket, and if the source bucket has versioning enabled, all object
@@ -260,8 +312,8 @@ message ListReplicationsRequest {
   bool hide_bucket_replications = 2;
   // if true, replications will be listed without switch info.
   bool hide_switch_info = 3;
-  // if true, replications will be listed without restart history.
-  bool hide_restart_history = 5;
+  // if true, replications will be listed without init history.
+  bool hide_init_history = 5;
 
   // OPTIONAL: filter to apply to replications list.
   Filter filter = 4;
@@ -292,6 +344,27 @@ message ListReplicationsRequest {
 
 message ListReplicationsResponse { repeated Replication replications = 1; }
 
+enum ReplicationMode {
+  // Default. Copies source to destination, to move there. Only a migration can
+  // have a switch.
+  MODE_MIGRATION = 0;
+  // Copies source to destination, to be able to copy it back. Only a backup can
+  // be restored, see RestoreReplication. Events and a restart schedule work as
+  // in MODE_MIGRATION. Both storages must be S3.
+  // - Lifecycle, policy, owner and ACL of a source bucket are not applied to
+  // the destination bucket, but saved in it, in a settings object under the
+  // `worker.backupPrefix` of the worker config. The same goes for tags, CORS
+  // and versioning if the destination storage rejects them. The replication
+  // options still choose what is saved.
+  // - Source objects under that prefix are not copied.
+  // - A bucket-level backup can be created without the source bucket if the
+  // destination bucket exists.
+  MODE_BACKUP = 1;
+  // Copies a backup from destination back to source. Set by RestoreReplication,
+  // not allowed in AddReplicationRequest.
+  MODE_RESTORE = 2;
+}
+
 // Represents specification and status of user-level or bucket-level
 // replication.
 message Replication {
@@ -307,7 +380,8 @@ message Replication {
   bool is_paused = 4;
   // true if initial replication phase is done.
   // Initial phase copies all data existing in source at the moment of
-  // replication creation or of the last RestartReplication call.
+  // replication creation or of the last RestartReplication call. In
+  // MODE_RESTORE, it is the restore of all data existing in the backup.
   // Can be true while init_obj_failed or init_list_failed is not 0.
   bool is_init_done = 5;
 
@@ -351,27 +425,32 @@ message Replication {
   bool disable_proxy = 17;
 
   // Number of objects initial replication could not copy. Errors are in the
-  // worker logs. Reset to 0 by RestartReplication.
+  // worker logs. Reset to 0 when a new run starts.
   int64 init_obj_failed = 18;
   // Number of buckets initial replication could not create and object
-  // listings it could not complete. Objects in them are not copied. Errors are
-  // in the worker logs. Reset to 0 by RestartReplication.
+  // listings it could not complete. Objects in them are not copied. In
+  // MODE_RESTORE, also buckets whose settings could not be restored. Errors are
+  // in the worker logs. Reset to 0 when a new run starts.
   int64 init_list_failed = 19;
   // Number of source data change events that could not be synced to
-  // destination. Errors are in the worker logs. Not reset by
+  // destination. Errors are in the worker logs. Reset to 0
+  // when a restore is started, restarted or ended. Not reset by other calls of
   // RestartReplication.
   int64 events_failed = 20;
-  // Time of the last restart, by a RestartReplication call or by schedule.
-  optional google.protobuf.Timestamp restarted_at = 21;
+  // Time when the current run of initial replication was started: by creation,
+  // restart or schedule, by RestoreReplication or by EndRestore.
+  google.protobuf.Timestamp init_started_at = 21;
   // Time when initial replication was found done. It is checked periodically,
   // so it can be set some time after is_init_done becomes true. Not set until
-  // then, and removed by a restart.
+  // then, and removed when a new run starts.
   optional google.protobuf.Timestamp init_done_at = 22;
-  // Past restarts, the oldest first. Each entry describes the initial
-  // replication that the restart replaced: when it started and was done (empty
-  // if it was not), and its init_obj_failed and init_list_failed. The number of
-  // entries is limited by the chorus worker config.
-  repeated string restart_history = 23;
+  // Past runs of initial replication, the oldest first. Each entry has the mode
+  // of the run, when it started and was done (empty if it was not), and its
+  // init_obj_failed and init_list_failed. The number of entries is limited by
+  // the chorus worker config.
+  repeated string init_history = 23;
+  // Changed only by RestoreReplication and EndRestore.
+  ReplicationMode mode = 24;
 }
 
 // Request list of bucket available for replication for given user and from/to

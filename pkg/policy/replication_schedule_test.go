@@ -50,9 +50,9 @@ func restartTestReplication(ctx context.Context, svc *policySvc, id entity.Unive
 	return svc.MarkRestarted(ctx, id, prev, historySize)
 }
 
-func testRestartHistory(t *testing.T, svc *policySvc, id entity.UniversalReplicationID) []string {
+func testInitHistory(t *testing.T, svc *policySvc, id entity.UniversalReplicationID) []string {
 	t.Helper()
-	res, err := svc.GetRestartHistory(t.Context(), id)
+	res, err := svc.GetInitHistory(t.Context(), id)
 	require.NoError(t, err)
 	require.Len(t, res, 1)
 	return res[0]
@@ -79,14 +79,14 @@ func Test_MarkRestarted_KeepsNewFailures(t *testing.T) {
 			r.NoError(err)
 			r.EqualValues(1, info.InitObjFailed, "failure of the new listing is kept")
 			r.EqualValues(1, info.InitListFailed, "failure of the new listing is kept")
-			history := testRestartHistory(t, svc, id)
+			history := testInitHistory(t, svc, id)
 			r.Len(history, 1)
 			r.Contains(history[0], "init_obj_failed: 1, init_list_failed: 2")
 		})
 	}
 }
 
-func Test_RestartHistory(t *testing.T) {
+func Test_InitHistory(t *testing.T) {
 	for name, id := range map[string]entity.UniversalReplicationID{"user": testUserReplID, "bucket": testBucketReplID} {
 		t.Run(name, func(t *testing.T) {
 			r := require.New(t)
@@ -102,17 +102,17 @@ func Test_RestartHistory(t *testing.T) {
 				info, err := svc.GetReplicationPolicyInfoExtended(ctx, id)
 				r.NoError(err)
 				r.Nil(info.InitDoneAt, "restart removes init_done_at")
-				return testRestartHistory(t, svc, id)
+				return testInitHistory(t, svc, id)
 			}
 			entry := func(startedAt time.Time, initDoneAt string, objFailed, listFailed int) string {
-				return fmt.Sprintf("started_at: %s, init_done_at: %s, init_obj_failed: %d, init_list_failed: %d", startedAt.Format(time.RFC3339), initDoneAt, objFailed, listFailed)
+				return fmt.Sprintf("mode: migration, started_at: %s, init_done_at: %s, init_obj_failed: %d, init_list_failed: %d", startedAt.Format(time.RFC3339), initDoneAt, objFailed, listFailed)
 			}
 
 			setTestTime(t, at(0))
 			addTestReplication(t, svc, id, entity.ReplicationOptions{})
 			info, err := svc.GetReplicationPolicyInfoExtended(ctx, id)
 			r.NoError(err)
-			r.Empty(testRestartHistory(t, svc, id))
+			r.Empty(testInitHistory(t, svc, id))
 			r.Nil(info.InitDoneAt)
 
 			setTestTime(t, at(1))
@@ -138,10 +138,10 @@ func Test_RestartHistory(t *testing.T) {
 			tx := svc.bucketReplicationStatusStore.TxExecutor()
 			svc.archieveReplicationStatusInTx(ctx, tx, id)
 			r.NoError(tx.Exec(ctx))
-			r.Equal(want[2:], testRestartHistory(t, svc, id), "archive keeps history")
+			r.Equal(want[2:], testInitHistory(t, svc, id), "archive keeps history")
 
 			deleteTestReplication(t, svc, id)
-			keys, err := c.Keys(ctx, "p:repl_restart_*").Result()
+			keys, err := c.Keys(ctx, "p:repl_init_*").Result()
 			r.NoError(err)
 			r.Empty(keys, "delete removes history")
 		})
@@ -171,15 +171,15 @@ func Test_ContinueReplicationDropsResultsOfArchivedReplication(t *testing.T) {
 			r.NoError(err)
 			r.True(info.IsArchived)
 			r.NotNil(info.InitDoneAt)
-			r.Len(testRestartHistory(t, svc, id), 1)
+			r.Len(testInitHistory(t, svc, id), 1)
 
 			switchReplication(id.Swap())
 			info, err = svc.GetReplicationPolicyInfoExtended(ctx, id)
 			r.NoError(err)
 			r.False(info.IsArchived, "replication is created again")
 			r.Nil(info.InitDoneAt)
-			r.Equal(info.CreatedAt, info.InitStartedAt(), "restart of the archived replication does not count")
-			r.Empty(testRestartHistory(t, svc, id))
+			r.Equal(info.CreatedAt, info.RunStartedAt(), "restart of the archived replication does not count")
+			r.Empty(testInitHistory(t, svc, id))
 		})
 	}
 }
@@ -200,13 +200,13 @@ func Test_RepeatedDowntimeSwitchDoneKeepsReverseReplication(t *testing.T) {
 			r.NoError(restartTestReplication(ctx, svc, reverse, 0))
 			before, err := svc.GetReplicationPolicyInfoExtended(ctx, reverse)
 			r.NoError(err)
-			r.NotNil(before.RestartedAt)
+			r.NotNil(before.InitStartedAt)
 
 			r.NoError(svc.UpdateDowntimeSwitchStatus(ctx, id, entity.StatusDone, "test"))
 			after, err := svc.GetReplicationPolicyInfoExtended(ctx, reverse)
 			r.NoError(err)
-			r.NotNil(after.RestartedAt)
-			r.True(before.RestartedAt.Equal(*after.RestartedAt))
+			r.NotNil(after.InitStartedAt)
+			r.True(before.InitStartedAt.Equal(*after.InitStartedAt))
 		})
 	}
 }
@@ -276,7 +276,7 @@ func Test_ListReplicationIDs(t *testing.T) {
 	r.ElementsMatch(want, ids)
 }
 
-func Test_GetRestartHistory(t *testing.T) {
+func Test_GetInitHistory(t *testing.T) {
 	r := require.New(t)
 	svc := newTestService(t, testutil.SetupRedis(t), newTestQueues(), "main", false)
 	other := entity.UniversalFromBucketReplication(entity.NewBucketReplicationPolicy("other", "main", "b1", "follower", "b1"))
@@ -286,14 +286,44 @@ func Test_GetRestartHistory(t *testing.T) {
 			r.NoError(restartTestReplication(t.Context(), svc, id, 0))
 		}
 	}
-	res, err := svc.GetRestartHistory(t.Context(), other, testBucketReplID, testUserReplID)
+	res, err := svc.GetInitHistory(t.Context(), other, testBucketReplID, testUserReplID)
 	r.NoError(err)
 	r.Len(res, 3)
 	r.Len(res[0], 2)
 	r.Empty(res[1], "missing replication has no history")
 	r.Len(res[2], 1)
 
-	res, err = svc.GetRestartHistory(t.Context())
+	res, err = svc.GetInitHistory(t.Context())
 	r.NoError(err)
 	r.Empty(res)
+}
+
+func Test_CheckModeChange_Restore(t *testing.T) {
+	for name, id := range map[string]entity.UniversalReplicationID{"user": testUserReplID, "bucket": testBucketReplID} {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			ctx := t.Context()
+			c := testutil.SetupRedis(t)
+			svc := newTestService(t, c, newTestQueues(), "main", false)
+			addTestReplication(t, svc, id, entity.ReplicationOptions{})
+			_, err := svc.CheckModeChange(ctx, id, entity.ModeRestore, true)
+			r.ErrorIs(err, dom.ErrInvalidArg)
+			r.ErrorContains(err, "not a backup")
+
+			other := entity.UniversalFromUserReplication(entity.UserReplicationPolicy{User: id.User(), FromStorage: id.FromStorage(), ToStorage: "backup-1"})
+			another := entity.UniversalFromUserReplication(entity.UserReplicationPolicy{User: id.User(), FromStorage: id.FromStorage(), ToStorage: "backup-2"})
+			if bucketID, ok := id.AsBucketID(); ok {
+				bucketID.ToStorage = "backup-1"
+				other = entity.UniversalFromBucketReplication(bucketID)
+				bucketID.ToStorage = "backup-2"
+				another = entity.UniversalFromBucketReplication(bucketID)
+			}
+			addTestReplication(t, svc, other, entity.ReplicationOptions{Mode: entity.ModeBackup})
+			addTestReplication(t, svc, another, entity.ReplicationOptions{Mode: entity.ModeBackup})
+			r.NoError(svc.StartRun(ctx, other, entity.ReplicationStatus{}, entity.ModeRestore, 0))
+			_, err = svc.CheckModeChange(ctx, another, entity.ModeRestore, true)
+			r.ErrorIs(err, dom.ErrInvalidArg)
+			r.ErrorContains(err, "being restored by replication")
+		})
+	}
 }

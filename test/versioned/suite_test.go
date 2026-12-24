@@ -31,6 +31,7 @@ import (
 	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/users"
 	"github.com/minio/madmin-go/v4"
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/cors"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -347,6 +348,12 @@ func (s *migrationSuite) migrate(source, destination s3.Storage, fromBucket, toB
 		fillHistories(t, from, fromBucket)
 	}
 
+	bucketCORS := []cors.Rule{{AllowedMethod: []string{"GET"}, AllowedOrigin: []string{"https://example.com"}, MaxAgeSeconds: 600}}
+	hasCORS := source.Provider == s3.ProviderCeph
+	if hasCORS {
+		r.NoError(from.SetBucketCors(ctx, fromBucket, cors.NewConfig(bucketCORS)))
+	}
+
 	t.Log("Starting the Worker and waiting for initial bucket replication")
 	client := s.startWorker(source, destination)
 	id := &pb.ReplicationID{
@@ -373,4 +380,10 @@ func (s *migrationSuite) migrate(source, destination s3.Storage, fromBucket, toB
 
 	t.Log("Comparing every version, its original ID, and the order of delete markers")
 	expectSameHistories(t, tree, from, fromBucket, to, toBucket, preserveIDs)
+	if hasCORS {
+		copied, err := to.GetBucketCors(ctx, toBucket)
+		r.NoError(err)
+		r.NotNil(copied)
+		r.Equal(bucketCORS, copied.CORSRules)
+	}
 }

@@ -32,7 +32,7 @@ Replication status stores historical information about replication jobs.
 - Status cannot be changed directly - it is updated by replication workers during replication process.
 - Replication options stored in the status are the exception: workers apply them to replication tasks,
   and the API can change them. The schedule option is applied by the replication schedule task,
-  which compares it with created_at and restarted_at.
+  which compares it with created_at and init_started_at.
 - Status is deleted together with its replication policy. A switch archives the status of the replication it replaces
   instead of deleting it.
 
@@ -56,21 +56,23 @@ Value: { "<user>:<from_storage>:<to_storage>:<from_bucket>:<to_bucket>", ... }
 Key: p:repl_status_bucket:<user>:<from_storage>:<to_storage>:<from_bucket>:<to_bucket>
 Value: { key: value, ... }
 
-Fields used by replication restart:
+Fields used by restart and restore. A run is one pass of the initial replication:
+- mode: 0 - migration, also if not set; 1 - backup; 2 - restore: runs of a backup copy from destination to source.
+  Only a backup can change its mode, between 1 and 2.
 - schedule: cron expression of scheduled restarts. Not set if there is no schedule.
-- restarted_at: time of the last restart. Not set if there was none.
+- init_started_at: start time of the current run. Not set or before created_at if it is the first one, which starts at created_at.
 - init_done_at: time when the init list and copy queues were found drained. Set by the replication schedule task,
-  removed by restart. Set it only under the replication lock: during a restart the queues look drained
+  removed when a new run starts. Set it only under the replication lock: during a restart the queues look drained
   before the first task is enqueued.
 
-5. Restart history stored in Redis Lists, the oldest restart first. An entry describes the initial replication
-that the restart replaced. The list is bounded by worker config, deleted together with the status and kept on archive.
-a) User replication restart history:
-Key: p:repl_restart_user_history:<user>:<from_storage>:<to_storage>
-Value: [ "started_at: <time>, init_done_at: <time or empty>, init_obj_failed: <n>, init_list_failed: <n>", ... ]
+5. Past runs stored in Redis Lists, the oldest first. The list is bounded by worker config, deleted together with
+the status and kept on archive.
+a) User replication init history:
+Key: p:repl_init_user_history:<user>:<from_storage>:<to_storage>
+Value: [ "mode: <migration, backup or restore>, started_at: <time>, init_done_at: <time or empty>, init_obj_failed: <n>, init_list_failed: <n>", ... ]
 
-b) Bucket replication restart history:
-Key: p:repl_restart_bucket_history:<user>:<from_storage>:<to_storage>:<from_bucket>:<to_bucket>
+b) Bucket replication init history:
+Key: p:repl_init_bucket_history:<user>:<from_storage>:<to_storage>:<from_bucket>:<to_bucket>
 Value: same as for user replication
 
 */
@@ -84,10 +86,10 @@ type BucketReplicationStatusStore struct {
 	// Key: p:repl_status_bucket:<user>:<from_storage>:<to_storage>:<from_bucket>:<to_bucket>
 	// Value: hash of entity.ReplicationStatus fields
 	status *RedisIDKeyHash[entity.BucketReplicationPolicy, entity.ReplicationStatus]
-	// List with bucket replication restarts
-	// Key: p:repl_restart_bucket_history:<user>:<from_storage>:<to_storage>:<from_bucket>:<to_bucket>
-	// Value: [ "started_at: ..., init_done_at: ...", ... ]
-	restartHistory *RedisIDKeyList[entity.BucketReplicationPolicy, string]
+	// List with bucket replication init runs
+	// Key: p:repl_init_bucket_history:<user>:<from_storage>:<to_storage>:<from_bucket>:<to_bucket>
+	// Value: [ "mode: ..., started_at: ..., init_done_at: ...", ... ]
+	initHistory *RedisIDKeyList[entity.BucketReplicationPolicy, string]
 }
 
 func NewBucketReplicationStatusStore(client redis.Cmdable) *BucketReplicationStatusStore {
@@ -99,8 +101,8 @@ func NewBucketReplicationStatusStore(client redis.Cmdable) *BucketReplicationSta
 		status: NewRedisIDKeyHash[entity.BucketReplicationPolicy, entity.ReplicationStatus](
 			client, "p:repl_status_bucket",
 			BucketReplicationPolicyToTokensConverter, TokensToBucketReplicationPolicyConverter),
-		restartHistory: NewRedisIDKeyList[entity.BucketReplicationPolicy, string](
-			client, "p:repl_restart_bucket_history",
+		initHistory: NewRedisIDKeyList[entity.BucketReplicationPolicy, string](
+			client, "p:repl_init_bucket_history",
 			BucketReplicationPolicyToTokensConverter, TokensToBucketReplicationPolicyConverter,
 			StringValueConverter, StringValueConverter),
 	}
@@ -151,12 +153,12 @@ func (r *BucketReplicationStatusStore) List(ctx context.Context, user string) (m
 	return result, nil
 }
 
-// AddOp removes init_done_at and the restart history of an archived replication with the same ID.
+// AddOp removes init_done_at and the init history of an archived replication with the same ID.
 func (r *BucketReplicationStatusStore) AddOp(ctx context.Context, id entity.BucketReplicationPolicy, status entity.ReplicationStatus) OperationStatus {
 	status.CreatedAt = entity.TimeNow()
 	res := map[string]OperationStatus{}
 	res["remove archived init_done_at"] = r.status.DelFieldOp(ctx, id, "init_done_at").Status()
-	res["remove archived restart history"] = r.restartHistory.DropOp(ctx, id).Status()
+	res["remove archived init history"] = r.initHistory.DropOp(ctx, id).Status()
 	res["add index"] = r.index.AddOp(ctx, id.User, id).Status()
 	res["add info"] = r.status.SetOp(ctx, id, status)
 	return JoinRedisOperationStatusWithMessages("add bucket replication status", res)
@@ -167,15 +169,15 @@ func (r *BucketReplicationStatusStore) UpdateOptionsOp(ctx context.Context, id e
 	return updateOptionsOp(ctx, r.status, id, status)
 }
 
-// IncrementFieldOp adds 1 to a counter field of the status. Returns dom.ErrNotFound if the status does not exist.
-func (r *BucketReplicationStatusStore) IncrementFieldOp(ctx context.Context, id entity.BucketReplicationPolicy, field string) OperationResult[int64] {
-	return r.status.IncrementFieldIfExistsOp(ctx, id, field)
+// IncrementFieldOp returns dom.ErrNotFound if the status does not exist.
+func (r *BucketReplicationStatusStore) IncrementFieldOp(ctx context.Context, id entity.BucketReplicationPolicy, field string, value int64) OperationResult[int64] {
+	return r.status.IncrementFieldByNIfExistsOp(ctx, id, field, value)
 }
 
-// MarkRestartedOp subtracts only the failures in prev: ones counted after prev was read are kept.
+// StartRunOp subtracts only the failures in prev: ones counted after prev was read are kept.
 // History keeps the last historySize entries, all if it is 0.
-func (r *BucketReplicationStatusStore) MarkRestartedOp(ctx context.Context, id entity.BucketReplicationPolicy, prev entity.ReplicationStatus, historySize int) OperationStatus {
-	return markRestartedOp(ctx, r.status, r.restartHistory, id, prev, historySize)
+func (r *BucketReplicationStatusStore) StartRunOp(ctx context.Context, id entity.BucketReplicationPolicy, prev entity.ReplicationStatus, historySize int) OperationStatus {
+	return startRunOp(ctx, r.status, r.initHistory, id, prev, historySize)
 }
 
 // SetInitDoneOp returns dom.ErrNotFound if the status does not exist.
@@ -183,8 +185,13 @@ func (r *BucketReplicationStatusStore) SetInitDoneOp(ctx context.Context, id ent
 	return r.status.SetFieldIfExistsOp(ctx, id, "init_done_at", entity.TimeNow())
 }
 
-func (r *BucketReplicationStatusStore) GetRestartHistoryOp(ctx context.Context, id entity.BucketReplicationPolicy) OperationResult[[]string] {
-	return r.restartHistory.GetAllOp(ctx, id)
+// SetModeOp also resets the failure counters, with one failed listing left until the first task exists. Returns dom.ErrNotFound if the status does not exist.
+func (r *BucketReplicationStatusStore) SetModeOp(ctx context.Context, id entity.BucketReplicationPolicy, mode entity.ReplicationMode) OperationStatus {
+	return setModeOp(ctx, r.status, id, mode)
+}
+
+func (r *BucketReplicationStatusStore) GetInitHistoryOp(ctx context.Context, id entity.BucketReplicationPolicy) OperationResult[[]string] {
+	return r.initHistory.GetAllOp(ctx, id)
 }
 
 func (r *BucketReplicationStatusStore) ArchieveOp(ctx context.Context, id entity.BucketReplicationPolicy) OperationStatus {
@@ -197,7 +204,7 @@ func (r *BucketReplicationStatusStore) DeleteOp(ctx context.Context, id entity.B
 	res := map[string]OperationStatus{}
 	res["remove index"] = r.index.RemoveOp(ctx, id.User, id).Status()
 	res["remove info"] = r.status.DropOp(ctx, id).Status()
-	res["remove restart history"] = r.restartHistory.DropOp(ctx, id).Status()
+	res["remove init history"] = r.initHistory.DropOp(ctx, id).Status()
 	return JoinRedisOperationStatusWithMessages("delete bucket replication status", res)
 }
 
@@ -210,10 +217,10 @@ type UserReplicationStatusStore struct {
 	// Key: p:repl_status_user:<user>:<from_storage>:<to_storage>
 	// Value: hash of entity.ReplicationStatus fields
 	status *RedisIDKeyHash[entity.UserReplicationPolicy, entity.ReplicationStatus]
-	// List with user replication restarts
-	// Key: p:repl_restart_user_history:<user>:<from_storage>:<to_storage>
-	// Value: [ "started_at: ..., init_done_at: ...", ... ]
-	restartHistory *RedisIDKeyList[entity.UserReplicationPolicy, string]
+	// List with user replication init runs
+	// Key: p:repl_init_user_history:<user>:<from_storage>:<to_storage>
+	// Value: [ "mode: ..., started_at: ..., init_done_at: ...", ... ]
+	initHistory *RedisIDKeyList[entity.UserReplicationPolicy, string]
 }
 
 func NewUserReplicationStatusStore(client redis.Cmdable) *UserReplicationStatusStore {
@@ -225,8 +232,8 @@ func NewUserReplicationStatusStore(client redis.Cmdable) *UserReplicationStatusS
 		status: NewRedisIDKeyHash[entity.UserReplicationPolicy, entity.ReplicationStatus](
 			client, "p:repl_status_user",
 			UserReplicationPolicyToTokensConverter, TokensToUserReplicationPolicy),
-		restartHistory: NewRedisIDKeyList[entity.UserReplicationPolicy, string](
-			client, "p:repl_restart_user_history",
+		initHistory: NewRedisIDKeyList[entity.UserReplicationPolicy, string](
+			client, "p:repl_init_user_history",
 			UserReplicationPolicyToTokensConverter, TokensToUserReplicationPolicy,
 			StringValueConverter, StringValueConverter),
 	}
@@ -293,12 +300,12 @@ func (r *UserReplicationStatusStore) Exists(ctx context.Context, user string) (b
 	return false, nil
 }
 
-// AddOp removes init_done_at and the restart history of an archived replication with the same ID.
+// AddOp removes init_done_at and the init history of an archived replication with the same ID.
 func (r *UserReplicationStatusStore) AddOp(ctx context.Context, id entity.UserReplicationPolicy, status entity.ReplicationStatus) OperationStatus {
 	status.CreatedAt = entity.TimeNow()
 	res := map[string]OperationStatus{}
 	res["remove archived init_done_at"] = r.status.DelFieldOp(ctx, id, "init_done_at").Status()
-	res["remove archived restart history"] = r.restartHistory.DropOp(ctx, id).Status()
+	res["remove archived init history"] = r.initHistory.DropOp(ctx, id).Status()
 	res["add index"] = r.index.AddOp(ctx, "", id).Status()
 	res["add info"] = r.status.SetOp(ctx, id, status)
 	return JoinRedisOperationStatusWithMessages("add user replication status", res)
@@ -309,15 +316,15 @@ func (r *UserReplicationStatusStore) UpdateOptionsOp(ctx context.Context, id ent
 	return updateOptionsOp(ctx, r.status, id, status)
 }
 
-// IncrementFieldOp adds 1 to a counter field of the status. Returns dom.ErrNotFound if the status does not exist.
-func (r *UserReplicationStatusStore) IncrementFieldOp(ctx context.Context, id entity.UserReplicationPolicy, field string) OperationResult[int64] {
-	return r.status.IncrementFieldIfExistsOp(ctx, id, field)
+// IncrementFieldOp returns dom.ErrNotFound if the status does not exist.
+func (r *UserReplicationStatusStore) IncrementFieldOp(ctx context.Context, id entity.UserReplicationPolicy, field string, value int64) OperationResult[int64] {
+	return r.status.IncrementFieldByNIfExistsOp(ctx, id, field, value)
 }
 
-// MarkRestartedOp subtracts only the failures in prev: ones counted after prev was read are kept.
+// StartRunOp subtracts only the failures in prev: ones counted after prev was read are kept.
 // History keeps the last historySize entries, all if it is 0.
-func (r *UserReplicationStatusStore) MarkRestartedOp(ctx context.Context, id entity.UserReplicationPolicy, prev entity.ReplicationStatus, historySize int) OperationStatus {
-	return markRestartedOp(ctx, r.status, r.restartHistory, id, prev, historySize)
+func (r *UserReplicationStatusStore) StartRunOp(ctx context.Context, id entity.UserReplicationPolicy, prev entity.ReplicationStatus, historySize int) OperationStatus {
+	return startRunOp(ctx, r.status, r.initHistory, id, prev, historySize)
 }
 
 // SetInitDoneOp returns dom.ErrNotFound if the status does not exist.
@@ -325,8 +332,13 @@ func (r *UserReplicationStatusStore) SetInitDoneOp(ctx context.Context, id entit
 	return r.status.SetFieldIfExistsOp(ctx, id, "init_done_at", entity.TimeNow())
 }
 
-func (r *UserReplicationStatusStore) GetRestartHistoryOp(ctx context.Context, id entity.UserReplicationPolicy) OperationResult[[]string] {
-	return r.restartHistory.GetAllOp(ctx, id)
+// SetModeOp also resets the failure counters, with one failed listing left until the first task exists. Returns dom.ErrNotFound if the status does not exist.
+func (r *UserReplicationStatusStore) SetModeOp(ctx context.Context, id entity.UserReplicationPolicy, mode entity.ReplicationMode) OperationStatus {
+	return setModeOp(ctx, r.status, id, mode)
+}
+
+func (r *UserReplicationStatusStore) GetInitHistoryOp(ctx context.Context, id entity.UserReplicationPolicy) OperationResult[[]string] {
+	return r.initHistory.GetAllOp(ctx, id)
 }
 
 func (r *UserReplicationStatusStore) ArchieveOp(ctx context.Context, id entity.UserReplicationPolicy) OperationStatus {
@@ -340,14 +352,14 @@ func (r *UserReplicationStatusStore) DeleteOp(ctx context.Context, id entity.Use
 	res := map[string]OperationStatus{}
 	res["remove index"] = r.index.RemoveOp(ctx, "", id).Status()
 	res["remove info"] = r.status.DropOp(ctx, id).Status()
-	res["remove restart history"] = r.restartHistory.DropOp(ctx, id).Status()
+	res["remove init history"] = r.initHistory.DropOp(ctx, id).Status()
 	return JoinRedisOperationStatusWithMessages("delete user replication status", res)
 }
 
-func markRestartedOp[ID any](ctx context.Context, hash *RedisIDKeyHash[ID, entity.ReplicationStatus], history *RedisIDKeyList[ID, string],
+func startRunOp[ID any](ctx context.Context, hash *RedisIDKeyHash[ID, entity.ReplicationStatus], history *RedisIDKeyList[ID, string],
 	id ID, prev entity.ReplicationStatus, historySize int) OperationStatus {
 	res := map[string]OperationStatus{}
-	res["set restarted_at"] = hash.SetFieldIfExistsOp(ctx, id, "restarted_at", entity.TimeNow())
+	res["set init_started_at"] = hash.SetFieldIfExistsOp(ctx, id, "init_started_at", entity.TimeNow())
 	res["reset init_obj_failed"] = hash.IncrementFieldByNIfExistsOp(ctx, id, "init_obj_failed", -prev.InitObjFailed).Status()
 	res["reset init_list_failed"] = hash.IncrementFieldByNIfExistsOp(ctx, id, "init_list_failed", -prev.InitListFailed).Status()
 	res["remove init_done_at"] = hash.DelFieldOp(ctx, id, "init_done_at").Status()
@@ -356,11 +368,20 @@ func markRestartedOp[ID any](ctx context.Context, hash *RedisIDKeyHash[ID, entit
 	if prev.InitDoneAt != nil {
 		initDoneAt = prev.InitDoneAt.Format(time.RFC3339)
 	}
-	entry := fmt.Sprintf("started_at: %s, init_done_at: %s, init_obj_failed: %d, init_list_failed: %d",
-		prev.InitStartedAt().Format(time.RFC3339), initDoneAt, prev.InitObjFailed, prev.InitListFailed)
-	res["add restart history"] = history.AddRightOp(ctx, id, entry)
-	res["trim restart history"] = history.TrimLeftOp(ctx, id, historySize)
-	return JoinRedisOperationStatusWithMessages("mark replication restarted", res)
+	entry := fmt.Sprintf("mode: %s, started_at: %s, init_done_at: %s, init_obj_failed: %d, init_list_failed: %d",
+		prev.Mode, prev.RunStartedAt().Format(time.RFC3339), initDoneAt, prev.InitObjFailed, prev.InitListFailed)
+	res["add init history"] = history.AddRightOp(ctx, id, entry)
+	res["trim init history"] = history.TrimLeftOp(ctx, id, historySize)
+	return JoinRedisOperationStatusWithMessages("start replication run", res)
+}
+
+func setModeOp[ID any](ctx context.Context, hash *RedisIDKeyHash[ID, entity.ReplicationStatus], id ID, mode entity.ReplicationMode) OperationStatus {
+	res := map[string]OperationStatus{}
+	res["set mode"] = hash.SetFieldIfExistsOp(ctx, id, "mode", mode)
+	res["reset init_obj_failed"] = hash.SetFieldIfExistsOp(ctx, id, "init_obj_failed", 0)
+	res["reset events_failed"] = hash.SetFieldIfExistsOp(ctx, id, "events_failed", 0)
+	res["set init_list_failed"] = hash.SetFieldIfExistsOp(ctx, id, "init_list_failed", 1)
+	return JoinRedisOperationStatusWithMessages("set replication mode", res)
 }
 
 func updateOptionsOp[ID any](ctx context.Context, hash *RedisIDKeyHash[ID, entity.ReplicationStatus], id ID, status entity.ReplicationStatus) OperationStatus {

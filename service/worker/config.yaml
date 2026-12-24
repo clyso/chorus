@@ -6,10 +6,11 @@ worker:
   pauseRetryInterval: 30s
   switchRetryInterval: 30s
   schedulePollInterval: 1m # how often to check replications for a scheduled restart and for finished initial replication
-  restartHistorySize: 100 # max number of past restarts to keep per replication, 0 keeps all
+  initHistorySize: 100 # max number of past runs of the initial replication (backup, restart, restore) to keep per replication, 0 keeps all
   taskCheckInterval: 1s
   delayedTaskCheckInterval: 3s
   copyPartConcurrency: 4 # max number of parts of one object copied in parallel
+  backupPrefix: .chorus/ # object name prefix in backup buckets for objects of Chorus, e.g. saved bucket settings. Source objects with this prefix are not backed up. Do not change it while there are backups
 lock:
   overlap: 2s
 api:

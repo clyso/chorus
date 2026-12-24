@@ -90,7 +90,7 @@ func Test_RestartReplication(t *testing.T) {
 		repl, err = e.PolicyClient.GetReplication(ctx, id)
 		return err == nil && repl.IsInitDone
 	}, e.WaitLong, e.RetryLong)
-	r.NotNil(repl.RestartedAt)
+	r.NotEqual(repl.CreatedAt.AsTime(), repl.InitStartedAt.AsTime())
 	r.Equal("changed on source", swiftObjContent(t, cephClient, container, obj), "object changed on the source must be copied")
 	r.Equal("later", swiftObjContent(t, cephClient, laterContainer, obj), "container created on the source must be replicated")
 	r.Equal(repl.InitObjListed, repl.InitObjDone)

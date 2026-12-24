@@ -35,6 +35,7 @@ var (
 	ErrInvalidArg             = errors.New("InvalidArg")
 	ErrAuth                   = errors.New("AuthError")
 	ErrPolicy                 = errors.New("PolicyError")
+	ErrRunNotStarted          = errors.New("RunNotStarted: the first task can be missing, restart the replication")
 	ErrRoutingBlock           = errors.New("RoutingBlockedError")
 )
 

@@ -238,12 +238,12 @@ func TestACLReplication(t *testing.T) {
 
 		t.Run(path.Join("object", tc.name), func(t *testing.T) {
 			transfer := tc.setup(t)
-			service := copy.NewS3CopySvc(1, transfer.creds, transfer.registry, nil, nil)
+			service := copy.NewS3CopySvc(1, transfer.creds, transfer.registry, nil, nil, "")
 			from := copy.NewVersionedFile(aclSource, aclSourceBucket, aclObject, aclSourceVersion)
 			to := copy.NewVersionedFile(aclDestination, aclDestinationBucket, aclObject, aclDestinationVersion)
 
 			t.Log("Reading the original version and updating the matching destination version")
-			err := service.CopyACLs(t.Context(), aclUser, from, to)
+			err := service.CopyACLs(t.Context(), aclReplication(), from, to)
 			transfer.check(t, err, from, to)
 		})
 
@@ -255,7 +255,7 @@ func TestACLReplication(t *testing.T) {
 			handler := svc{
 				clients:      transfer.registry,
 				versionSvc:   meta.NewVersionService(client),
-				copySvc:      copy.NewS3CopySvc(1, transfer.creds, transfer.registry, nil, nil),
+				copySvc:      copy.NewS3CopySvc(1, transfer.creds, transfer.registry, nil, nil, ""),
 				limit:        ratelimit.New(nil, nil),
 				objectLocker: store.NewObjectLocker(client, aclLockOverlap),
 			}
@@ -337,7 +337,7 @@ func TestObjectCopyKeepsCredentialsThroughACL(t *testing.T) {
 	r.NoError(err)
 
 	t.Log("The object and its ACL must finish together even if the provider goes offline")
-	service := copy.NewS3CopySvc(1, transfer.creds, transfer.registry, metrics.NewS3Service(false), nil)
+	service := copy.NewS3CopySvc(1, transfer.creds, transfer.registry, metrics.NewS3Service(false), nil, "")
 	from := copy.NewFile(aclSource, aclSourceBucket, aclObject)
 	to := copy.NewFile(aclDestination, aclDestinationBucket, aclObject)
 	copyErr := service.CopyObject(ctx, aclReplication(), from, to, copy.ResumeVerified)
@@ -353,7 +353,7 @@ func TestObjectCopyKeepsCredentialsThroughACL(t *testing.T) {
 	transfer.check(t, copyErr, from, to)
 
 	t.Log("A separate ACL task must still acquire current credentials")
-	err = service.CopyACLs(ctx, aclUser, from, to)
+	err = service.CopyACLs(ctx, aclReplication(), from, to)
 	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
 }
 
@@ -424,7 +424,7 @@ func TestObjectACLTaskRetriesAndPublishesOnce(t *testing.T) {
 		credsSvc:     transfer.creds,
 		clients:      registry,
 		versionSvc:   versions,
-		copySvc:      copy.NewS3CopySvc(1, transfer.creds, registry, nil, nil),
+		copySvc:      copy.NewS3CopySvc(1, transfer.creds, registry, nil, nil, ""),
 		limit:        ratelimit.New(nil, nil),
 		objectLocker: locker,
 	}
