@@ -81,6 +81,43 @@ func TestEnvOverride(t *testing.T) {
 				r.Contains(err.Error(), "CFG_PASWORD")
 			},
 		},
+		{
+			name: "key with underscores",
+			yaml: "storages:\n  my_s3_storage:\n    address: original\n  my:\n    address: other",
+			env:  map[string]string{"CFG_STORAGES_MY_S3_STORAGE_ADDRESS": "updated"},
+			validate: func(r *require.Assertions, yaml string, err error) {
+				r.NoError(err)
+				r.Contains(yaml, "address: updated")
+				r.Contains(yaml, "address: other")
+				r.NotContains(yaml, "original")
+			},
+		},
+		{
+			name: "keys that differ only in case are ambiguous",
+			yaml: "storages:\n  east:\n    address: a\n  East:\n    address: b",
+			env:  map[string]string{"CFG_STORAGES_EAST_ADDRESS": "updated"},
+			validate: func(r *require.Assertions, yaml string, err error) {
+				r.ErrorContains(err, "CFG_STORAGES_EAST_ADDRESS")
+				r.ErrorContains(err, "storages.East.address, storages.east.address")
+			},
+		},
+		{
+			name: "key with underscores and nested key are ambiguous",
+			yaml: "storages:\n  my_s3:\n    address: a\n  my:\n    s3:\n      address: b",
+			env:  map[string]string{"CFG_STORAGES_MY_S3_ADDRESS": "updated"},
+			validate: func(r *require.Assertions, yaml string, err error) {
+				r.ErrorContains(err, "storages.my.s3.address, storages.my_s3.address")
+			},
+		},
+		{
+			name: "key that differs in case without the field is not ambiguous",
+			yaml: "storages:\n  east:\n    address: original\n  East:\n    url: other",
+			env:  map[string]string{"CFG_STORAGES_EAST_ADDRESS": "updated"},
+			validate: func(r *require.Assertions, yaml string, err error) {
+				r.NoError(err)
+				r.Contains(yaml, "address: updated")
+			},
+		},
 	}
 
 	for _, tt := range tests {
