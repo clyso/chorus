@@ -46,3 +46,12 @@ func validateReplicationOpts(in *pb.ReplicationOpts) error {
 	}
 	return nil
 }
+
+func hasEncryptionOptions(opts *pb.ReplicationOpts) bool {
+	return opts != nil && (opts.EncryptionMode != nil ||
+		opts.KeyMaterial != nil ||
+		opts.KeyKind != nil ||
+		opts.Format != nil ||
+		opts.Cipher != nil ||
+		opts.ObfuscateNames != nil)
+}

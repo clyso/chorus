@@ -23,6 +23,7 @@ import (
 
 	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/tasks"
+	"github.com/clyso/chorus/service/worker/copy"
 )
 
 func TestSyncHandlers_SkipOffOptionBeforeRateLimitAndLock(t *testing.T) {
@@ -43,7 +44,7 @@ func TestSyncHandlers_SkipOffOptionBeforeRateLimitAndLock(t *testing.T) {
 		},
 	}
 	s := &svc{}
-	handlers := map[string]func(context.Context, *asynq.Task) error{
+	handlers := map[string]func(context.Context, *asynq.Task, copy.Options) error{
 		tasks.TypeBucketSyncTags: s.HandleBucketTags,
 		tasks.TypeObjectSyncTags: s.HandleObjectTags,
 		tasks.TypeBucketSyncACL:  s.HandleBucketACL,
@@ -56,7 +57,7 @@ func TestSyncHandlers_SkipOffOptionBeforeRateLimitAndLock(t *testing.T) {
 				t.Run(taskType, func(t *testing.T) {
 					r := require.New(t)
 					r.NotPanics(func() {
-						r.NoError(handle(c.ctx(t.Context()), asynq.NewTask(taskType, []byte("{}"))))
+						r.NoError(handle(c.ctx(t.Context()), asynq.NewTask(taskType, []byte("{}")), copy.Options{}))
 					}, "zero svc has no rate limiter, clients or lockers: a handler with its option off must return before using them")
 				})
 			}

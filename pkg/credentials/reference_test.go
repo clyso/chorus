@@ -15,6 +15,8 @@
 package credentials
 
 import (
+	"io"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,6 +27,9 @@ import (
 const (
 	mountedProvider = "mounted"
 	companyProvider = "company"
+	transitResource = "${company:/keys/private.v1}"
+	transitSelector = `${company:keys/private\.v1:name}`
+	kvKeyDocument   = `{"data":{"data":{"name":"ordinary-value","key.name":"escaped-value"},"metadata":{"version":1}}}`
 )
 
 type literalCase struct {
@@ -174,6 +179,100 @@ func TestReferenceSegments(t *testing.T) {
 		"tls%2Ekey",
 		"%zz",
 	}, percent.fields)
+}
+
+func TestTransitKeyReference(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	cfg := localVaultConfig(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.RequestURI != "/v1/shared/teams/data/keys/private.v1" {
+			t.Error("expected a KV v2 read at the same relative path as the Transit key")
+		}
+		_, _ = io.WriteString(w, kvKeyDocument)
+	})
+
+	providers := Providers{companyProvider: cfg}
+	resolver, err := NewResolver(ctx, providers)
+	r.NoError(err)
+
+	t.Log("Ordinary Vault credentials require a field and resolve its actual KV value")
+	r.ErrorIs(providers.ValidateFields(transitResource), dom.ErrInvalidArg)
+	lookup := resolver.Lookup()
+	_, err = lookup.Resolve(ctx, transitResource)
+	r.ErrorIs(err, dom.ErrInvalidArg)
+
+	value, err := lookup.Resolve(ctx, transitSelector)
+	r.NoError(err)
+	r.Equal("ordinary-value", value)
+	value, err = lookup.Resolve(ctx, `${company:keys/private.v1:key\.name}`)
+	r.NoError(err)
+	r.Equal("escaped-value", value)
+
+	_, err = lookup.Resolve(ctx, "${company:keys/private.v1:missing}")
+	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
+
+	t.Log("Either form of the Transit reference identifies the same provider and key")
+	for _, input := range []string{
+		transitResource,
+		transitSelector,
+	} {
+		key, err := lookup.TransitKey(ctx, input)
+		r.NoError(err)
+		r.Equal(cfg.Address+"/shared/teams", key.Mount())
+		r.Equal("private.v1", key.name)
+	}
+
+	key, err := lookup.TransitKey(ctx, "${company:/keys/_private.v1}")
+	r.NoError(err)
+	r.Equal("_private.v1", key.name)
+}
+
+func TestInvalidTransitKeyReferences(t *testing.T) {
+	r := require.New(t)
+	providers := Providers{
+		mountedProvider: {
+			Type:      Filesystem,
+			Directory: t.TempDir(),
+		},
+		companyProvider: {
+			Type:      Vault,
+			Address:   "https://vault.example.org",
+			Mount:     testMount,
+			TokenFile: "token",
+		},
+	}
+	resolver, err := NewResolver(t.Context(), providers)
+	r.NoError(err)
+	for _, input := range []string{
+		"private",
+		`\${company:keys/private:name}`,
+		"${company:keys/private}${company:keys/other}",
+		"${missing:keys/private:name}",
+		"${mounted:keys/private:name}",
+		"${company:private:name}",
+		"${company:data/keys/private:name}",
+		"${company:keys/}",
+		"${company:keys/..}",
+		"${company:keys/private.}",
+		"${company:keys/private-}",
+		"${company:keys/private/other}",
+		"${company:keys/private%2Fother}",
+		"${company:keys/private?version=1}",
+		"${company:keys/private#other}",
+		`${company:keys/private\:other}`,
+		"${company:keys/private:}",
+		"${company:keys/private:type}",
+		"${company:keys/private:name.other}",
+		`${company:keys/private:key\.name}`,
+	} {
+		t.Run(input, func(t *testing.T) {
+			r := require.New(t)
+			key, err := resolver.Lookup().TransitKey(t.Context(), input)
+			r.ErrorIs(err, dom.ErrInvalidArg)
+			r.Nil(key)
+			r.NotContains(err.Error(), "private")
+		})
+	}
 }
 
 func TestInvalidReferences(t *testing.T) {

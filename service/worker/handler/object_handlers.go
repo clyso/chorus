@@ -24,19 +24,74 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
-	mclient "github.com/minio/minio-go/v7"
 	"github.com/rs/zerolog"
 
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/meta"
+	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/tasks"
 	"github.com/clyso/chorus/service/worker/copy"
 )
 
-func (s *svc) HandleObjectSync(ctx context.Context, t *asynq.Task) (err error) {
+const objectLockRefreshInterval = 2 * time.Second
+
+// Events and scans track versions by source name. Copies, deletes, tags
+// and ACL updates share a lock on the actual destination name.
+func (s *svc) withObjectLock(ctx context.Context, id entity.UniversalReplicationID, object dom.Object, opts copy.Options, work func(copy.Options) error) error {
+	fromBucket, toBucket := id.FromToBuckets(object.Bucket)
+	opts.Target = &copy.ObjectTarget{Name: object.Name}
+	if enc := opts.Encryption; enc != nil && enc.NeedsTarget(object.Name) {
+		storage := id.ToStorage()
+		bucket := toBucket
+		if enc.Decrypting() {
+			storage = id.FromStorage()
+			bucket = fromBucket
+		}
+
+		encryptedClient, err := s.clients.AsCommon(ctx, storage, id.User())
+		if err != nil {
+			return applyS3ClientRetryPolicy(err)
+		}
+		target, err := enc.PrepareTarget(ctx, encryptedClient, bucket, object.Name)
+		if errors.Is(err, dom.ErrNotFound) && enc.Decrypting() {
+			return nil
+		}
+		if err != nil {
+			return encryptedBucketError(err)
+		}
+		defer target.Close()
+		opts.Target = target
+	}
+
+	key := entity.NewVersionedObjectLockID(id.ToStorage(), toBucket, opts.Target.Name, object.Version)
+	lock, err := s.objectLocker.Lock(ctx, key)
+	if err != nil {
+		return err
+	}
+	defer lock.Release(ctx)
+	return lock.Do(ctx, objectLockRefreshInterval, func() error {
+		return work(opts)
+	})
+}
+
+func applyCopyRetryPolicy(err error) error {
+	if copy.IsNonRetryableErr(err) {
+		return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
+	}
+	return err
+}
+
+func encryptedBucketError(err error) error {
+	if errors.Is(err, dom.ErrInvalidArg) {
+		return fmt.Errorf("invalid encrypted bucket: %w: %w", err, asynq.SkipRetry)
+	}
+	return err
+}
+
+func (s *svc) HandleObjectSync(ctx context.Context, t *asynq.Task, opts copy.Options) (err error) {
 	var p tasks.ObjectSyncPayload
 	if err = json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("ObjectSyncPayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
@@ -60,77 +115,110 @@ func (s *svc) HandleObjectSync(ctx context.Context, t *asynq.Task) (err error) {
 		return err
 	}
 
-	objectLockID := entity.NewVersionedObjectLockID(p.ID.ToStorage(), toBucket, p.Object.Name, p.Object.Version)
-	lock, err := s.objectLocker.Lock(ctx, objectLockID)
-	if err != nil {
-		return err
-	}
-	defer lock.Release(ctx)
-	versions, err := s.versionSvc.GetObj(ctx, p.ID, p.Object)
-	if err != nil {
-		return err
-	}
-	isObjDeleted := versions.IsEmpty()
-	if isObjDeleted {
-		return lock.Do(ctx, time.Second*2, func() error {
-			return s.objectDelete(ctx, p)
-		})
-	}
+	return s.withObjectLock(ctx, p.ID, p.Object, opts, func(opts copy.Options) error {
+		versions, err := s.versionSvc.GetObj(ctx, p.ID, p.Object)
+		if err != nil {
+			return err
+		}
+		// A scan can mark a previously listed body pending after a DELETE.
+		// Confirm that event against the source even if the counter is present.
+		enc := opts.Encryption
+		if versions.IsEmpty() || (p.Deleted && enc != nil) {
+			// An earlier PUT can run after a DELETE cleared the counters.
+			if enc != nil && enc.Decrypting() {
+				return nil
+			}
+			return s.objectDelete(ctx, p, opts)
+		}
 
-	fromVer, toVer := versions.From, versions.To
-	if fromVer <= toVer {
-		logger.Info().Int("from_ver", fromVer).Int("to_ver", toVer).Msg("object sync: identical from/to obj version: skip copy")
-		return nil
-	}
-
-	resume := copy.ResumeVerified
-	if p.Object.Version != "" {
-		// tasks of other versions of the object can copy it at the same time
-		resume = copy.ResumeNever
-	}
-	err = lock.Do(ctx, time.Second*2, func() error {
-		return s.copySvc.CopyObject(ctx, p.ID, copy.File{
-			Storage: p.ID.FromStorage(),
-			Bucket:  fromBucket,
-			Name:    p.Object.Name,
-		}, copy.File{
-			Storage: p.ID.ToStorage(),
-			Bucket:  toBucket,
-			Name:    p.Object.Name,
-		}, resume)
-	})
-	if err != nil {
-		if errors.Is(err, dom.ErrNotFound) {
-			logger.Info().Msg("object sync: skip object sync: object missing in source")
+		fromVer := versions.From
+		toVer := versions.To
+		if fromVer <= toVer {
+			logger.Info().Int("from_ver", fromVer).Int("to_ver", toVer).Msg("object sync: identical from/to obj version: skip copy")
 			return nil
 		}
-		if copy.IsNonRetryableErr(err) {
-			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
+
+		if p.Object.Version != "" {
+			// tasks of other versions of the object can copy it at the same time
+			opts.Resume = copy.ResumeNever
 		}
-		return err
-	}
-	logger.Info().Msg("object sync: done")
 
-	if fromVer != 0 {
-		destination := meta.Destination{Storage: p.ID.ToStorage(), Bucket: toBucket}
-		return s.versionSvc.UpdateIfGreater(ctx, p.ID, p.Object, destination, fromVer)
-	}
+		from := copy.NewFile(p.ID.FromStorage(), fromBucket, p.Object.Name)
+		to := copy.NewFile(p.ID.ToStorage(), toBucket, opts.Target.Name)
+		err = s.copySvc.CopyObjectWithOptions(ctx, p.ID, from, to, opts)
+		if err != nil {
+			if errors.Is(err, dom.ErrNotFound) {
+				logger.Info().Msg("object sync: skip object sync: object missing in source")
+				return nil
+			}
+			return applyCopyRetryPolicy(err)
+		}
+		logger.Info().Msg("object sync: done")
 
-	return nil
+		if fromVer != 0 {
+			destination := meta.Destination{
+				Storage: p.ID.ToStorage(),
+				Bucket:  toBucket,
+			}
+			return s.versionSvc.UpdateIfGreater(ctx, p.ID, p.Object, destination, fromVer)
+		}
+
+		return nil
+	})
 }
 
-func (s *svc) objectDelete(ctx context.Context, p tasks.ObjectSyncPayload) (err error) {
-	fromClient, toClient, err := s.getClients(ctx, p.ID.User(), p.ID.FromStorage(), p.ID.ToStorage())
+// A Proxy PUT can enqueue separate tag and ACL tasks. Under the object
+// lock, leave both to CopyObject while the new body is pending. A failed
+// transfer must not apply its permissions or tags to the previous object.
+func (s *svc) pendingEncryptedCopy(ctx context.Context, id entity.UniversalReplicationID, object dom.Object, opts copy.Options) (bool, error) {
+	if opts.Encryption == nil {
+		return false, nil
+	}
+	versions, err := s.versionSvc.GetObj(ctx, id, object)
+	if err != nil {
+		return false, err
+	}
+	if versions.IsEmpty() || versions.From != versions.To {
+		return true, nil
+	}
+	err = opts.Target.CheckSource(ctx)
+	if errors.Is(err, dom.ErrNotFound) {
+		return true, nil
+	}
+	return false, err
+}
+
+func (s *svc) objectClients(ctx context.Context, id entity.UniversalReplicationID) (objstore.Common, objstore.Common, error) {
+	from, err := s.clients.AsCommon(ctx, id.FromStorage(), id.User())
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to get client for source storage %q: %w", id.FromStorage(), applyS3ClientRetryPolicy(err))
+	}
+	to, err := s.clients.AsCommon(ctx, id.ToStorage(), id.User())
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to get client for destination storage %q: %w", id.ToStorage(), applyS3ClientRetryPolicy(err))
+	}
+	return from, to, nil
+}
+
+func (s *svc) objectDelete(ctx context.Context, p tasks.ObjectSyncPayload, opts copy.Options) error {
+	fromClient, toClient, err := s.objectClients(ctx, p.ID)
 	if err != nil {
 		return err
 	}
-	_, err = fromClient.S3().StatObject(ctx, p.Object.Bucket, p.Object.Name, mclient.StatObjectOptions{})
-	if err == nil {
+	exists, err := fromClient.ObjectExists(ctx, p.Object.Bucket, p.Object.Name)
+	// A queued object delete can run after its source bucket was removed.
+	if err != nil && opts.Encryption != nil && !errors.Is(err, objstore.ErrBucketDoesntExist) {
+		return fmt.Errorf("unable to confirm the source object was deleted: %w", err)
+	}
+	if exists {
 		zerolog.Ctx(ctx).Warn().Msg("skip obj delete: obj still exists in source storage")
 		return nil
 	}
-
+	if opts.Encryption != nil {
+		if err := opts.CheckReplication(ctx, p.ID, s.policySvc.GetReplicationGenerationAndStatus); err != nil {
+			return err
+		}
+	}
 	_, toBucket := p.ID.FromToBuckets(p.Object.Bucket)
-	err = toClient.S3().RemoveObject(ctx, toBucket, p.Object.Name, mclient.RemoveObjectOptions{VersionID: p.Object.Version})
-	return
+	return toClient.RemoveObject(ctx, toBucket, opts.Target.Name, objstore.WithVersionID(p.Object.Version))
 }

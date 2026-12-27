@@ -39,7 +39,7 @@ func tsToPb(ts *time.Time) *timestamppb.Timestamp {
 }
 
 func replicationToPb(id entity.UniversalReplicationID, value entity.ReplicationStatusExtended) *pb.Replication {
-	return &pb.Replication{
+	res := &pb.Replication{
 		CreatedAt:      timestamppb.New(value.CreatedAt),
 		IsPaused:       value.IsPaused,
 		IsInitDone:     value.InitDone(),
@@ -64,6 +64,34 @@ func replicationToPb(id entity.UniversalReplicationID, value entity.ReplicationS
 		InitDoneAt:     tsToPb(value.InitDoneAt),
 		Mode:           modeToPb(value.Mode),
 	}
+	e := value.Encryption
+	if e == nil {
+		return res
+	}
+
+	switch {
+	case e.Transit:
+		res.KeyKind = pb.KeyKind_KEY_KIND_TRANSIT.Enum()
+	case e.DeriveKey:
+		res.KeyKind = pb.KeyKind_KEY_KIND_SEED.Enum()
+	default:
+		res.KeyKind = pb.KeyKind_KEY_KIND_RAW.Enum()
+	}
+	if e.Decrypting(value.Mode) {
+		res.Format = new(entity.FormatAuto)
+		res.EncryptionMode = pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT.Enum()
+		res.Names = new("auto")
+		return res
+	}
+
+	res.EncryptionMode = pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT.Enum()
+	res.Format = &e.Format
+	res.Cipher = new(string(e.Cipher))
+	res.Names = new("visible")
+	if e.ObfuscateNames {
+		res.Names = new("obfuscated")
+	}
+	return res
 }
 
 func modeToPb(mode entity.ReplicationMode) pb.ReplicationMode {
@@ -143,6 +171,54 @@ func pbToReplicationOpts(in *pb.ReplicationOpts) entity.ReplicationOptions {
 		PreserveACLGrants: in.PreserveAclGrants,
 		Schedule:          in.Schedule,
 	}
+}
+
+func pbToReplicationEncryption(req *pb.ReplicationOpts) (*entity.ReplicationEncryption, error) {
+	if !hasEncryptionOptions(req) {
+		return nil, nil
+	}
+
+	settings := &entity.ReplicationEncryption{}
+	switch req.GetEncryptionMode() {
+	case pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT:
+		if req.Format != nil && *req.Format != entity.FormatChorusV1 {
+			return nil, fmt.Errorf("%w: unsupported encryption format", dom.ErrInvalidArg)
+		}
+
+		settings.Format = entity.FormatChorusV1
+		settings.Cipher = entity.DefaultCipher
+		if req.Cipher != nil {
+			if *req.Cipher == "" {
+				return nil, fmt.Errorf("%w: cipher cannot be empty", dom.ErrInvalidArg)
+			}
+			settings.Cipher = entity.Cipher(*req.Cipher)
+		}
+		settings.ObfuscateNames = req.GetObfuscateNames()
+	case pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT:
+		if req.Format != nil || req.Cipher != nil || req.ObfuscateNames != nil {
+			return nil, fmt.Errorf("%w: decryption detects the format, cipher and object names automatically", dom.ErrInvalidArg)
+		}
+		settings.Decrypt = true
+		settings.Format = entity.FormatAuto
+	default:
+		return nil, fmt.Errorf("%w: encryption_mode must select encryption or decryption", dom.ErrInvalidArg)
+	}
+
+	if req.GetKeyMaterial() == "" {
+		return nil, fmt.Errorf("%w: key_material requires a key, passphrase or credential reference", dom.ErrInvalidArg)
+	}
+
+	switch req.GetKeyKind() {
+	case pb.KeyKind_KEY_KIND_RAW:
+	case pb.KeyKind_KEY_KIND_SEED:
+		settings.DeriveKey = true
+	case pb.KeyKind_KEY_KIND_TRANSIT:
+		settings.Transit = true
+	default:
+		return nil, fmt.Errorf("%w: unknown key_kind", dom.ErrInvalidArg)
+	}
+
+	return settings, nil
 }
 
 func toListed(in entity.QueueStats) int64 {

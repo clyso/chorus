@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/hibiken/asynq"
@@ -39,9 +38,7 @@ import (
 	"github.com/clyso/chorus/service/worker/copy"
 )
 
-const objectACLRefreshInterval = 2 * time.Second
-
-func (s *svc) HandleBucketACL(ctx context.Context, t *asynq.Task) error {
+func (s *svc) HandleBucketACL(ctx context.Context, t *asynq.Task, opts copy.Options) error {
 	var p tasks.BucketSyncACLPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("BucketSyncACLPayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
@@ -52,7 +49,7 @@ func (s *svc) HandleBucketACL(ctx context.Context, t *asynq.Task) error {
 	}
 	ctx = log.WithBucket(ctx, p.Bucket)
 	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
-		return s.backupBucketEvent(ctx, p.ID, p.Bucket, s3.GetBucketAcl, s3.PutObject, (*bucketBackup).saveACL)
+		return s.backupBucketEvent(ctx, p.ID, p.Bucket, opts, s3.GetBucketAcl, s3.PutObject, (*bucketBackup).saveACL)
 	}
 	logger := zerolog.Ctx(ctx)
 	// acquire rate limits for source and destination storage before proceeding
@@ -70,7 +67,11 @@ func (s *svc) HandleBucketACL(ctx context.Context, t *asynq.Task) error {
 		return err
 	}
 
-	lock, err := s.bucketLocker.Lock(ctx, entity.NewBucketLockID(p.ID.ToStorage(), p.Bucket))
+	fromBucket, toBucket := p.ID.FromToBuckets(p.Bucket)
+	if err := checkBucketNames(ctx, opts.Encryption, fromClient, toClient, fromBucket, toBucket); err != nil {
+		return err
+	}
+	lock, err := s.bucketLocker.Lock(ctx, entity.NewBucketLockID(p.ID.ToStorage(), toBucket))
 	if err != nil {
 		return err
 	}
@@ -83,7 +84,7 @@ func (s *svc) HandleBucketACL(ctx context.Context, t *asynq.Task) error {
 	return nil
 }
 
-func (s *svc) HandleObjectACL(ctx context.Context, t *asynq.Task) error {
+func (s *svc) HandleObjectACL(ctx context.Context, t *asynq.Task, opts copy.Options) error {
 	var p tasks.ObjSyncACLPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("unable to decode object ACL task: %w: %w", err, asynq.SkipRetry)
@@ -106,6 +107,8 @@ func (s *svc) HandleObjectACL(ctx context.Context, t *asynq.Task) error {
 		// the object is copied again if its ACL is saved as metadata
 		fromMethods = []s3.Method{s3.HeadObject, s3.GetObjectAcl, s3.GetObject}
 		toMethods = []s3.Method{s3.HeadObject, s3.PutObject}
+	} else if enc := opts.Encryption; enc != nil && enc.Decrypting() && enc.NeedsTarget(p.Object.Name) {
+		fromMethods = append(fromMethods, s3.GetObject)
 	}
 	if err := s.rateLimit(ctx, p.ID.FromStorage(), fromMethods...); err != nil {
 		logger.Debug().Err(err).Str(log.Storage, p.ID.FromStorage()).Msg("rate limit error")
@@ -116,27 +119,17 @@ func (s *svc) HandleObjectACL(ctx context.Context, t *asynq.Task) error {
 		return err
 	}
 
-	_, toBucket := p.ID.FromToBuckets(p.Object.Bucket)
-	objectLockID := entity.NewVersionedObjectLockID(p.ID.ToStorage(), toBucket, p.Object.Name, p.Object.Version)
-	lock, err := s.objectLocker.Lock(ctx, objectLockID)
-	if err != nil {
-		return err
-	}
-	defer lock.Release(ctx)
+	return s.withObjectLock(ctx, p.ID, p.Object, opts, func(opts copy.Options) error {
+		versions, err := s.versionSvc.GetACL(ctx, p.ID, p.Object)
+		if err != nil {
+			return err
+		}
+		if versions.From == versions.To && versions.From != 0 {
+			logger.Info().Msg("skip object ACL sync: already synced")
+			return nil
+		}
 
-	versions, err := s.versionSvc.GetACL(ctx, p.ID, p.Object)
-	if err != nil {
-		return err
-	}
-	if versions.From == versions.To && versions.From != 0 {
-		logger.Info().Msg("skip object ACL sync: already synced")
-		return nil
-	}
-
-	// Provider and S3 requests can outlast the initial lease. Keep renewing
-	// it until the destination version has been recorded.
-	return lock.Do(ctx, objectACLRefreshInterval, func() error {
-		return s.syncObjectACL(ctx, p.ID, p.Object, versions.From)
+		return s.syncObjectACL(ctx, p.ID, p.Object, opts, versions.From)
 	})
 }
 
@@ -177,12 +170,12 @@ func (s *svc) syncBucketACL(ctx context.Context, fromClient, toClient s3client.C
 		return nil
 	}
 
-	if copy.IsMinIOPlaceholderACL(fromACL.Owner, fromACL.Grants) || copy.IsMinIOPlaceholderACL(toACL.Owner, toACL.Grants) {
+	if s3.IsMinIOPlaceholderACL(fromACL.Owner, fromACL.Grants) || s3.IsMinIOPlaceholderACL(toACL.Owner, toACL.Grants) {
 		zerolog.Ctx(ctx).Debug().Msg("skipping bucket ACL sync for a MinIO placeholder ACL")
 		return nil
 	}
 
-	policy, err := copy.MapOwnersACL(fromACL.Owner, fromACL.Grants, toACL.Owner, features.PreserveACLGrants(ctx))
+	policy, err := s3.MapOwnersACL(fromACL.Owner, fromACL.Grants, toACL.Owner, features.PreserveACLGrants(ctx))
 	if err != nil {
 		return fmt.Errorf("unable to map bucket ACL: %w", err)
 	}
@@ -208,12 +201,38 @@ func (s *svc) syncBucketACL(ctx context.Context, fromClient, toClient s3client.C
 	return nil
 }
 
-func (s *svc) syncObjectACL(ctx context.Context, replID entity.UniversalReplicationID, object dom.Object, sourceVersion int) error {
+func (s *svc) syncObjectACL(ctx context.Context, replID entity.UniversalReplicationID, object dom.Object, opts copy.Options, sourceVersion int) error {
 	fromBucket, toBucket := replID.FromToBuckets(object.Bucket)
 	from := copy.NewVersionedFile(replID.FromStorage(), fromBucket, object.Name, object.Version)
-	to := copy.NewVersionedFile(replID.ToStorage(), toBucket, object.Name, object.Version)
+	to := copy.NewVersionedFile(replID.ToStorage(), toBucket, opts.Target.Name, object.Version)
 
-	if err := s.copySvc.CopyACLs(ctx, replID, from, to); err != nil {
+	if enc := opts.Encryption; enc != nil && enc.Mode == entity.ModeBackup {
+		if pending, err := s.pendingEncryptedCopy(ctx, replID, object, opts); err != nil || pending {
+			return err
+		}
+		if err := s.copySvc.CopyObjectWithOptions(ctx, replID, from, to, opts); err != nil {
+			return fmt.Errorf("unable to save object ACL: %w", applyCopyRetryPolicy(err))
+		}
+	} else if enc != nil {
+		fromClient, toClient, err := s.objectClients(ctx, replID)
+		if err != nil {
+			return err
+		}
+		from.Version = opts.Target.SourceVersion(from.Version)
+		acl, err := copy.ReadObjectACL(ctx, fromClient, from)
+		if err != nil {
+			return err
+		}
+		if pending, err := s.pendingEncryptedCopy(ctx, replID, object, opts); err != nil || pending {
+			return err
+		}
+		authorize := func() error {
+			return opts.CheckReplication(ctx, replID, s.policySvc.GetReplicationGenerationAndStatus)
+		}
+		if err := copy.ApplyObjectACL(ctx, toClient, to, acl, authorize); err != nil {
+			return err
+		}
+	} else if err := s.copySvc.CopyACLs(ctx, replID, from, to); err != nil {
 		if errors.Is(err, dom.ErrS3ClientLookup) {
 			err = applyS3ClientRetryPolicy(err)
 		}

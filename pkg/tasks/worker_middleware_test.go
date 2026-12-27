@@ -13,6 +13,7 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/require"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
@@ -22,7 +23,10 @@ import (
 func Test_ReplicationMiddleware(t *testing.T) {
 	features.Set(&features.Config{Tagging: false})
 	t.Cleanup(func() { features.Set(nil) })
-	replicationStatus := entity.ReplicationStatus{Tagging: new(true)}
+	replicationStatus := entity.ReplicationStatus{
+		CreatedAt: entity.TimeNow(),
+		Tagging:   new(true),
+	}
 	replID := entity.UniversalFromUserReplication(entity.UserReplicationPolicy{
 		User:        "user",
 		FromStorage: "main",
@@ -302,7 +306,7 @@ func Test_ReplicationMiddleware(t *testing.T) {
 				return nil
 			}
 			var processed, tagging atomic.Bool
-			handler := ReplicationMiddleware(generationAndStatus, countDropped, tt.maxRetry)(asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
+			handler := ReplicationMiddleware(generationAndStatus, countDropped, tt.maxRetry)(func(ctx context.Context, t *asynq.Task, _ Replication) error {
 				tagging.Store(features.Tagging(ctx))
 				processed.Store(true)
 				if tt.timeout {
@@ -310,7 +314,7 @@ func Test_ReplicationMiddleware(t *testing.T) {
 					return ctx.Err()
 				}
 				return tt.handlerErr
-			}))
+			})
 			stop := registerHandler(t, ctx, c, tt.queue, handler.ProcessTask)
 			defer stop()
 
@@ -352,4 +356,162 @@ func Test_ReplicationMiddleware(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReplicationTaskEncryption(t *testing.T) {
+	r := require.New(t)
+	features.Set(&features.Config{Versioning: true})
+	t.Cleanup(func() { features.Set(nil) })
+	ctx := t.Context()
+	id := entity.UniversalFromUserReplication(entity.UserReplicationPolicy{
+		User:        "user",
+		FromStorage: "main",
+		ToStorage:   "follower",
+	})
+	task := replicationID{
+		ID:         id,
+		Generation: 2,
+	}
+	status := entity.ReplicationStatus{
+		CreatedAt: entity.TimeNow(),
+		Encryption: &entity.ReplicationEncryption{
+			Format: entity.FormatChorusV1,
+			Cipher: entity.DefaultCipher,
+		},
+		Versioning: new(false),
+	}
+	get := func(context.Context, entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error) {
+		return task.Generation, status, nil
+	}
+	var seen *entity.ReplicationEncryption
+	next := func(ctx context.Context, _ *asynq.Task, repl Replication) error {
+		r.Equal(id, repl.ID)
+		r.Equal(task.Generation, repl.Generation)
+		r.Empty(xctx.GetReplicationGenerations(ctx), "dispatch must preserve the caller's replication metadata")
+		if repl.Encryption.KeyReference == "unknown" {
+			return dom.ErrInvalidArg
+		}
+		seen = repl.Encryption
+		return nil
+	}
+	run := func(encoded *asynq.Task, err error) error {
+		r.NoError(err)
+		seen = nil
+		return processReplicationTask(ctx, encoded, task, QueueEventsPrefix, get, next)
+	}
+
+	object := dom.Object{
+		Bucket: "photos",
+		Name:   "trips/lake.jpg",
+	}
+	put := ObjectSyncPayload{
+		replicationID: task,
+		Object:        object,
+	}
+	remove := ObjectSyncPayload{
+		replicationID: task,
+		Object:        object,
+		Deleted:       true,
+	}
+	r.NoError(run(objectSync.Encode(ctx, put)))
+	r.Equal(status.Encryption, seen)
+	r.NoError(run(objectSync.Encode(ctx, remove)))
+	r.Equal(status.Encryption, seen, "a live encrypting replication propagates deletes")
+
+	t.Log("A backup saves name-based rules for the restore instead of applying them to hidden names")
+	status.Mode = entity.ModeBackup
+	status.Lifecycle = new(true)
+	status.Encryption.ObfuscateNames = true
+	r.NoError(run(objectSync.Encode(ctx, put)))
+	r.Equal(status.Encryption, seen)
+	status.Mode = entity.ModeRestore
+	r.NoError(run(objectSync.Encode(ctx, put)))
+	r.Nil(seen, "events during restore must be ignored before opening a key")
+	status.Lifecycle = nil
+	status.Mode = entity.ModeMigration
+	status.Encryption.ObfuscateNames = false
+
+	t.Log("A stale task must not reach the encryption handler")
+	status.Encryption.KeyReference = "unknown"
+	stale := put
+	stale.Generation--
+	encoded, err := objectSync.Encode(ctx, stale)
+	r.NoError(err)
+	r.NoError(processReplicationTask(ctx, encoded, stale.replicationID, QueueEventsPrefix, get, next))
+
+	status.Encryption = &entity.ReplicationEncryption{
+		Format:  entity.FormatAuto,
+		Decrypt: true,
+	}
+	r.NoError(run(migrateObjCopy.Encode(ctx, MigrateObjCopyPayload{
+		replicationID: task,
+		Bucket:        object.Bucket,
+		Obj:           ObjPayload{Name: object.Name},
+	})))
+	r.Equal(status.Encryption, seen)
+
+	t.Log("Recovery ignores deletes and disabled metadata even without access to the key")
+	status.Encryption.KeyReference = "unknown"
+	r.NoError(run(objectSync.Encode(ctx, remove)))
+	r.NoError(run(bucketDelete.Encode(ctx, BucketDeletePayload{
+		replicationID: task,
+		Bucket:        object.Bucket,
+	})))
+	previous := object
+	previous.Version = "old"
+	tags := ObjSyncTagsPayload{
+		replicationID: task,
+		Object:        previous,
+	}
+	acl := ObjSyncACLPayload{
+		replicationID: task,
+		Object:        previous,
+	}
+	r.NoError(run(objSyncTags.Encode(ctx, tags)))
+	r.NoError(run(objSyncACL.Encode(ctx, acl)))
+	r.NoError(run(bucketSyncTags.Encode(ctx, BucketSyncTagsPayload{
+		replicationID: task,
+		Bucket:        object.Bucket,
+	})))
+	r.NoError(run(bucketSyncACL.Encode(ctx, BucketSyncACLPayload{
+		replicationID: task,
+		Bucket:        object.Bucket,
+	})))
+
+	status.Encryption.KeyReference = ""
+	status.Tagging = new(true)
+	status.ACL = new(true)
+	r.ErrorIs(run(objectSync.Encode(ctx, ObjectSyncPayload{
+		replicationID: task,
+		Object:        previous,
+	})), asynq.SkipRetry)
+	r.ErrorIs(run(objSyncTags.Encode(ctx, tags)), asynq.SkipRetry)
+	r.ErrorIs(run(objSyncACL.Encode(ctx, acl)), asynq.SkipRetry)
+	r.ErrorIs(run(listObjectVersions.Encode(ctx, ListObjectVersionsPayload{
+		replicationID: task,
+		Bucket:        object.Bucket,
+	})), asynq.SkipRetry)
+	r.ErrorIs(run(migrateVersionedObject.Encode(ctx, MigrateVersionedObjectPayload{
+		replicationID: task,
+		Bucket:        object.Bucket,
+	})), asynq.SkipRetry)
+
+	status.Versioning = nil
+	r.ErrorIs(run(bucketCreate.Encode(ctx, BucketCreatePayload{
+		replicationID: task,
+		Bucket:        object.Bucket,
+	})), asynq.SkipRetry)
+	status.Versioning = new(false)
+	status.Encryption = &entity.ReplicationEncryption{
+		Format:         entity.FormatChorusV1,
+		KeyReference:   "unknown",
+		ObfuscateNames: true,
+	}
+	status.Policy = new(true)
+	r.ErrorIs(run(objectSync.Encode(ctx, put)), asynq.SkipRetry)
+	status.Policy = new(false)
+	r.ErrorIs(run(objectSync.Encode(ctx, put)), dom.ErrInvalidArg)
+	status = entity.ReplicationStatus{}
+	r.ErrorIs(run(objectSync.Encode(ctx, put)), dom.ErrPolicy)
+	r.Nil(seen)
 }

@@ -88,14 +88,23 @@ func (c *DynamicCredentialsConfig) Validate() error {
 	if !c.Enabled {
 		return nil
 	}
-	if !c.DisableEncryption && c.MasterPassword == "" {
-		return fmt.Errorf("%w: master password is required when dynamic credentials encryption is enabled", dom.ErrInvalidArg)
-	}
-	if !c.DisableEncryption && len(c.MasterPassword) < minPasswordLength {
-		return fmt.Errorf("%w: master password must be at least %d characters long", dom.ErrInvalidArg, minPasswordLength)
+	if !c.DisableEncryption {
+		if err := c.ValidateMasterPassword(); err != nil {
+			return err
+		}
 	}
 	if c.PollInterval <= 0 {
 		return fmt.Errorf("%w: poll interval must be greater than zero", dom.ErrInvalidArg)
+	}
+	return nil
+}
+
+func (c *DynamicCredentialsConfig) ValidateMasterPassword() error {
+	if c.MasterPassword == "" {
+		return fmt.Errorf("%w: master password is required", dom.ErrInvalidArg)
+	}
+	if len(c.MasterPassword) < minPasswordLength {
+		return fmt.Errorf("%w: master password must be at least %d bytes long", dom.ErrInvalidArg, minPasswordLength)
 	}
 	return nil
 }
@@ -271,6 +280,12 @@ func (s *credsSvc) ListAllUsers() []string {
 		}
 	}
 	return slices.Sorted(maps.Keys(users))
+}
+
+// CredentialLookup shares the provider clients and document cache with
+// storage credentials. Each task gets its own consistent view of a document.
+func (s *credsSvc) CredentialLookup() *credentials.Lookup {
+	return s.resolver.Lookup()
 }
 
 // Snapshot pins the aliases and raw fields of one Redis revision. Provider

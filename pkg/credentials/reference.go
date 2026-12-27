@@ -15,10 +15,18 @@
 package credentials
 
 import (
+	"context"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/clyso/chorus/pkg/dom"
+)
+
+var (
+	transitKeyName   = regexp.MustCompile(`^\w([\w.-]*\w)?$`)
+	transitMountPart = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 )
 
 type reference struct {
@@ -83,13 +91,66 @@ func (p Providers) ValidateFields(values ...string) error {
 	return nil
 }
 
-// parse is called only for whole references. A colon starts the selector.
-// Dots separate fields only in the selector, so a file name can include dots.
+// TransitKey uses the selected provider without reading or caching a KV
+// document. Both a key resource and its name field select that same key.
+func (l *Lookup) TransitKey(ctx context.Context, value string) (*TransitKey, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := l.resolver.lifetime.Err(); err != nil {
+		return nil, err
+	}
+	if !isReference(value) {
+		return nil, fmt.Errorf("%w: expected a Vault key reference for Transit", dom.ErrInvalidArg)
+	}
+
+	ref, err := l.resolver.profiles.parseReference(value)
+	if err != nil {
+		return nil, err
+	}
+	reader, vault := l.resolver.caches[ref.provider].reader.(*vaultReader)
+	resource, name, ok := strings.Cut(ref.key, "/")
+	if !vault || !ok || resource != transitMetadata || !transitKeyName.MatchString(name) {
+		return nil, fmt.Errorf("%w: expected a Vault Transit key at keys/<name>", dom.ErrInvalidArg)
+	}
+	if len(ref.fields) > 1 || len(ref.fields) == 1 && ref.fields[0] != "name" {
+		return nil, fmt.Errorf("%w: expected the name field or no selector for a Transit key", dom.ErrInvalidArg)
+	}
+	for part := range strings.SplitSeq(reader.mount, "/") {
+		if !transitMountPart.MatchString(part) {
+			return nil, fmt.Errorf("%w: invalid Transit mount", dom.ErrInvalidStorageConfig)
+		}
+	}
+
+	mountURL, err := url.JoinPath(reader.client.Address(), reader.mount)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid Transit mount URL", dom.ErrInvalidStorageConfig)
+	}
+	return &TransitKey{
+		reader:   reader,
+		mountURL: mountURL,
+		name:     name,
+	}, nil
+}
+
 func (p Providers) parse(value string) (reference, error) {
+	ref, err := p.parseReference(value)
+	if err != nil {
+		return reference{}, err
+	}
+
+	if len(ref.fields) == 0 && p[ref.provider].Type == Vault {
+		return reference{}, fmt.Errorf("%w: a Vault reference requires a field", dom.ErrInvalidArg)
+	}
+	return ref, nil
+}
+
+// parseReference is called only for whole references. A colon starts the selector.
+// Dots separate fields only in the selector, so a file name can include dots.
+func (p Providers) parseReference(value string) (reference, error) {
 	body := strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}")
 	name, location, _ := strings.Cut(body, ":")
-	config, ok := p[name]
-	if !ok {
+	if _, ok := p[name]; !ok {
 		return reference{}, fmt.Errorf("%w: unknown credential provider", dom.ErrInvalidArg)
 	}
 
@@ -104,9 +165,6 @@ func (p Providers) parse(value string) (reference, error) {
 	ref := reference{
 		provider: name,
 		key:      key,
-	}
-	if selector == "" && config.Type == Vault {
-		return reference{}, fmt.Errorf("%w: a Vault reference requires a field", dom.ErrInvalidArg)
 	}
 
 	for selector != "" {

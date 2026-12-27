@@ -15,14 +15,18 @@
 package objstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"iter"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/gophercloud/gophercloud/v2"
+	storage "github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1"
 	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/containers"
 	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/objects"
 	"github.com/gophercloud/gophercloud/v2/pagination"
@@ -110,22 +114,22 @@ func (s *swiftCommonClient) RemoveBucket(ctx context.Context, bucket string) err
 }
 
 func (s *swiftCommonClient) ListObjects(ctx context.Context, bucket string, opts ...func(o *commonListOptions)) iter.Seq2[CommonObjectInfo, error] {
-	commonOpts := &commonListOptions{}
-
-	for _, opt := range opts {
-		opt(commonOpts)
-	}
-
-	swiftOpts := commonOpts.toSwiftListOptions()
-
-	pager := objects.List(s.client, bucket, swiftOpts)
+	o := listOptions(opts)
+	pager := objects.List(s.client, bucket, objects.ListOpts{
+		Delimiter: o.delimiter,
+		Prefix:    o.prefix,
+		Marker:    o.after,
+		Versions:  o.versioned,
+		Limit:     int(o.limit),
+	})
 
 	return func(yield func(CommonObjectInfo, error) bool) {
+		if o.delimiter != "" && o.versioned {
+			yield(CommonObjectInfo{}, dom.ErrNotImplemented)
+			return
+		}
 		err := pager.EachPage(ctx, func(ctx context.Context, page pagination.Page) (bool, error) {
 			objectList, err := objects.ExtractInfo(page)
-			if gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
-				return false, ErrBucketDoesntExist
-			}
 			if err != nil {
 				return false, fmt.Errorf("unable to extract info: %w", err)
 			}
@@ -159,6 +163,13 @@ func (s *swiftCommonClient) ListObjects(ctx context.Context, bucket string, opts
 					IsLatest:       object.IsLatest,
 					IsDeleteMarker: object.ContentType == swiftDeleteMarkerContentType,
 				}
+				if object.Subdir != "" {
+					objectInfo.IsPrefix = true
+					objectInfo.Key = object.Subdir
+				}
+				if objectInfo.Key == "" {
+					return false, fmt.Errorf("%w: missing object name", dom.ErrStorageUnavailable)
+				}
 				if !yield(objectInfo, nil) {
 					return false, nil
 				}
@@ -166,48 +177,159 @@ func (s *swiftCommonClient) ListObjects(ctx context.Context, bucket string, opts
 			return true, nil
 		})
 
-		if err != nil {
+		if gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
+			yield(CommonObjectInfo{}, ErrBucketDoesntExist)
+		} else if err != nil {
 			yield(CommonObjectInfo{}, fmt.Errorf("unable iterate over pages: %w", err))
 		}
 	}
 }
 
-func (s *swiftCommonClient) GetObject(ctx context.Context, bucket string, name string, opts ...func(o *commonObjectOptions)) (io.Reader, error) {
-	commonOpts := &commonObjectOptions{}
-
-	for _, opt := range opts {
-		opt(commonOpts)
+// Use the SDK request builders with explicit status codes. Download accepts
+// a 304 without a body and Create accepts a 202 before the object is stored.
+func (s *swiftCommonClient) objectURL(bucket, name string) (string, error) {
+	if storage.CheckContainerName(bucket) != nil || storage.CheckObjectName(name) != nil {
+		return "", fmt.Errorf("%w: invalid Swift container or object name", dom.ErrInvalidArg)
 	}
-
-	response := objects.Download(ctx, s.client, bucket, name, objects.DownloadOpts{
-		ObjectVersionID: commonOpts.versionID,
-	})
-	if err := response.Err; err != nil {
-		return nil, fmt.Errorf("unable to get object: %w", err)
-	}
-
-	return response.Body, nil
+	return s.client.ServiceURL(url.PathEscape(bucket), url.PathEscape(name)), nil
 }
 
-func (s *swiftCommonClient) PutObject(ctx context.Context, bucket string, name string, reader io.Reader, len uint64, _ ...PutObjectOption) error {
+func (s *swiftCommonClient) GetObject(ctx context.Context, bucket, name string, opts ...func(*commonObjectOptions)) (ObjectReader, error) {
+	o, err := readOptions(name, opts)
+	if err != nil {
+		return nil, err
+	}
+	endpoint, err := s.objectURL(bucket, name)
+	if err != nil {
+		return nil, err
+	}
+
+	download := objects.DownloadOpts{
+		ObjectVersionID: o.versionID,
+		IfMatch:         o.ifMatch(),
+		Range:           o.rangeHeader(),
+	}
+	headers, query, err := download.ToObjectDownloadParams()
+	if err != nil {
+		return nil, fmt.Errorf("unable to prepare Swift download: %w", err)
+	}
+	headers["Accept-Encoding"] = "identity"
+
+	out, err := s.client.Get(ctx, endpoint+query, nil, &gophercloud.RequestOpts{
+		MoreHeaders:      headers,
+		OkCodes:          []int{o.readStatus()},
+		KeepResponseBody: true,
+	})
+	if gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
+		return nil, dom.ErrNotFound
+	}
+	if err != nil || out.Body == nil {
+		return nil, fmt.Errorf("%w: unable to read source object", dom.ErrStorageUnavailable)
+	}
+
+	reader, err := o.reader(out.Body, out.Header, "X-Object-Version-Id", "X-Object-Meta-")
+	if err != nil {
+		return nil, err
+	}
+	return reader, nil
+}
+
+func (s *swiftCommonClient) PutObject(ctx context.Context, bucket, name string, reader io.Reader, size uint64, opts ...PutObjectOption) error {
 	if _, err := objects.Create(ctx, s.client, bucket, name, objects.CreateOpts{
 		Content:       reader,
-		ContentLength: int64(len),
+		ContentType:   putOptions(opts).contentType,
+		ContentLength: int64(size),
 	}).Extract(); err != nil {
 		return fmt.Errorf("unable to put object: %w", err)
 	}
 	return nil
 }
 
-func (s *swiftCommonClient) ObjectExists(ctx context.Context, bucket string, name string, opts ...func(o *commonObjectOptions)) (bool, error) {
-	commonOpts := &commonObjectOptions{}
+func (s *swiftCommonClient) ValidateObjectWrite(name string, size uint64) error {
+	if name == "" {
+		return fmt.Errorf("%w: missing object name", dom.ErrInvalidArg)
+	}
+	// A segmented upload would need a separate lifecycle for the segments.
+	if size > objectPartSize {
+		return fmt.Errorf("%w: staged Swift writes support a single part", dom.ErrNotImplemented)
+	}
+	return nil
+}
 
-	for _, opt := range opts {
-		opt(commonOpts)
+func (s *swiftCommonClient) NewObjectWriter(ctx context.Context, bucket, name string, size uint64,
+	h ObjectHeaders, options ObjectWriteOptions) (ObjectWriter, error) {
+	if err := s.ValidateObjectWrite(name, size); err != nil {
+		return nil, err
+	}
+	if len(options.Tags) > 0 || options.ACL != nil || options.KeepOwner ||
+		options.VersionID != "" || h.Expires != nil || h.ContentLanguage != nil {
+		return nil, fmt.Errorf("%w: unsupported Swift object properties", dom.ErrNotImplemented)
+	}
+	endpoint, err := s.objectURL(bucket, name)
+	if err != nil {
+		return nil, err
 	}
 
+	opts := objects.CreateOpts{ContentLength: int64(size)}
+	if len(h.Metadata) > 0 {
+		// Swift treats names case-insensitively and can drop or rewrite underscores.
+		opts.Metadata = make(map[string]string, len(h.Metadata))
+		for key, value := range h.Metadata {
+			key = strings.ToLower(key)
+			if _, exists := opts.Metadata[key]; exists || key == "" || strings.Contains(key, "_") {
+				return nil, fmt.Errorf("%w: unsupported Swift metadata name", dom.ErrNotImplemented)
+			}
+			opts.Metadata[key] = value
+		}
+	}
+
+	empty := func(v *string) bool { return v != nil && *v == "" }
+	if empty(h.ContentType) || empty(h.ContentEncoding) || empty(h.ContentDisposition) || empty(h.CacheControl) {
+		return nil, fmt.Errorf("%w: empty Swift content header", dom.ErrNotImplemented)
+	}
+
+	if h.ContentType != nil {
+		opts.ContentType = *h.ContentType
+	}
+	if h.ContentEncoding != nil {
+		opts.ContentEncoding = *h.ContentEncoding
+	}
+	if h.ContentDisposition != nil {
+		opts.ContentDisposition = *h.ContentDisposition
+	}
+	if h.CacheControl != nil {
+		opts.CacheControl = *h.CacheControl
+	}
+
+	w := newObjectWriter(ctx, size)
+	w.publish = func(ctx context.Context, data []byte) (CommonObjectInfo, error) {
+		opts.Content = bytes.NewReader(data)
+		body, headers, query, err := opts.ToObjectCreateParams()
+		if err != nil {
+			return CommonObjectInfo{}, fmt.Errorf("unable to prepare Swift object PUT: %w", err)
+		}
+
+		result, err := s.client.Put(ctx, endpoint+query, body, nil, &gophercloud.RequestOpts{
+			MoreHeaders: headers,
+			OkCodes:     []int{http.StatusCreated},
+		})
+		if err != nil || result.Header.Get("ETag") == "" {
+			return CommonObjectInfo{}, fmt.Errorf("%w: unable to confirm Swift object PUT", dom.ErrStorageUnavailable)
+		}
+
+		return CommonObjectInfo{
+			Key:       name,
+			Size:      size,
+			Etag:      strings.Trim(result.Header.Get("ETag"), `"`),
+			VersionID: result.Header.Get("X-Object-Version-Id"),
+		}, nil
+	}
+	return w, nil
+}
+
+func (s *swiftCommonClient) ObjectExists(ctx context.Context, bucket string, name string, opts ...func(o *commonObjectOptions)) (bool, error) {
 	_, err := objects.Get(ctx, s.client, bucket, name, objects.GetOpts{
-		ObjectVersionID: commonOpts.versionID,
+		ObjectVersionID: objectOptions(opts).versionID,
 	}).Extract()
 	if err == nil {
 		return true, nil
@@ -219,15 +341,12 @@ func (s *swiftCommonClient) ObjectExists(ctx context.Context, bucket string, nam
 }
 
 func (s *swiftCommonClient) ObjectInfo(ctx context.Context, bucket string, name string, opts ...func(o *commonObjectOptions)) (*CommonObjectInfo, error) {
-	commonOpts := &commonObjectOptions{}
-
-	for _, opt := range opts {
-		opt(commonOpts)
-	}
-
 	info, err := objects.Get(ctx, s.client, bucket, name, objects.GetOpts{
-		ObjectVersionID: commonOpts.versionID,
+		ObjectVersionID: objectOptions(opts).versionID,
 	}).Extract()
+	if gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
+		return nil, dom.ErrNotFound
+	}
 	if err != nil {
 		return nil, fmt.Errorf("unable to get object: %w", err)
 	}
@@ -241,14 +360,8 @@ func (s *swiftCommonClient) ObjectInfo(ctx context.Context, bucket string, name 
 }
 
 func (s *swiftCommonClient) RemoveObject(ctx context.Context, bucket string, name string, opts ...func(o *commonObjectOptions)) error {
-	commonOpts := &commonObjectOptions{}
-
-	for _, opt := range opts {
-		opt(commonOpts)
-	}
-
 	if _, err := objects.Delete(ctx, s.client, bucket, name, objects.DeleteOpts{
-		ObjectVersionID: commonOpts.versionID,
+		ObjectVersionID: objectOptions(opts).versionID,
 	}).Extract(); err != nil {
 		return fmt.Errorf("unable to remove object: %w", err)
 	}
@@ -293,4 +406,30 @@ func (s *swiftCommonClient) RemoveVersionedObjects(ctx context.Context, bucket s
 		}
 	}
 	return removeErrs
+}
+
+// Swift container permissions and user metadata do not represent object
+// grants or tags. An unsupported read must not be interpreted as an empty set.
+func (s *swiftCommonClient) ObjectTags(context.Context, string, string, ...func(*commonObjectOptions)) (map[string]string, error) {
+	return nil, dom.ErrNotImplemented
+}
+
+func (s *swiftCommonClient) SetObjectTags(context.Context, string, string, map[string]string, ...func(*commonObjectOptions)) error {
+	return dom.ErrNotImplemented
+}
+
+func (s *swiftCommonClient) CanSetObjectOwner() bool {
+	return false
+}
+
+func (s *swiftCommonClient) SupportsObjectTags(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+
+func (s *swiftCommonClient) ObjectACL(context.Context, string, string, ...func(*commonObjectOptions)) (dom.ObjectACL, error) {
+	return dom.ObjectACL{}, dom.ErrNotImplemented
+}
+
+func (s *swiftCommonClient) SetObjectACL(context.Context, string, string, dom.ObjectACL, ObjectACLOptions) error {
+	return dom.ErrNotImplemented
 }

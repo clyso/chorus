@@ -15,6 +15,9 @@
 package credentials
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -42,7 +45,18 @@ const (
 	vaultReadTimeout = 2 * time.Second
 	scheduledUser    = "${company:scheduled:user}"
 	deletionDelay    = time.Second
-	kvDocument       = `{
+
+	testTransitReference = "${company:keys/photos:name}"
+	testWrappedKey       = "vault:v10:wrapped"
+	testWriterToken      = "test-writer"
+	testReaderToken      = "test-reader"
+	testKeyMetadata      = `{"data":{"name":"photos","type":"aes256-gcm96","derived":false,"supports_encryption":true,"supports_decryption":true,"latest_version":10}}`
+	testWriteOnlyKey     = `{"data":{"name":"photos","type":"aes128-gcm96","derived":false,"supports_encryption":true,"supports_decryption":false}}`
+	testReadOnlyKey      = `{"data":{"name":"photos","type":"chacha20-poly1305","derived":false,"supports_encryption":false,"supports_decryption":true}}`
+	testKeyReply         = `{"data":{"plaintext":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","ciphertext":"vault:v10:wrapped"}}`
+	testVersionedReply   = `{"request_id":"generation","data":{"plaintext":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","ciphertext":"vault:v10:wrapped","key_version":10}}`
+
+	kvDocument = `{
   "data": {
    "data": {
     "login":{"user":"user","password":"opaque-value","count":42},
@@ -323,4 +337,348 @@ func TestVaultRequestDeadline(t *testing.T) {
 	_, err = reader.read(t.Context(), testVaultKey)
 	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
 	r.Less(time.Since(start), vaultReadTimeout)
+}
+
+func transitLookup(t *testing.T, cfg Config) *Lookup {
+	t.Helper()
+	r := require.New(t)
+	resolver, err := NewResolver(t.Context(), Providers{companyProvider: cfg})
+	r.NoError(err)
+	return resolver.Lookup()
+}
+
+func TestTransitKeyRequests(t *testing.T) {
+	r := require.New(t)
+	cfg := localVaultConfig(t, func(w http.ResponseWriter, req *http.Request) {
+		token := req.Header.Get(vaultapi.AuthHeaderName)
+		if req.Method == http.MethodGet {
+			if req.RequestURI != "/v1/shared/teams/keys/photos" || token != testVaultToken {
+				t.Error("expected a metadata read with the creation token")
+			}
+			_, _ = io.WriteString(w, testKeyMetadata)
+			return
+		}
+
+		if req.Method != http.MethodPut {
+			t.Error("expected a Transit update")
+		}
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Error("unable to read the Transit request")
+			return
+		}
+		switch req.URL.Path {
+		case "/v1/shared/teams/datakey/plaintext/photos":
+			if token != testWriterToken || string(body) != `{"bits":256}` {
+				t.Error("expected a fresh 256-bit key request from the writer")
+			}
+			_, _ = io.WriteString(w, testVersionedReply)
+		case "/v1/shared/teams/decrypt/photos":
+			if token != testReaderToken || string(body) != `{"ciphertext":"vault:v10:wrapped"}` {
+				t.Error("expected only the wrapped key from the recovery user")
+			}
+			_, _ = io.WriteString(w, `{"request_id":"recovery","data":{"plaintext":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}`)
+		default:
+			t.Error("unexpected Vault operation")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+
+	origin := cfg.Address
+	cfg.Address += "/"
+	cfg.CacheTTL = new(time.Minute)
+	lookup := transitLookup(t, cfg)
+	keys, err := lookup.TransitKey(t.Context(), testTransitReference)
+	r.NoError(err)
+	r.Equal(origin+"/shared/teams", keys.Mount())
+	r.NoError(keys.Validate(t.Context(), TransitOperations{
+		Generate: true,
+		Unwrap:   true,
+	}))
+
+	r.NoError(os.WriteFile(cfg.TokenFile, []byte(testWriterToken), credentialFileMode))
+	key, wrapped, err := keys.Generate(t.Context())
+	r.NoError(err)
+	r.Equal(testWrappedKey, wrapped)
+	r.True(bytes.Equal(make([]byte, 32), key))
+
+	r.NoError(os.WriteFile(cfg.TokenFile, []byte(testReaderToken+"\n"), credentialFileMode))
+	recovered, err := keys.Unwrap(t.Context(), wrapped)
+	r.NoError(err)
+	r.True(bytes.Equal(key, recovered))
+
+	r.NoError(os.Remove(cfg.TokenFile))
+	_, err = keys.Unwrap(t.Context(), wrapped)
+	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
+}
+
+func TestTransitInvalidResponses(t *testing.T) {
+	t.Run("generation response on unwrap", func(t *testing.T) {
+		r := require.New(t)
+		cfg := localVaultConfig(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, testKeyReply)
+		})
+		keys, err := transitLookup(t, cfg).TransitKey(t.Context(), testTransitReference)
+		r.NoError(err)
+
+		_, wrapped, err := keys.Generate(t.Context())
+		r.NoError(err)
+		key, err := keys.Unwrap(t.Context(), wrapped)
+		r.ErrorIs(err, dom.ErrCredentialsUnavailable)
+		r.Nil(key)
+	})
+
+	t.Run("missing data envelope", func(t *testing.T) {
+		r := require.New(t)
+		cfg := localVaultConfig(t, func(w http.ResponseWriter, req *http.Request) {
+			if strings.Contains(req.URL.Path, "/decrypt/") {
+				_, _ = io.WriteString(w, `{"plaintext":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"plaintext":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","ciphertext":"vault:v10:wrapped"}`)
+		})
+		keys, err := transitLookup(t, cfg).TransitKey(t.Context(), testTransitReference)
+		r.NoError(err)
+		_, _, err = keys.Generate(t.Context())
+		r.ErrorIs(err, dom.ErrCredentialsUnavailable)
+		_, err = keys.Unwrap(t.Context(), testWrappedKey)
+		r.ErrorIs(err, dom.ErrCredentialsUnavailable)
+	})
+
+	for _, tc := range []vaultReply{
+		{
+			name:   "access denied",
+			status: http.StatusForbidden,
+			body:   `{"errors":["private"]}`,
+		},
+		{
+			name:   "missing with body",
+			status: http.StatusNotFound,
+			body:   testKeyReply,
+		},
+		{
+			name:   "redirect",
+			status: http.StatusTemporaryRedirect,
+			body:   testKeyReply,
+		},
+		{
+			name:   "empty response",
+			status: http.StatusOK,
+			body:   `{}`,
+		},
+		{
+			name:   "bad base64",
+			status: http.StatusOK,
+			body:   `{"data":{"plaintext":"private","ciphertext":"wrapped"}}`,
+		},
+		{
+			name:   "short plaintext",
+			status: http.StatusOK,
+			body:   `{"data":{"plaintext":"` + base64.StdEncoding.EncodeToString(make([]byte, 31)) + `","ciphertext":"wrapped"}}`,
+		},
+		{
+			name:   "missing ciphertext",
+			status: http.StatusOK,
+			body:   `{"data":{"plaintext":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}`,
+		},
+		{
+			name:   "invalid key version",
+			status: http.StatusOK,
+			body:   `{"data":{"plaintext":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","ciphertext":"wrapped","key_version":"private"}}`,
+		},
+		{
+			name:   "batch response",
+			status: http.StatusOK,
+			body:   `{"data":{"plaintext":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","ciphertext":"wrapped","batch_results":[]}}`,
+		},
+		{
+			name:   "oversized",
+			status: http.StatusOK,
+			body:   strings.Repeat(" ", maxDocumentBytes) + testKeyReply,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			cfg := localVaultConfig(t, func(w http.ResponseWriter, req *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			keys, err := transitLookup(t, cfg).TransitKey(t.Context(), testTransitReference)
+			r.NoError(err)
+			_, _, err = keys.Generate(t.Context())
+			r.ErrorIs(err, dom.ErrCredentialsUnavailable)
+			r.NotContains(err.Error(), "private")
+			r.NotContains(err.Error(), cfg.Address)
+			r.NotContains(err.Error(), testVaultToken)
+		})
+	}
+}
+
+type transitMetadataCase struct {
+	name    string
+	decrypt bool
+	body    string
+	wantErr error
+}
+
+func TestTransitKeyMetadata(t *testing.T) {
+	for _, tc := range []transitMetadataCase{
+		{
+			name: "AES-128 for backup",
+			body: testWriteOnlyKey,
+		},
+		{
+			name:    "ChaCha20 for recovery",
+			decrypt: true,
+			body:    testReadOnlyKey,
+		},
+		{
+			name:    "encryption disabled",
+			body:    testReadOnlyKey,
+			wantErr: dom.ErrInvalidArg,
+		},
+		{
+			name:    "decryption disabled",
+			decrypt: true,
+			body:    testWriteOnlyKey,
+			wantErr: dom.ErrInvalidArg,
+		},
+		{
+			name:    "derived",
+			body:    strings.Replace(testKeyMetadata, `"derived":false`, `"derived":true`, 1),
+			wantErr: dom.ErrInvalidArg,
+		},
+		{
+			name:    "signing",
+			body:    `{"data":{"name":"photos","type":"ed25519","derived":false,"supports_encryption":false,"supports_decryption":false}}`,
+			wantErr: dom.ErrInvalidArg,
+		},
+		{
+			name:    "asymmetric encryption",
+			body:    strings.Replace(testKeyMetadata, "aes256-gcm96", "rsa-2048", 1),
+			wantErr: dom.ErrInvalidArg,
+		},
+		{
+			name:    "wrong key",
+			body:    strings.Replace(testKeyMetadata, "photos", "private", 1),
+			wantErr: dom.ErrCredentialsUnavailable,
+		},
+		{
+			name:    "missing name",
+			body:    strings.Replace(testKeyMetadata, `"name":"photos",`, "", 1),
+			wantErr: dom.ErrCredentialsUnavailable,
+		},
+		{
+			name:    "missing derivation setting",
+			body:    strings.Replace(testKeyMetadata, `"derived":false,`, "", 1),
+			wantErr: dom.ErrCredentialsUnavailable,
+		},
+		{
+			name:    "KV v2 document",
+			body:    `{"data":` + testKeyMetadata + "}",
+			wantErr: dom.ErrCredentialsUnavailable,
+		},
+		{
+			name:    "missing data envelope",
+			body:    `{"name":"photos","type":"aes256-gcm96","derived":false,"supports_encryption":true}`,
+			wantErr: dom.ErrCredentialsUnavailable,
+		},
+		{
+			name:    "malformed metadata",
+			body:    `{"data":{"name":"photos","derived":"private"}}`,
+			wantErr: dom.ErrCredentialsUnavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			cfg := localVaultConfig(t, func(w http.ResponseWriter, req *http.Request) {
+				if req.Method != http.MethodGet || req.RequestURI != "/v1/shared/teams/keys/photos" {
+					t.Error("expected only the selected key's metadata on the configured mount")
+				}
+				_, _ = io.WriteString(w, tc.body)
+			})
+
+			keys, err := transitLookup(t, cfg).TransitKey(t.Context(), testTransitReference)
+			r.NoError(err)
+			err = keys.Validate(t.Context(), TransitOperations{
+				Generate: !tc.decrypt,
+				Unwrap:   tc.decrypt,
+			})
+			r.ErrorIs(err, tc.wantErr)
+			if err == nil {
+				return
+			}
+			r.NotContains(err.Error(), "private")
+			r.NotContains(err.Error(), cfg.Address)
+			r.NotContains(err.Error(), testVaultToken)
+		})
+	}
+}
+
+func TestTransitMetadataReadFailures(t *testing.T) {
+	r := require.New(t)
+	cfg := localVaultConfig(t, func(w http.ResponseWriter, req *http.Request) {
+		switch req.RequestURI {
+		case "/v1/shared/teams/keys/photos":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"errors":["private-backend-detail"]}`)
+		case "/v1/shared/teams/keys/missing":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, strings.Replace(testKeyMetadata, "photos", "missing", 1))
+		case "/v1/shared/teams/datakey/plaintext/photos":
+			_, _ = io.WriteString(w, testKeyReply)
+		default:
+			t.Error("unexpected Vault operation")
+		}
+	})
+
+	cfg.CacheTTL = new(time.Duration)
+	lookup := transitLookup(t, cfg)
+	keys, err := lookup.TransitKey(t.Context(), testTransitReference)
+	r.NoError(err)
+	err = keys.Validate(t.Context(), TransitOperations{Generate: true})
+	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
+	r.ErrorContains(err, "403")
+	r.NotContains(err.Error(), "private")
+	r.NotContains(err.Error(), cfg.Address)
+	r.NotContains(err.Error(), testVaultToken)
+
+	t.Log("A 404 must fail even when the response body looks like key metadata")
+	missing, err := lookup.TransitKey(t.Context(), "${company:keys/missing}")
+	r.NoError(err)
+	err = missing.Validate(t.Context(), TransitOperations{Generate: true})
+	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
+	r.ErrorContains(err, "404")
+
+	t.Log("An existing job can generate keys with operation-only permissions")
+	keys, err = lookup.TransitKey(t.Context(), testTransitReference)
+	r.NoError(err)
+	_, wrapped, err := keys.Generate(t.Context())
+	r.NoError(err)
+	r.Equal(testWrappedKey, wrapped)
+}
+
+func TestTransitConfiguration(t *testing.T) {
+	r := require.New(t)
+	cfg := localVaultConfig(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected request")
+	})
+	lookup := transitLookup(t, cfg)
+	keys, err := lookup.TransitKey(t.Context(), testTransitReference)
+	r.NoError(err)
+
+	_, err = keys.Unwrap(t.Context(), "\xff")
+	r.ErrorIs(err, dom.ErrInvalidArg)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = lookup.TransitKey(ctx, testTransitReference)
+	r.ErrorIs(err, context.Canceled)
+	r.ErrorIs(keys.Validate(ctx, TransitOperations{Generate: true}), context.Canceled)
+	_, _, err = keys.Generate(ctx)
+	r.ErrorIs(err, context.Canceled)
+
+	cfg.Mount = "team/%2Fmount"
+	_, err = transitLookup(t, cfg).TransitKey(t.Context(), testTransitReference)
+	r.ErrorIs(err, dom.ErrInvalidStorageConfig)
 }

@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/hibiken/asynq"
 	"github.com/rs/zerolog"
@@ -36,7 +35,7 @@ import (
 	"github.com/clyso/chorus/service/worker/copy"
 )
 
-func (s *svc) HandleMigrationObjCopy(ctx context.Context, t *asynq.Task) error {
+func (s *svc) HandleMigrationObjCopy(ctx context.Context, t *asynq.Task, opts copy.Options) error {
 	var p tasks.MigrateObjCopyPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("MigrateObjCopyPayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
@@ -47,13 +46,18 @@ func (s *svc) HandleMigrationObjCopy(ctx context.Context, t *asynq.Task) error {
 		Name:    p.Obj.Name,
 		Version: p.Obj.VersionID,
 	}
-	if err := s.CopyObject(ctx, direction(ctx, p.ID), obj); err != nil {
+	if err := s.copyObject(ctx, p.ID, obj, opts); err != nil {
 		return fmt.Errorf("migration obj copy: %w", err)
 	}
 	return nil
 }
 
 func (s *svc) CopyObject(ctx context.Context, id entity.UniversalReplicationID, obj dom.Object) error {
+	return s.copyObject(ctx, id, obj, copy.Options{})
+}
+
+func (s *svc) copyObject(ctx context.Context, policyID entity.UniversalReplicationID, obj dom.Object, opts copy.Options) error {
+	id := direction(ctx, policyID)
 	ctx = log.WithBucket(ctx, obj.Bucket)
 	ctx = log.WithObjName(ctx, obj.Name)
 	ctx = log.WithUser(ctx, id.User())
@@ -70,58 +74,59 @@ func (s *svc) CopyObject(ctx context.Context, id entity.UniversalReplicationID, 
 		return err
 	}
 
-	objectLockID := entity.NewVersionedObjectLockID(id.ToStorage(), toBucket, obj.Name, obj.Version)
-	lock, err := s.objectLocker.Lock(ctx, objectLockID)
-	if err != nil {
-		return err
-	}
-	defer lock.Release(ctx)
-
-	fromVer := 0
-	if xctx.GetReplicationMode(ctx) != entity.ModeRestore {
-		versions, err := s.versionSvc.GetObj(ctx, id, obj)
+	return s.withObjectLock(ctx, id, obj, opts, func(opts copy.Options) error {
+		fromVer, err := s.beginObjectCopy(ctx, id, obj, fromBucket, opts.Encryption)
 		if err != nil {
 			return fmt.Errorf("unable to get obj meta: %w", err)
 		}
-		fromVer = versions.From
-	}
 
-	// Version metadata is not checked: the object may have changed on the source or destination since it was
-	// synced, e.g. before a restart of the initial replication. CopyObject skips objects identical on the destination.
-	// 1. sync obj meta and content
-	resume := copy.ResumeVerified
-	if obj.Version != "" {
-		// tasks of other versions of the object can copy it at the same time
-		resume = copy.ResumeNever
-	}
+		if obj.Version != "" {
+			// tasks of other versions of the object can copy it at the same time
+			opts.Resume = copy.ResumeNever
+		}
 
-	from := copy.NewFile(id.FromStorage(), fromBucket, obj.Name)
-	to := copy.NewFile(id.ToStorage(), toBucket, obj.Name)
-	err = lock.Do(ctx, time.Second*2, func() error {
-		return s.copySvc.CopyObject(ctx, id, from, to, resume)
+		// A rescan must check the object even when the counters agree. Either
+		// storage could have changed without sending an event to Chorus.
+		from := copy.NewFile(id.FromStorage(), fromBucket, obj.Name)
+		to := copy.NewFile(id.ToStorage(), toBucket, opts.Target.Name)
+		err = s.copySvc.CopyObjectWithOptions(ctx, policyID, from, to, opts)
+		if err != nil {
+			if errors.Is(err, dom.ErrNotFound) {
+				logger.Info().Msg("skip object sync: object missing in source")
+				return nil
+			}
+			return fmt.Errorf("unable to copy object: %w", applyCopyRetryPolicy(err))
+		}
+
+		if fromVer != 0 {
+			destination := meta.Destination{
+				Storage: id.ToStorage(),
+				Bucket:  toBucket,
+			}
+			err = s.versionSvc.UpdateIfGreater(ctx, id, obj, destination, fromVer)
+			// already exists: the destination version is fromVer or newer
+			if err != nil && !errors.Is(err, dom.ErrAlreadyExists) {
+				return fmt.Errorf("unable to update obj meta: %w", err)
+			}
+		}
+		logger.Info().Msg("object copied successfully")
+		return nil
 	})
-	if err != nil {
-		if errors.Is(err, dom.ErrNotFound) {
-			logger.Info().Msg("skip object sync: object missing in source")
-			return nil
-		}
-		if copy.IsNonRetryableErr(err) {
-			return fmt.Errorf("unable to copy object: %w: %w", err, asynq.SkipRetry)
-		}
-		return fmt.Errorf("unable to copy object: %w", err)
-	}
+}
 
-	if fromVer != 0 {
-		destination := meta.Destination{
-			Storage: id.ToStorage(),
-			Bucket:  toBucket,
-		}
-		err = s.versionSvc.UpdateIfGreater(ctx, id, obj, destination, fromVer)
-		// already exists: the destination version is fromVer or newer
-		if err != nil && !errors.Is(err, dom.ErrAlreadyExists) {
-			return fmt.Errorf("unable to update obj meta: %w", err)
-		}
+func (s *svc) beginObjectCopy(ctx context.Context, id entity.UniversalReplicationID, obj dom.Object, fromBucket string, enc *copy.Encryption) (int, error) {
+	if xctx.GetReplicationMode(ctx) == entity.ModeRestore {
+		return 0, nil
 	}
-	logger.Info().Msg("object copied successfully")
-	return nil
+	if enc == nil {
+		versions, err := s.versionSvc.GetObj(ctx, id, obj)
+		return versions.From, err
+	}
+	// A scan has no preceding PUT event. Mark the body pending so that
+	// a failed copy cannot transfer tags or ACLs to an older object, even
+	// if the operator enables those options after the scan.
+	return s.versionSvc.IncrementObj(ctx, id, obj, meta.Destination{
+		Storage: id.FromStorage(),
+		Bucket:  fromBucket,
+	})
 }

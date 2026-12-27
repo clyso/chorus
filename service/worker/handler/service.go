@@ -27,6 +27,7 @@ import (
 	"github.com/hibiken/asynq"
 
 	"github.com/clyso/chorus/pkg/dom"
+	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/meta"
 	"github.com/clyso/chorus/pkg/notifications"
 	"github.com/clyso/chorus/pkg/objstore"
@@ -93,12 +94,18 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+type objectCopier interface {
+	CopyObjectWithOptions(ctx context.Context, id entity.UniversalReplicationID, from, to copy.File, opts copy.Options) error
+	CopyACLs(ctx context.Context, id entity.UniversalReplicationID, from, to copy.File) error
+	BackupTags(ctx context.Context, id entity.UniversalReplicationID, from, to copy.File) (bool, error)
+}
+
 type svc struct {
 	credsSvc                objstore.CredsService
 	clients                 objstore.Clients
 	versionSvc              meta.VersionService
 	listStateStore          *store.MigrationObjectListStateStore
-	copySvc                 copy.CopySvc
+	copySvc                 objectCopier
 	queueSvc                tasks.QueueService
 	limit                   ratelimit.RPM
 	objectLocker            *store.ObjectLocker
@@ -111,7 +118,7 @@ type svc struct {
 }
 
 func New(conf *Config, credsSvc objstore.CredsService, clients objstore.Clients, versionSvc meta.VersionService,
-	copySvc copy.CopySvc, queueSvc tasks.QueueService,
+	copySvc objectCopier, queueSvc tasks.QueueService,
 	limit ratelimit.RPM, listStateStore *store.MigrationObjectListStateStore,
 	objectLocker *store.ObjectLocker, bucketLocker *store.BucketLocker,
 	replicationstatusLocker *store.ReplicationStatusLocker, versionedSvc *VersionedMigrationSvc,

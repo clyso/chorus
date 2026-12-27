@@ -15,6 +15,7 @@
 package policy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
+	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/tasks"
 )
@@ -66,9 +68,11 @@ type ReplicationSvc interface {
 	SetInitDone(ctx context.Context, id entity.UniversalReplicationID) error
 	// ListReplicationIDs returns all user replications and bucket replications of the given users, archived ones included.
 	ListReplicationIDs(ctx context.Context, users []string) ([]entity.UniversalReplicationID, error)
-	// UpdateReplicationOptions replaces the options of an existing replication. AgentURL, EventSource and Mode of opts are ignored.
+	// UpdateReplicationOptions replaces the mutable options of an existing replication. AgentURL, EventSource and Mode of opts are ignored.
+	// Encryption is fixed at creation and must be omitted.
 	// The caller must hold the user and replication locks.
-	// Returns dom.ErrInvalidArg if the replication is archived, or if opts have a schedule and the replication has a switch.
+	// Returns dom.ErrInvalidArg for an archived replication, a schedule with a switch,
+	// a change of key or direction, or versioning with encryption or decryption.
 	UpdateReplicationOptions(ctx context.Context, id entity.UniversalReplicationID, opts entity.ReplicationOptions) error
 
 	// user replication policies
@@ -234,7 +238,19 @@ func (r *policySvc) CheckRestart(ctx context.Context, id entity.UniversalReplica
 	if info.IsPaused {
 		return entity.ReplicationStatus{}, fmt.Errorf("%w: paused replication cannot be restarted, resume it first", dom.ErrInvalidArg)
 	}
+	if err := validateRunEncryption(ctx, info.ReplicationStatus, info.Mode); err != nil {
+		return entity.ReplicationStatus{}, err
+	}
 	return finishedRun(info), nil
+}
+
+func validateRunEncryption(ctx context.Context, status *entity.ReplicationStatus, mode entity.ReplicationMode) error {
+	return ValidateReplicationEncryption(ctx, status.Encryption, entity.ReplicationOptions{
+		Mode:       mode,
+		Versioning: status.Versioning,
+		Lifecycle:  status.Lifecycle,
+		Policy:     status.Policy,
+	})
 }
 
 func finishedRun(info entity.ReplicationStatusExtended) entity.ReplicationStatus {
@@ -289,6 +305,9 @@ func (r *policySvc) checkModeChange(ctx context.Context, id entity.UniversalRepl
 	}
 	if info.IsPaused {
 		return reject("the replication is paused, resume it first")
+	}
+	if err := validateRunEncryption(ctx, info.ReplicationStatus, mode); err != nil {
+		return err
 	}
 	if restore {
 		other, err := r.otherRestore(ctx, id)
@@ -477,6 +496,20 @@ func (r *policySvc) ListReplicationIDs(ctx context.Context, users []string) ([]e
 	return res, nil
 }
 
+// ValidateReplicationEncryption applies the Worker defaults for options
+// omitted on creation or update.
+func ValidateReplicationEncryption(ctx context.Context, e *entity.ReplicationEncryption, opts entity.ReplicationOptions) error {
+	if e == nil {
+		return nil
+	}
+	return e.ValidateOptions(
+		opts.Mode,
+		*cmp.Or(opts.Versioning, new(features.Versioning(ctx))),
+		*cmp.Or(opts.Lifecycle, new(features.Lifecycle(ctx))),
+		*cmp.Or(opts.Policy, new(features.Policy(ctx))),
+	)
+}
+
 func (r *policySvc) replicationPolicyExists(ctx context.Context, id entity.UniversalReplicationID) (bool, error) {
 	var exists bool
 	var err error
@@ -509,9 +542,18 @@ func (r *policySvc) UpdateReplicationOptions(ctx context.Context, id entity.Univ
 	if info.IsArchived {
 		return fmt.Errorf("%w: archived replication cannot be updated", dom.ErrInvalidArg)
 	}
+
+	if opts.Encryption != nil {
+		return fmt.Errorf("%w: encryption can only be set when adding a replication", dom.ErrInvalidArg)
+	}
+	opts.Mode = info.Mode
+	if err := ValidateReplicationEncryption(ctx, info.Encryption, opts); err != nil {
+		return err
+	}
 	if opts.Schedule != nil && info.Switch != nil {
 		return fmt.Errorf("%w: cannot set schedule: replication has a switch, delete it first", dom.ErrInvalidArg)
 	}
+
 	tx := r.bucketReplicationStatusStore.TxExecutor()
 	r.updateReplicationOptionsInTx(ctx, tx, id, entity.StatusFromOptions(opts))
 	if err := tx.Exec(ctx); err != nil {

@@ -23,6 +23,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/stretchr/testify/require"
+
+	"github.com/clyso/chorus/pkg/s3"
 )
 
 func testBackupValues(metadata map[string]string) *backupValues {
@@ -45,7 +47,7 @@ func TestBackupValues_SizeLimit(t *testing.T) {
 	empty, sidecar, err := testBackupValues(nil).encode(defaultMetadataLimit)
 	require.NoError(t, err)
 	require.Nil(t, sidecar)
-	free := defaultMetadataLimit - metadataSize(empty) - len("x-amz-meta-user")
+	free := defaultMetadataLimit - s3.MetadataSize(empty) - len("x-amz-meta-user")
 
 	tests := []struct {
 		name        string
@@ -63,7 +65,7 @@ func TestBackupValues_SizeLimit(t *testing.T) {
 			metadata, sidecar, err := want.encode(defaultMetadataLimit)
 			r.NoError(err)
 			r.Equal(tt.wantSidecar, sidecar != nil)
-			r.LessOrEqual(metadataSize(metadata), defaultMetadataLimit)
+			r.LessOrEqual(s3.MetadataSize(metadata), defaultMetadataLimit)
 
 			got, err := decodeBackup(metadata)
 			r.NoError(err)

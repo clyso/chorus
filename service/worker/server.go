@@ -147,6 +147,10 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 
 	objectVersionInfoStore := store.NewObjectVersionInfoStore(confRedis)
 	copySvc := copy.NewS3CopySvc(conf.Worker.CopyPartConcurrency, credsSvc, clientRegistry, metricsSvc, policySvc.GetReplicationGenerationAndStatus, conf.Worker.BackupPrefix)
+	keys, err := newReplicationKeys(conf, credsSvc.CredentialLookup, copySvc.InspectDestination)
+	if err != nil {
+		return err
+	}
 	versionedMigrationSvc := handler.NewVersionedMigrationSvc(copySvc, objectVersionInfoStore, objectLocker)
 
 	checkSvc := handler.NewDiffSvc(confRedis, clientRegistry, queueSvc, copySvc, objectLocker, limiter)
@@ -217,12 +221,42 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	if conf.Metrics.Enabled {
 		mux.Use(metrics.WorkerMiddleware())
 	}
-	mux.Use(tasks.ReplicationMiddleware(policySvc.GetReplicationGenerationAndStatus, policySvc.IncrementReplicationFailed, conf.Worker.CustomMaxRetry))
+
+	replicationTask := tasks.ReplicationMiddleware(
+		policySvc.GetReplicationGenerationAndStatus,
+		policySvc.IncrementReplicationFailed,
+		conf.Worker.CustomMaxRetry,
+	)
+	registerCopy := func(kind string, handle func(context.Context, *asynq.Task, copy.Options) error) {
+		mux.HandleFunc(kind, replicationTask(func(ctx context.Context, t *asynq.Task, repl tasks.Replication) error {
+			opts := copy.Options{Generation: repl.Generation}
+			if repl.Encryption != nil {
+				enc, err := keys.resolve(ctx, repl.ID, repl.Generation, repl.Mode, repl.Encryption)
+				if err != nil {
+					return err
+				}
+				opts.Encryption = enc
+			}
+			return handle(ctx, t, opts)
+		}))
+	}
+	registerReplication := func(kind string, handle asynq.HandlerFunc) {
+		registerCopy(kind, func(ctx context.Context, t *asynq.Task, _ copy.Options) error {
+			return handle(ctx, t)
+		})
+	}
+
 	// common workers
 	switchWorker := handler.NewSwitchSvc(conf.Worker, policySvc, clientRegistry, replicationStatusLocker)
 	mux.HandleFunc(tasks.TypeApiZeroDowntimeSwitch, switchWorker.HandleZeroDowntimeReplicationSwitch)
 	mux.HandleFunc(tasks.TypeApiSwitchWithDowntime, switchWorker.HandleSwitchWithDowntime)
-	replicationManager := replication.NewManager(credsSvc, clientRegistry, queueSvc, policySvc, objectListStateStore, bucketListStateStore, replicationStatusLocker, userLocker, conf.Worker.InitHistorySize, conf.Worker.BackupPrefix)
+	replicationManager := replication.NewManager(
+		credsSvc, clientRegistry, queueSvc, policySvc,
+		objectListStateStore, bucketListStateStore,
+		replicationStatusLocker, userLocker,
+		conf.Worker.InitHistorySize, conf.Worker.BackupPrefix,
+		keys.checkRestore,
+	)
 	scheduleCtrl := handler.NewScheduleCtrl(conf.Worker, replicationManager)
 	mux.HandleFunc(tasks.TypeApiReplicationSchedule, scheduleCtrl.HandleReplicationSchedule)
 	mux.HandleFunc(tasks.TypeApiReplicationRestart, scheduleCtrl.HandleReplicationRestart)
@@ -231,23 +265,23 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	// S3 workers
 	var copyS3 handler.ObjectCopyFunc
 	if len(conf.Storage.S3Storages()) != 0 {
-		mux.HandleFunc(tasks.TypeBucketCreate, workerSvc.HandleBucketCreate)
-		mux.HandleFunc(tasks.TypeBucketDelete, workerSvc.HandleBucketDelete)
-		mux.HandleFunc(tasks.TypeBucketSyncTags, workerSvc.HandleBucketTags)
-		mux.HandleFunc(tasks.TypeBucketSyncACL, workerSvc.HandleBucketACL)
-		mux.HandleFunc(tasks.TypeObjectSync, workerSvc.HandleObjectSync)
-		mux.HandleFunc(tasks.TypeObjectSyncTags, workerSvc.HandleObjectTags)
-		mux.HandleFunc(tasks.TypeObjectSyncACL, workerSvc.HandleObjectACL)
-		mux.HandleFunc(tasks.TypeMigrateS3User, workerSvc.HandleMigrationS3User)
-		mux.HandleFunc(tasks.TypeMigrateBucketListObjects, workerSvc.HandleMigrationBucketListObj)
-		mux.HandleFunc(tasks.TypeMigrateObjCopy, workerSvc.HandleMigrationObjCopy)
-		mux.HandleFunc(tasks.TypeRestoreBucket, workerSvc.HandleRestoreBucket)
-		mux.HandleFunc(tasks.TypeRestoreBucketSettings, workerSvc.HandleRestoreBucketSettings)
+		registerCopy(tasks.TypeBucketCreate, workerSvc.HandleBucketCreate)
+		registerCopy(tasks.TypeBucketDelete, workerSvc.HandleBucketDelete)
+		registerCopy(tasks.TypeBucketSyncTags, workerSvc.HandleBucketTags)
+		registerCopy(tasks.TypeBucketSyncACL, workerSvc.HandleBucketACL)
+		registerCopy(tasks.TypeObjectSync, workerSvc.HandleObjectSync)
+		registerCopy(tasks.TypeObjectSyncTags, workerSvc.HandleObjectTags)
+		registerCopy(tasks.TypeObjectSyncACL, workerSvc.HandleObjectACL)
+		registerReplication(tasks.TypeMigrateS3User, workerSvc.HandleMigrationS3User)
+		registerCopy(tasks.TypeMigrateBucketListObjects, workerSvc.HandleMigrationBucketListObj)
+		registerCopy(tasks.TypeMigrateObjCopy, workerSvc.HandleMigrationObjCopy)
+		registerCopy(tasks.TypeRestoreBucket, workerSvc.HandleRestoreBucket)
+		registerCopy(tasks.TypeRestoreBucketSettings, workerSvc.HandleRestoreBucketSettings)
 		logger.Info().Msg("registered S3 workers")
 
 		// versioned object migration workers
-		mux.HandleFunc(tasks.TypeMigrateObjectListVersions, workerSvc.HandleObjectVersionList)
-		mux.HandleFunc(tasks.TypeMigrateVersionedObject, workerSvc.HandleVersionedObjectMigration)
+		registerReplication(tasks.TypeMigrateObjectListVersions, workerSvc.HandleObjectVersionList)
+		registerReplication(tasks.TypeMigrateVersionedObject, workerSvc.HandleVersionedObjectMigration)
 		logger.Info().Msg("registered S3 versioned workers")
 
 		copyS3 = workerSvc.CopyObject
@@ -261,14 +295,14 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 		swiftMetaLocker := store.NewSwiftMetaLocker(lockRedis, conf.Lock.Overlap)
 		swiftWorkerSvc := swift_worker.New(conf.Worker, clientRegistry, bucketListStateStore, objectListStateStore, queueSvc, limiter, objectLocker, swiftMetaLocker, bucketLocker)
 		// swift tasks:
-		mux.HandleFunc(tasks.TypeSwiftAccountUpdate, swiftWorkerSvc.HandleAccountUpdate)
-		mux.HandleFunc(tasks.TypeSwiftContainerUpdate, swiftWorkerSvc.HandleContainerUpdate)
-		mux.HandleFunc(tasks.TypeSwiftObjUpdate, swiftWorkerSvc.HandleObjectUpdate)
-		mux.HandleFunc(tasks.TypeSwiftObjMetaUpdate, swiftWorkerSvc.HandleObjectMetaUpdate)
-		mux.HandleFunc(tasks.TypeSwiftObjDelete, swiftWorkerSvc.HandleObjectDelete)
-		mux.HandleFunc(tasks.TypeSwiftAccountMigration, swiftWorkerSvc.HandleSwiftAccountMigration)
-		mux.HandleFunc(tasks.TypeSwiftContainerMigration, swiftWorkerSvc.HandleSwiftContainerMigration)
-		mux.HandleFunc(tasks.TypeSwiftObjectMigration, swiftWorkerSvc.HandleSwiftObjectMigration)
+		registerReplication(tasks.TypeSwiftAccountUpdate, swiftWorkerSvc.HandleAccountUpdate)
+		registerReplication(tasks.TypeSwiftContainerUpdate, swiftWorkerSvc.HandleContainerUpdate)
+		registerReplication(tasks.TypeSwiftObjUpdate, swiftWorkerSvc.HandleObjectUpdate)
+		registerReplication(tasks.TypeSwiftObjMetaUpdate, swiftWorkerSvc.HandleObjectMetaUpdate)
+		registerReplication(tasks.TypeSwiftObjDelete, swiftWorkerSvc.HandleObjectDelete)
+		registerReplication(tasks.TypeSwiftAccountMigration, swiftWorkerSvc.HandleSwiftAccountMigration)
+		registerReplication(tasks.TypeSwiftContainerMigration, swiftWorkerSvc.HandleSwiftContainerMigration)
+		registerReplication(tasks.TypeSwiftObjectMigration, swiftWorkerSvc.HandleSwiftObjectMigration)
 		logger.Info().Msg("registered swift workers")
 
 		copySwift = swiftWorkerSvc.CopyObject
@@ -325,7 +359,12 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 		if conf.Api.Webhook.Enabled {
 			webhookConf = &conf.Api.Webhook
 		}
-		policyHandler := api.PolicyHandlers(credsSvc, clientRegistry, queueSvc, policySvc, versionSvc, objectListStateStore, bucketListStateStore, notificationSvc, replicationStatusLocker, userLocker, replicationManager, webhookConf)
+		policyHandler := api.PolicyHandlers(
+			credsSvc, clientRegistry, queueSvc, policySvc, versionSvc,
+			objectListStateStore, bucketListStateStore, notificationSvc,
+			replicationStatusLocker, userLocker,
+			replicationManager, webhookConf, keys.prepare,
+		)
 
 		webhookEnabled := conf.Api.Webhook.Enabled
 		webhookOnSeparatePorts := webhookEnabled && conf.Api.Webhook.GrpcPort > 0

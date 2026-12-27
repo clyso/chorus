@@ -51,7 +51,7 @@ func direction(ctx context.Context, id entity.UniversalReplicationID) entity.Uni
 	return id
 }
 
-func (s *svc) HandleRestoreBucket(ctx context.Context, t *asynq.Task) error {
+func (s *svc) HandleRestoreBucket(ctx context.Context, t *asynq.Task, opts copy.Options) error {
 	var p tasks.RestoreBucketPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("RestoreBucketPayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
@@ -67,7 +67,7 @@ func (s *svc) HandleRestoreBucket(ctx context.Context, t *asynq.Task) error {
 	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3.HeadBucket, s3.CreateBucket, s3.PutBucketVersioning, s3.PutBucketTagging, s3.PutBucketCors); err != nil {
 		return err
 	}
-	b, saved, err := s.savedBucketBackup(ctx, p.ID, p.Bucket)
+	b, saved, err := s.savedBucketBackup(ctx, p.ID, p.Bucket, opts)
 	if err != nil {
 		return err
 	}
@@ -85,8 +85,8 @@ func (s *svc) HandleRestoreBucket(ctx context.Context, t *asynq.Task) error {
 	}
 	if !exists {
 		create := tasks.BucketCreatePayload{Bucket: p.Bucket}
-		create.SetReplicationID(p.ID.Swap(), p.Generation)
-		if err := s.createBucketIfNotExists(ctx, b.from, create); err != nil {
+		create.SetReplicationID(p.ID, p.Generation)
+		if err := s.createBucketIfNotExists(ctx, b.from, create, opts); err != nil {
 			return fmt.Errorf("unable to create source bucket: %w", err)
 		}
 	}
@@ -153,13 +153,13 @@ func (s *svc) bucketsToRestore(ctx context.Context, id entity.UniversalReplicati
 }
 
 // savedBucketBackup returns nil settings if the bucket has no backup.
-func (s *svc) savedBucketBackup(ctx context.Context, id entity.UniversalReplicationID, bucket string) (*bucketBackup, *bucketSettings, error) {
+func (s *svc) savedBucketBackup(ctx context.Context, id entity.UniversalReplicationID, bucket string, opts copy.Options) (*bucketBackup, *bucketSettings, error) {
 	sourceClient, backupClient, err := s.getClients(ctx, id.User(), id.FromStorage(), id.ToStorage())
 	if err != nil {
 		return nil, nil, err
 	}
-	b := s.newBucketBackup(sourceClient, backupClient, id, bucket)
-	data, err := b.readSettings(ctx)
+	b := s.newBucketBackup(sourceClient, backupClient, id, bucket, opts)
+	data, err := b.loadSettings(ctx)
 	if err != nil || data == nil {
 		return nil, nil, err
 	}
@@ -171,7 +171,7 @@ func (s *svc) savedBucketBackup(ctx context.Context, id entity.UniversalReplicat
 }
 
 // HandleRestoreBucketSettings restores the settings that can break the restore if they are applied before the objects.
-func (s *svc) HandleRestoreBucketSettings(ctx context.Context, t *asynq.Task) error {
+func (s *svc) HandleRestoreBucketSettings(ctx context.Context, t *asynq.Task, opts copy.Options) error {
 	var p tasks.RestoreBucketSettingsPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("RestoreBucketSettingsPayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
@@ -186,7 +186,7 @@ func (s *svc) HandleRestoreBucketSettings(ctx context.Context, t *asynq.Task) er
 	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3.GetBucketAcl, s3.PutBucketAcl, s3.PutBucketPolicy, s3.PutBucketLifecycle); err != nil {
 		return err
 	}
-	b, saved, err := s.savedBucketBackup(ctx, p.ID, p.Bucket)
+	b, saved, err := s.savedBucketBackup(ctx, p.ID, p.Bucket, opts)
 	if err != nil || saved == nil {
 		return err
 	}
@@ -195,7 +195,7 @@ func (s *svc) HandleRestoreBucketSettings(ctx context.Context, t *asynq.Task) er
 			return err
 		}
 	}
-	if err := s.subscribeRestored(ctx, p.ID, b.fromBucket); err != nil {
+	if err := s.subscribeRestored(ctx, b); err != nil {
 		return err
 	}
 	zerolog.Ctx(ctx).Info().Msg("bucket settings restored")
@@ -227,15 +227,18 @@ func (s *svc) startSettingsRestore(ctx context.Context, p tasks.RestoreBucketSet
 
 // subscribeRestored sets up bucket notifications again: a new source bucket has none.
 // Without them the backup would miss changes, so a rejected setup is a failure.
-func (s *svc) subscribeRestored(ctx context.Context, id entity.UniversalReplicationID, bucket string) error {
-	_, status, err := s.policySvc.GetReplicationGenerationAndStatus(ctx, id)
+func (s *svc) subscribeRestored(ctx context.Context, b *bucketBackup) error {
+	_, status, err := b.status(ctx, b.id)
 	if err != nil {
 		return err
 	}
 	if dom.EventSource(status.EventSource) != dom.EventSourceS3Notification {
 		return nil
 	}
-	err = s.notificationSvc.SubscribeToBucketNotifications(ctx, id.FromStorage(), id.User(), bucket, status.AgentURL)
+	if err := b.check(ctx); err != nil {
+		return err
+	}
+	err = s.notificationSvc.SubscribeToBucketNotifications(ctx, b.id.FromStorage(), b.id.User(), b.fromBucket, status.AgentURL)
 	if err == nil {
 		return nil
 	}
@@ -258,6 +261,9 @@ func (b *bucketBackup) createAsOwner(ctx context.Context, saved *bucketSettings)
 	}
 	if exists {
 		return true, nil
+	}
+	if err := b.check(ctx); err != nil {
+		return false, err
 	}
 	owner := aws.ToString(saved.ACL.Owner.ID)
 	err = b.from.S3().MakeBucket(ctx, b.fromBucket, mclient.MakeBucketOptions{
@@ -325,6 +331,9 @@ func (b *bucketBackup) restoreTags(ctx context.Context, saved *bucketSettings) e
 	if len(bucketTags.ToMap()) == 0 {
 		return nil
 	}
+	if err := b.check(ctx); err != nil {
+		return err
+	}
 	err = b.from.S3().SetBucketTagging(ctx, b.fromBucket, bucketTags)
 	return retryOrLog(ctx, err, "bucket tags are not restored: the storage rejected them")
 }
@@ -341,6 +350,9 @@ func (b *bucketBackup) restoreCORS(ctx context.Context, saved *bucketSettings) e
 			return nil
 		}
 	}
+	if err := b.check(ctx); err != nil {
+		return err
+	}
 	err := b.from.S3().SetBucketCors(ctx, b.fromBucket, config)
 	return retryOrLog(ctx, err, "bucket CORS is not restored: the storage rejected it")
 }
@@ -354,11 +366,14 @@ func (b *bucketBackup) restoreACL(ctx context.Context, saved *bucketSettings) er
 	if err != nil {
 		return retryOrLog(ctx, err, "bucket ACL is not restored: unable to get the current owner")
 	}
-	if copy.IsMinIOPlaceholderACL(current.Owner, current.Grants) {
+	if s3.IsMinIOPlaceholderACL(current.Owner, current.Grants) {
 		return nil
 	}
 	acl, err := copy.MapAccessibleACL(saved.ACL, current.Owner)
 	if err == nil {
+		if err := b.check(ctx); err != nil {
+			return err
+		}
 		_, err = b.from.AWS().PutBucketAcl(ctx, &awss3.PutBucketAclInput{Bucket: &b.fromBucket, AccessControlPolicy: acl})
 	}
 	return retryOrLog(ctx, err, "bucket ACL is not restored: the storage rejected it, a user may not exist there")
@@ -368,6 +383,9 @@ func (b *bucketBackup) restorePolicy(ctx context.Context, saved *bucketSettings)
 	if !features.Policy(ctx) || saved.Policy == "" {
 		return nil
 	}
+	if err := b.check(ctx); err != nil {
+		return err
+	}
 	err := b.from.S3().SetBucketPolicy(ctx, b.fromBucket, saved.Policy)
 	return retryOrLog(ctx, err, "bucket policy is not restored: the storage rejected it")
 }
@@ -375,6 +393,9 @@ func (b *bucketBackup) restorePolicy(ctx context.Context, saved *bucketSettings)
 func (b *bucketBackup) restoreLifecycle(ctx context.Context, saved *bucketSettings) error {
 	if !features.Lifecycle(ctx) || len(saved.Lifecycle) == 0 {
 		return nil
+	}
+	if err := b.check(ctx); err != nil {
+		return err
 	}
 	_, err := b.from.AWS().PutBucketLifecycleConfiguration(ctx, &awss3.PutBucketLifecycleConfigurationInput{
 		Bucket:                 &b.fromBucket,

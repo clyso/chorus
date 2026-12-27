@@ -39,6 +39,7 @@ For more details, see:
 - Project [Blog](https://docs.clyso.com/blog/tags/chorus/).
 - Before a migration: [what is copied, and what is not](./docs/migration-scope.md).
 - [Backup and restore](./docs/backup-restore.md).
+- [Encrypting objects during replication](./docs/encrypted-backup.md).
 
 ## Quick start
 

@@ -51,7 +51,8 @@ const (
 	authenticatedUsers = "http://acs.amazonaws.com/groups/global/AuthenticatedUsers"
 	fullControl        = "FULL_CONTROL"
 
-	minPartSize = 5 << 20
+	minPartSize            = 5 << 20
+	encryptedMultipartSize = 17 << 20
 	// needsSidecar exceeds the metadata limit of RGW.
 	needsSidecar = 9000
 
@@ -64,24 +65,58 @@ const (
 	special     = "dir/a b+ü%&=?#.txt"
 	directory   = "dir/"
 	unknown     = "dir/unknown"
+	ownerOnly   = "dir/owner"
 )
+
+type backupAccounts struct {
+	name   string
+	source string
+	dest   string
+}
 
 func TestBackupRestore(t *testing.T) {
 	rgw := startRGW(t)
 	t.Run("user backup with normal users", func(t *testing.T) {
-		s := newScenario(t, rgw, alice, backupUser)
+		s := newScenario(t, rgw, alice, backupUser, false)
 		s.run(t, &pb.ReplicationID{User: chorusUser, FromStorage: sourceStorage, ToStorage: backupStorage}, []testBucket{
 			{source: "versioned", backup: "versioned", isVersioned: true},
 			{source: "unversioned", backup: "unversioned"},
 		})
 	})
 	t.Run("bucket backup with system users", func(t *testing.T) {
-		s := newScenario(t, rgw, systemUser, systemUser)
+		s := newScenario(t, rgw, systemUser, systemUser, false)
 		b := testBucket{source: "photos", backup: "photos-backup", isVersioned: true}
 		s.run(t, &pb.ReplicationID{
 			User: chorusUser, FromStorage: sourceStorage, ToStorage: backupStorage, FromBucket: &b.source, ToBucket: &b.backup,
 		}, []testBucket{b})
 	})
+	for _, account := range []backupAccounts{
+		{
+			name:   "normal",
+			source: alice,
+			dest:   carol,
+		},
+		{
+			name:   "system",
+			source: systemUser,
+			dest:   systemUser,
+		},
+	} {
+		t.Run("encrypted backup with "+account.name+" users", func(t *testing.T) {
+			s := newScenario(t, rgw, account.source, account.dest, true)
+			b := testBucket{
+				source: "protected-" + account.name,
+				backup: "protected-" + account.name + "-backup",
+			}
+			s.run(t, &pb.ReplicationID{
+				User:        chorusUser,
+				FromStorage: sourceStorage,
+				ToStorage:   backupStorage,
+				FromBucket:  &b.source,
+				ToBucket:    &b.backup,
+			}, []testBucket{b})
+		})
+	}
 }
 
 // testBucket is owned by alice on the source.
@@ -92,6 +127,7 @@ type testBucket struct {
 }
 
 type scenario struct {
+	encrypted bool
 	// source and backup have the credentials of Chorus.
 	source client
 	backup client
@@ -103,10 +139,11 @@ type scenario struct {
 	policy      pb.PolicyClient
 }
 
-func newScenario(t *testing.T, rgw map[string]map[string]client, sourceUser, backupUser string) *scenario {
+func newScenario(t *testing.T, rgw map[string]map[string]client, sourceUser, backupUser string, encrypted bool) *scenario {
 	t.Helper()
 	r := require.New(t)
 	s := &scenario{
+		encrypted:   encrypted,
 		source:      rgw[sourceStorage][sourceUser],
 		backup:      rgw[backupStorage][backupUser],
 		sourceAdmin: rgw[sourceStorage][systemUser],
@@ -119,6 +156,10 @@ func newScenario(t *testing.T, rgw map[string]map[string]client, sourceUser, bac
 	workerConf.Api.HttpPort = 0
 	workerConf.Log.Level = "warn"
 	workerConf.Storage = app.WorkerS3Config(sourceStorage, storages)
+	if encrypted {
+		workerConf.Storage.DynamicCredentials.MasterPassword = "test-master-password"
+	}
+
 	proxyConf, err := proxy.GetConfig()
 	r.NoError(err)
 	proxyConf.Log.Level = "warn"
@@ -211,23 +252,57 @@ func (s *scenario) run(t *testing.T, id *pb.ReplicationID, buckets []testBucket)
 	}
 	returnToBackup()
 	requireSame(t, backups, readBackup(), "restored data is not copied again")
+
+	t.Log("checking a live write after returning to backup")
+	readEvent := func(c client, bucket string) []byte {
+		t.Helper()
+		object, err := c.GetObject(ctx, bucket, unknown, minio.GetObjectOptions{})
+		r.NoError(err)
+		defer object.Close()
+		data, err := io.ReadAll(object)
+		r.NoError(err)
+		return data
+	}
 	for _, b := range buckets {
 		s.proxy.put(t, b.source, unknown, []byte("after"), minio.PutObjectOptions{})
 		s.wait(t, id, pb.ReplicationMode_MODE_BACKUP)
-		object, err := s.backupAdmin.GetObject(ctx, b.backup, unknown, minio.GetObjectOptions{})
-		r.NoError(err)
-		data, err := io.ReadAll(object)
-		r.NoError(err)
-		r.Equal("after", string(data), "events are backed up after a restore")
+		data := readEvent(s.backupAdmin, b.backup)
+		if !s.encrypted {
+			r.Equal("after", string(data), "events are backed up after a restore")
+			continue
+		}
+
+		r.True(bytes.HasPrefix(data, []byte("CHRB\x01")))
+		r.NoError(s.sourceAdmin.RemoveObject(ctx, b.source, unknown, minio.RemoveObjectOptions{}))
+		_, err := s.sourceAdmin.StatObject(ctx, b.source, unknown, minio.StatObjectOptions{})
+		r.Equal("NoSuchKey", minio.ToErrorResponse(err).Code)
+	}
+	if s.encrypted {
+		s.restore(t, id, false)
+		for _, b := range buckets {
+			r.Equal("after", string(readEvent(s.sourceAdmin, b.source)), "recover the exact live write")
+		}
 	}
 }
 
 func (s *scenario) add(t *testing.T, id *pb.ReplicationID) {
 	t.Helper()
 	on := proto.Bool(true)
+	opts := &pb.ReplicationOpts{
+		Versioning: on,
+		Tagging:    on,
+		Acl:        on,
+		Lifecycle:  on,
+		Policy:     on,
+	}
+	if s.encrypted {
+		opts.Versioning = new(false)
+		opts.EncryptionMode = pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT.Enum()
+		opts.KeyMaterial = new(strings.Repeat("x", 32))
+	}
 	_, err := s.policy.AddReplication(t.Context(), &pb.AddReplicationRequest{
 		Id:   id,
-		Opts: &pb.ReplicationOpts{Versioning: on, Tagging: on, Acl: on, Lifecycle: on, Policy: on},
+		Opts: opts,
 		Mode: pb.ReplicationMode_MODE_BACKUP,
 	})
 	require.NoError(t, err)
@@ -243,12 +318,13 @@ func (s *scenario) restore(t *testing.T, id *pb.ReplicationID, force bool) {
 func (s *scenario) wait(t *testing.T, id *pb.ReplicationID, mode pb.ReplicationMode) {
 	t.Helper()
 	r := require.New(t)
-	var current *pb.Replication
 	r.Eventually(func() bool {
-		var err error
-		current, err = s.policy.GetReplication(t.Context(), id)
+		current, err := s.policy.GetReplication(t.Context(), id)
 		return err == nil && current.IsInitDone && current.EventsDone == current.Events
 	}, runTimeout, 50*time.Millisecond, "the replication must finish")
+	// The status counters are read before queue progress. Read them after the last task has finished.
+	current, err := s.policy.GetReplication(t.Context(), id)
+	r.NoError(err)
 	r.Equal(mode, current.Mode)
 	r.Zero(current.InitObjFailed+current.InitListFailed+current.EventsFailed, "failed tasks")
 }
@@ -286,10 +362,17 @@ func (s *scenario) seed(t *testing.T, b testBucket) {
 	put(carol, special, "special", needsSidecar, map[string]string{"full-control": onlyAlice + `,id="carol"`, "read": `id="dave",uri="` + allUsers + `"`})
 	put(alice, directory, "", small, nil)
 
-	big := bytes.Repeat([]byte("0123456789abcdef"), (minPartSize+1024)/16)
+	size := minPartSize + 1024
+	if s.encrypted {
+		size = encryptedMultipartSize
+	}
+	big := bytes.Repeat([]byte("0123456789abcdef"), size/16)
 	s.put(t, b, dave, multipart, big, small, map[string]string{"full-control": onlyAlice + `,id="dave"`, "read": `id="bob"`})
 
 	owner.put(t, b.source, headers, nil, headerOptions("original"))
+	if s.encrypted && s.source.user == systemUser {
+		owner.put(t, b.source, ownerOnly, []byte("unchanged"), minio.PutObjectOptions{})
+	}
 }
 
 func headerOptions(value string) minio.PutObjectOptions {
@@ -417,6 +500,10 @@ func (s *scenario) changeSource(t *testing.T, b testBucket, original bucketState
 	owner.put(t, b.source, nullVersion, []byte("changed"), minio.PutObjectOptions{})
 	// the same content with other metadata
 	owner.put(t, b.source, headers, []byte("proxy"), headerOptions("changed"))
+	if s.encrypted && s.source.user == systemUser {
+		s.writers[bob].put(t, b.source, ownerOnly, []byte("unchanged"), minio.PutObjectOptions{})
+		res[ownerOnly] = 0
+	}
 	owner.put(t, b.source, unknown, []byte("unknown"), minio.PutObjectOptions{})
 
 	s.setBucketSettings(t, b, "changed")
@@ -451,6 +538,10 @@ func (s *scenario) checkRestored(t *testing.T, original, got bucketState, change
 
 // expectRestored changes the original version to what a restore can write.
 func (s *scenario) expectRestored(want, got *version) {
+	if s.encrypted && strings.Contains(want.ETag, "-") {
+		// Multipart boundaries may change. Content holds the hash of the full object.
+		want.ETag = got.ETag
+	}
 	// S3 cannot set the modification time
 	want.MTime, got.MTime = time.Time{}, time.Time{}
 	isSystem := s.source.user == systemUser
@@ -481,6 +572,9 @@ func (s *scenario) checkBackup(t *testing.T, original, backup bucketState) {
 	r.Equal(original.Tags, backup.Tags)
 	r.Equal(original.CORS, backup.CORS)
 
+	if s.encrypted {
+		r.Len(backup.Objects, len(original.Objects)+1, "only data and settings")
+	}
 	isSystem := s.backup.user == systemUser
 	for name, versions := range original.Objects {
 		r.Len(backup.Objects[name], len(versions), "versions of %q", name)
@@ -502,6 +596,12 @@ func (s *scenario) checkBackup(t *testing.T, original, backup bucketState) {
 			}
 			if isSystem && !want.IsMarker && want.ID != "null" {
 				r.Equal(want.ID, got.ID, msg)
+			}
+			if s.encrypted {
+				r.Empty(got.Metadata, msg)
+				r.NotEqual(want.Content, got.Content, msg)
+				r.Equal(want.Tags, got.Tags, msg)
+				continue
 			}
 			// what S3 cannot keep is checked after a restore
 			got.ID, got.MTime, got.Metadata, got.Owner, got.Grants = want.ID, want.MTime, want.Metadata, want.Owner, want.Grants

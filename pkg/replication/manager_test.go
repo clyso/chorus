@@ -102,7 +102,7 @@ func newManagerTest(t *testing.T) managerTest {
 		replLocker: store.NewReplicationStatusLocker(c, time.Second),
 		userLocker: store.NewUserLocker(c, time.Second),
 	}
-	res.manager = NewManager(scheduleCredsStub{}, nil, res.queue, res.policy, nil, nil, res.replLocker, res.userLocker, 0, "")
+	res.manager = NewManager(scheduleCredsStub{}, nil, res.queue, res.policy, nil, nil, res.replLocker, res.userLocker, 0, "", nil)
 	return res
 }
 
@@ -261,7 +261,7 @@ func Test_RestartIfDue_Interrupted(t *testing.T) {
 			r.NoError(err)
 			manager := NewManager(scheduleCredsStub{}, nil, queue, policySvc,
 				store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c),
-				store.NewReplicationStatusLocker(c, time.Second), store.NewUserLocker(c, time.Second), 0, "")
+				store.NewReplicationStatusLocker(c, time.Second), store.NewUserLocker(c, time.Second), 0, "", nil)
 			getStatus := func() entity.ReplicationStatusExtended {
 				res, err := policySvc.GetReplicationPolicyInfoExtended(ctx, id)
 				r.NoError(err)
@@ -414,7 +414,7 @@ func Test_Restart_RepeatAfterFailure(t *testing.T) {
 				steps := &failingSteps{QueueService: queueSvc, Service: policySvc}
 				c.AddHook(steps)
 				manager := NewManager(scheduleCredsStub{}, nil, steps, steps,
-					store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), nil, nil, 0, "")
+					store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), nil, nil, 0, "", nil)
 
 				var generation int64
 				if _, ok := id.AsBucketID(); ok {
@@ -501,7 +501,7 @@ func Test_ChangeMode_RepeatAfterFailure(t *testing.T) {
 				steps := &failingSteps{QueueService: queueSvc, Service: policySvc}
 				c.AddHook(steps)
 				manager := NewManager(scheduleCredsStub{}, nil, steps, steps,
-					store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), store.NewReplicationStatusLocker(c, time.Second), nil, 0, "")
+					store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), store.NewReplicationStatusLocker(c, time.Second), nil, 0, "", nil)
 
 				_, err = policySvc.AddBucketReplicationPolicy(ctx, bucketID, entity.ReplicationOptions{Mode: entity.ModeBackup})
 				r.NoError(err)

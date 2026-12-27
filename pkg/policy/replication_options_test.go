@@ -24,9 +24,12 @@ import (
 
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
+	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/tasks"
 	"github.com/clyso/chorus/pkg/testutil"
 )
+
+const replicationKey = "${files:/encrypted-backup.key}"
 
 var (
 	testUserReplID   = entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy("user", "main", "follower"))
@@ -48,6 +51,7 @@ func addTestReplication(t *testing.T, svc *policySvc, id entity.UniversalReplica
 
 func replicationStatusOptions(s entity.ReplicationStatus) entity.ReplicationStatus {
 	return entity.ReplicationStatus{
+		Encryption:        s.Encryption,
 		Versioning:        s.Versioning,
 		Tagging:           s.Tagging,
 		ACL:               s.ACL,
@@ -238,6 +242,108 @@ func Test_DowntimeSwitchContinueReplicationCopiesOptions(t *testing.T) {
 			r.NoError(err)
 			r.Equal(entity.ReplicationStatus{Tagging: new(false), ACL: new(true)}, replicationStatusOptions(*info.ReplicationStatus), "backwards replication has the options of the original, none from its archived status")
 			r.False(info.IsArchived)
+		})
+	}
+}
+
+func TestReplicationKeyLifetime(t *testing.T) {
+	features.Set(&features.Config{Versioning: true})
+	t.Cleanup(func() { features.Set(nil) })
+
+	for name, id := range map[string]entity.UniversalReplicationID{
+		"user":   testUserReplID,
+		"bucket": testBucketReplID,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			ctx := t.Context()
+			queues := newTestQueues()
+			svc := newTestService(t, testutil.SetupRedis(t), queues, "main", false)
+
+			created := entity.ReplicationOptions{
+				Encryption: &entity.ReplicationEncryption{
+					Format:         entity.FormatChorusV1,
+					KeyReference:   replicationKey,
+					ObfuscateNames: true,
+					WrappedNameKey: "wrapped-name-key",
+				},
+				Versioning: new(false),
+			}
+			generation := addTestReplication(t, svc, id, created)
+			queues.InitReplicationDone(id)
+
+			r.ErrorIs(svc.UpdateReplicationOptions(ctx, id, created), dom.ErrInvalidArg, "encryption is set only at creation")
+			r.NoError(svc.UpdateReplicationOptions(ctx, id, entity.ReplicationOptions{
+				Versioning: new(false),
+				Schedule:   new(testSchedule),
+			}))
+
+			r.ErrorIs(svc.UpdateReplicationOptions(ctx, id, entity.ReplicationOptions{}), dom.ErrInvalidArg, "omitting versioning would enable all versions")
+			r.ErrorIs(svc.UpdateReplicationOptions(ctx, id, entity.ReplicationOptions{Versioning: new(true)}), dom.ErrInvalidArg)
+			r.ErrorIs(svc.UpdateReplicationOptions(ctx, id, entity.ReplicationOptions{
+				Encryption: &entity.ReplicationEncryption{
+					Format:       entity.FormatChorusV1,
+					KeyReference: "another",
+				},
+				Versioning: new(false),
+			}), dom.ErrInvalidArg)
+			r.ErrorIs(svc.UpdateReplicationOptions(ctx, id, entity.ReplicationOptions{
+				Encryption: &entity.ReplicationEncryption{
+					Format:       entity.FormatAuto,
+					Decrypt:      true,
+					KeyReference: replicationKey,
+				},
+				Versioning: new(false),
+			}), dom.ErrInvalidArg)
+
+			r.NoError(svc.PauseReplication(ctx, id))
+			_, err := svc.CheckRestart(ctx, id)
+			r.ErrorIs(err, dom.ErrInvalidArg, "paused replication cannot restart")
+			r.NoError(svc.ResumeReplication(ctx, id))
+			r.NoError(restartTestReplication(ctx, svc, id, 0))
+			r.Len(testInitHistory(t, svc, id), 1)
+
+			gotGeneration, status, err := svc.GetReplicationGenerationAndStatus(ctx, id)
+			r.NoError(err)
+			r.Equal(generation, gotGeneration)
+			r.Equal(entity.ReplicationStatus{
+				Encryption: created.Encryption,
+				Versioning: new(false),
+				Schedule:   new(testSchedule),
+			}, replicationStatusOptions(status))
+
+			currentOnly := features.SetVersioning(ctx, false)
+			r.NoError(svc.UpdateReplicationOptions(currentOnly, id, entity.ReplicationOptions{}))
+			_, status, err = svc.GetReplicationGenerationAndStatus(ctx, id)
+			r.NoError(err)
+			r.Equal(entity.ReplicationStatus{Encryption: created.Encryption}, replicationStatusOptions(status))
+
+			prefixRules := features.SetLifecycle(features.SetPolicy(currentOnly, true), true)
+			r.ErrorIs(svc.UpdateReplicationOptions(prefixRules, id, entity.ReplicationOptions{}), dom.ErrInvalidArg)
+			r.ErrorIs(svc.UpdateReplicationOptions(currentOnly, id, entity.ReplicationOptions{Lifecycle: new(true)}), dom.ErrInvalidArg)
+			r.ErrorIs(svc.UpdateReplicationOptions(currentOnly, id, entity.ReplicationOptions{Policy: new(true)}), dom.ErrInvalidArg)
+			r.NoError(svc.UpdateReplicationOptions(prefixRules, id, entity.ReplicationOptions{
+				Lifecycle: new(false),
+				Policy:    new(false),
+			}))
+
+			deleteTestReplication(t, svc, id)
+			addTestReplication(t, svc, id, entity.ReplicationOptions{
+				Mode:       entity.ModeBackup,
+				Encryption: created.Encryption,
+			})
+			queues.InitReplicationDone(id)
+			_, err = svc.CheckModeChange(ctx, id, entity.ModeRestore, true)
+			r.ErrorIs(err, dom.ErrInvalidArg, "a changed versioning default must not interrupt a backup")
+			_, err = svc.CheckModeChange(prefixRules, id, entity.ModeRestore, true)
+			r.NoError(err)
+
+			deleteTestReplication(t, svc, id)
+			addTestReplication(t, svc, id, entity.ReplicationOptions{})
+			r.ErrorIs(svc.UpdateReplicationOptions(ctx, id, created), dom.ErrInvalidArg)
+			_, status, err = svc.GetReplicationGenerationAndStatus(ctx, id)
+			r.NoError(err)
+			r.Equal(entity.ReplicationStatus{}, replicationStatusOptions(status))
 		})
 	}
 }

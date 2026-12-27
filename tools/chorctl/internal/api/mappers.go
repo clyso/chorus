@@ -76,7 +76,7 @@ func ReplFields(in *pb.Replication) []string {
 		strconv.FormatBool(in.IsArchived),
 		switchStatus,
 		strings.ToLower(strings.TrimPrefix(in.Mode.String(), "MODE_")),
-		ReplOptsToString(in.Opts),
+		replOptsToString(in),
 	}
 }
 
@@ -116,18 +116,42 @@ var ReplOptions = []ReplOption{
 	},
 }
 
-func ReplOptsToString(in *pb.ReplicationOpts) string {
-	if in == nil {
-		return "-"
-	}
+func replOptsToString(in *pb.Replication) string {
 	var res []string
-	for _, o := range ReplOptions {
-		if v := *o.Field(in); v != nil {
-			res = append(res, fmt.Sprintf("%s=%t", o.Name, *v))
+	if opts := in.Opts; opts != nil {
+		for _, o := range ReplOptions {
+			if v := *o.Field(opts); v != nil {
+				res = append(res, fmt.Sprintf("%s=%t", o.Name, *v))
+			}
+		}
+		if opts.Schedule != nil {
+			res = append(res, fmt.Sprintf("schedule=%q", *opts.Schedule))
 		}
 	}
-	if in.Schedule != nil {
-		res = append(res, fmt.Sprintf("schedule=%q", *in.Schedule))
+	switch in.GetEncryptionMode() {
+	case pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT:
+		res = append(res, "encryption=encrypt")
+	case pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT:
+		res = append(res, "encryption=decrypt")
+	}
+	if in.Format != nil {
+		res = append(res, "format="+*in.Format)
+	}
+	if in.Cipher != nil {
+		res = append(res, "cipher="+*in.Cipher)
+	}
+	if in.KeyKind != nil {
+		switch *in.KeyKind {
+		case pb.KeyKind_KEY_KIND_RAW:
+			res = append(res, "key-kind=raw")
+		case pb.KeyKind_KEY_KIND_SEED:
+			res = append(res, "key-kind=seed")
+		case pb.KeyKind_KEY_KIND_TRANSIT:
+			res = append(res, "key-kind=transit")
+		}
+	}
+	if in.Names != nil {
+		res = append(res, "names="+*in.Names)
 	}
 	if len(res) == 0 {
 		return "-"

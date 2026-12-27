@@ -59,9 +59,40 @@ func TestReplOptsToString(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := require.New(t)
-			r.Equal(tt.want, ReplOptsToString(tt.in))
+			r.Equal(tt.want, replOptsToString(&pb.Replication{Opts: tt.in}))
 		})
 	}
+}
+
+func TestReplicationEncryptionOutput(t *testing.T) {
+	r := require.New(t)
+	replication := &pb.Replication{
+		Id: &pb.ReplicationID{
+			User:        "admin",
+			FromStorage: "main",
+			ToStorage:   "follower",
+		},
+		EncryptionMode: pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT.Enum(),
+		Format:         new("chorus-v1"),
+		Cipher:         new("aes-256-gcm-hkdf"),
+		KeyKind:        pb.KeyKind_KEY_KIND_RAW.Enum(),
+		Names:          new("visible"),
+	}
+	r.True(strings.HasSuffix(ReplRow(replication), "\tencryption=encrypt,format=chorus-v1,cipher=aes-256-gcm-hkdf,key-kind=raw,names=visible"))
+	replication.Opts = &pb.ReplicationOpts{Tagging: new(false)}
+	replication.KeyKind = pb.KeyKind_KEY_KIND_TRANSIT.Enum()
+	replication.Names = new("obfuscated")
+	var out bytes.Buffer
+	PrintReplStatus(&out, replication)
+	r.Contains(out.String(), "OPTIONS:\ttagging=false,encryption=encrypt,format=chorus-v1,cipher=aes-256-gcm-hkdf,key-kind=transit,names=obfuscated\n")
+
+	replication.Opts = nil
+	replication.EncryptionMode = pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT.Enum()
+	replication.Format = new("auto")
+	replication.Cipher = nil
+	replication.KeyKind = pb.KeyKind_KEY_KIND_SEED.Enum()
+	replication.Names = new("auto")
+	r.True(strings.HasSuffix(ReplRow(replication), "\tencryption=decrypt,format=auto,key-kind=seed,names=auto"))
 }
 
 func TestReplRow_HasOptionsColumn(t *testing.T) {
@@ -113,6 +144,9 @@ func TestReplOptions_CoverAllOptionalBoolFields(t *testing.T) {
 	var want []string
 	for i := range fields.Len() {
 		f := fields.Get(i)
+		if f.Name() == "obfuscate_names" {
+			continue // Only AddReplication can select how names are stored.
+		}
 		if f.Kind() == protoreflect.BoolKind && f.HasPresence() {
 			want = append(want, string(f.Name()))
 		}
@@ -130,7 +164,7 @@ func TestReplOptions_CoverAllOptionalBoolFields(t *testing.T) {
 		r.Equal(strings.ReplaceAll(o.Name, "-", "_"), set[0], "option name must match its proto field")
 		got = append(got, set[0])
 	}
-	r.Equal(want, got, "ReplOptions must list all optional bool fields of ReplicationOpts in proto field order")
+	r.Equal(want, got, "ReplOptions must list all editable optional bool fields of ReplicationOpts in proto field order")
 }
 
 func TestToProgress(t *testing.T) {

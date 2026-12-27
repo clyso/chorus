@@ -47,11 +47,13 @@ Create bucket with name `test` in Chorus S3 Proxy:
 s3cmd mb s3://test -c proxy.s3cmd
 ```
 
-To get full yaml config used by standalone binary run:
+To see the configuration used by the standalone binary, run
 ```shell
 go run ./cmd/chorus print-config > chorus.yaml
 ```
-Open `chorus.yaml` and check the configuration. Edit config to use your own S3 endpoints instead of fake ones or change other settings. Then run standalone binary with edited custom config:
+The output omits credential providers and clears secret values. Keep your original
+configuration. To use your own S3 endpoints, edit `chorus.yaml`, supply the credentials
+and any providers you need, then run
 ```shell
 go run ./cmd/chorus -config chorus.yaml
 ```

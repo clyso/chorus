@@ -33,6 +33,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
@@ -50,7 +51,7 @@ import (
 const (
 	CChorusSourceVersionIDMetaHeader = "x-amz-meta-chorus-source-version-id"
 
-	CRGWVersionMigrationQueryParam = "rgwx-version-id"
+	CRGWVersionMigrationQueryParam = s3.RGWVersionQueryParam
 )
 
 type Bucket struct {
@@ -111,6 +112,15 @@ type CopySvc interface {
 }
 
 var _ CopySvc = (*S3CopySvc)(nil)
+
+// Options belong to one copy attempt. The caller owns Target and keeps it
+// open for the duration of the destination lock.
+type Options struct {
+	Generation int64
+	Encryption *Encryption
+	Target     *ObjectTarget
+	Resume     Resume
+}
 
 type Resume int
 
@@ -312,6 +322,90 @@ func (r *S3CopySvc) ClearDestination(ctx context.Context, user string, to File, 
 	return nil
 }
 
+func (r *S3CopySvc) CopyObjectWithOptions(ctx context.Context, id entity.UniversalReplicationID, from, to File, opts Options) error {
+	if opts.Encryption == nil {
+		return r.CopyObject(ctx, id, from, to, opts.Resume)
+	}
+
+	c, err := opts.encryptedCopy(from, to)
+	if err != nil {
+		return err
+	}
+
+	fromClient, toClient, err := r.commonClients(ctx, id.User(), from, to)
+	if err != nil {
+		return err
+	}
+
+	info, err := fromClient.ObjectInfo(ctx, from.Bucket, from.Name)
+	if err != nil {
+		return fmt.Errorf("unable to get from object stat: %w", err)
+	}
+	if info.IsDeleteMarker {
+		return dom.ErrNotFound
+	}
+
+	from.Version = info.VersionID
+	ctx, span := startCopySpan(ctx, from, to, int64(info.Size))
+	defer span.End()
+	r.metricsSvc.WorkerInProgressBytesInc(ctx, int64(info.Size))
+	defer r.metricsSvc.WorkerInProgressBytesDec(ctx, int64(info.Size))
+
+	src := storedObject{
+		client: fromClient,
+		bucket: from.Bucket,
+		info:   *info,
+	}
+	authorize := func() error {
+		return opts.CheckReplication(ctx, id, r.replicationStatus)
+	}
+
+	mode := opts.Encryption.Mode
+	var acl *dom.ObjectACL
+	if mode == entity.ModeRestore {
+		if c.target == nil || c.target.stream == nil || c.target.stream.properties.Backup == nil {
+			return fmt.Errorf("%w: missing backup properties", dom.ErrInvalidArg)
+		}
+		if err := c.target.source.checkRevision(*info); err != nil {
+			return err
+		}
+		if features.ACL(ctx) {
+			acl = c.target.stream.properties.Backup.ACL
+		}
+		if features.Tagging(ctx) {
+			c.write.Tags = c.target.stream.properties.Backup.Tags
+		}
+	} else if features.ACL(ctx) {
+		acl, err = ReadObjectACL(ctx, fromClient, from)
+		if err != nil {
+			return err
+		}
+	}
+
+	if features.Tagging(ctx) && c.write.Tags == nil {
+		c.write.Tags, err = src.tags(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	if mode != entity.ModeMigration {
+		c.write.ACL = acl
+		return c.backupObject(ctx, src, toClient, to, mode, authorize)
+	}
+
+	written, err := c.transfer(ctx, src, toClient, to, authorize)
+	if err != nil {
+		return err
+	}
+
+	to.Version = written.VersionID
+	if err := ApplyObjectACL(ctx, toClient, to, acl, authorize); err != nil {
+		return fmt.Errorf("unable to copy object ACL: %w", err)
+	}
+	return nil
+}
+
 func (r *S3CopySvc) CopyObject(ctx context.Context, id entity.UniversalReplicationID, from File, to File, resume Resume) error {
 	switch xctx.GetReplicationMode(ctx) {
 	case entity.ModeBackup:
@@ -389,6 +483,26 @@ func (r *S3CopySvc) s3Clients(ctx context.Context, user string, from, to File) (
 	return fromClient, toClient, nil
 }
 
+func (r *S3CopySvc) commonClients(ctx context.Context, user string, from, to File) (objstore.Common, objstore.Common, error) {
+	client := func(storage string) (objstore.Common, error) {
+		c, err := r.clientRegistry.AsCommon(ctx, storage, user)
+		if errors.Is(err, dom.ErrNotFound) {
+			return nil, fmt.Errorf("%w: missing client for storage %q", dom.ErrCredentialsUnavailable, storage)
+		}
+		return c, err
+	}
+
+	fromClient, err := client(from.Storage)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to get from client: %w", err)
+	}
+	toClient, err := client(to.Storage)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to get to client: %w", err)
+	}
+	return fromClient, toClient, nil
+}
+
 // statSource returns dom.ErrNotFound if the object does not exist. A given version can be a delete marker.
 func statSource(ctx context.Context, fromClient s3client.Client, from File) (minio.ObjectInfo, error) {
 	fromObjectStat, err := fromClient.S3().StatObject(ctx, from.Bucket, from.Name, minio.GetObjectOptions{
@@ -446,10 +560,7 @@ func (r *S3CopySvc) prepareUpload(ctx context.Context, id entity.UniversalReplic
 	fromObjectStat minio.ObjectInfo) (_ context.Context, _ *objectUpload, err error) {
 	fromObjectSize := fromObjectStat.Size
 
-	ctx, span := otel.Tracer("").Start(ctx, "copy.CopyToWithVersion")
-	span.SetAttributes(attribute.String("bucket", from.Bucket), attribute.String("object", from.Name),
-		attribute.String("version", from.Version),
-		attribute.String("from", from.Storage), attribute.String("to", to.Storage), attribute.Int64("size", fromObjectSize))
+	ctx, span := startCopySpan(ctx, from, to, fromObjectSize)
 	defer func() {
 		if err != nil {
 			span.End()
@@ -594,6 +705,31 @@ func (r *S3CopySvc) upload(ctx context.Context, id entity.UniversalReplicationID
 	return info, mc.resumed, err
 }
 
+func startCopySpan(ctx context.Context, from, to File, fromObjectSize int64) (context.Context, trace.Span) {
+	ctx, span := otel.Tracer("").Start(ctx, "copy.CopyToWithVersion")
+	span.SetAttributes(attribute.String("bucket", from.Bucket), attribute.String("object", from.Name),
+		attribute.String("version", from.Version),
+		attribute.String("from", from.Storage), attribute.String("to", to.Storage), attribute.Int64("size", fromObjectSize))
+	return ctx, span
+}
+
+// CheckReplication checks the original policy immediately before publishing
+// or removing protected data. The storage direction reverses on restore.
+func (opts Options) CheckReplication(ctx context.Context, id entity.UniversalReplicationID, current ReplicationStatusFunc) error {
+	if opts.Encryption == nil {
+		return nil
+	}
+	generation, status, err := current(ctx, id)
+	if err != nil {
+		return fmt.Errorf("%w: unable to verify replication before upload", dom.ErrStorageUnavailable)
+	}
+	if status.CreatedAt.IsZero() || status.ArchivedAt != nil || generation != opts.Generation ||
+		status.Mode != opts.Encryption.Mode || status.Encryption == nil || *status.Encryption != opts.Encryption.Options {
+		return fmt.Errorf("%w: replication changed during the copy", dom.ErrPolicy)
+	}
+	return nil
+}
+
 // copySingle uses a single PUT so that the destination ETag stays the MD5 of the content.
 func copySingle(ctx context.Context, src source, dst s3client.Client, bucket, name string, opts minio.PutObjectOptions) (minio.UploadInfo, error) {
 	opts.DisableMultipart = true
@@ -688,33 +824,41 @@ func copyObjectACL(ctx context.Context, fromClient, toClient s3client.Client, fr
 		return nil
 	}
 
-	fromACL, err := fromClient.AWS().GetObjectAcl(ctx, &awss3.GetObjectAclInput{
-		Bucket:    &from.Bucket,
-		Key:       &from.Name,
-		VersionId: from.versionID(),
-	})
+	fromACL, err := ReadObjectACL(ctx, objstore.WrapS3common(fromClient), from)
 	if err != nil {
-		if s3client.AwsErrRetry(err) {
-			return fmt.Errorf("unable to get from acl: %w", err)
-		}
-		zerolog.Ctx(ctx).Err(err).Msg("skip object ACL sync due to get ACL err")
-		return nil
-	}
-
-	toACL, err := destinationACL(ctx, toClient, to)
-	if err != nil || toACL == nil {
 		return err
 	}
-	if IsMinIOPlaceholderACL(fromACL.Owner, fromACL.Grants) {
-		zerolog.Ctx(ctx).Debug().Msg("skipping object ACL sync for a MinIO placeholder ACL")
+	return ApplyObjectACL(ctx, objstore.WrapS3common(toClient), to, fromACL, nil)
+}
+
+func ReadObjectACL(ctx context.Context, fromClient objstore.Common, from File) (*dom.ObjectACL, error) {
+	acl, err := fromClient.ObjectACL(ctx, from.Bucket, from.Name, objstore.WithVersionID(from.Version))
+	if err != nil {
+		if errors.Is(err, dom.ErrStorageUnavailable) {
+			return nil, fmt.Errorf("unable to get from acl: %w", err)
+		}
+		zerolog.Ctx(ctx).Err(err).Msg("skip object ACL sync due to get ACL err")
+		return nil, nil
+	}
+	return &acl, nil
+}
+
+func ApplyObjectACL(ctx context.Context, toClient objstore.Common, to File, acl *dom.ObjectACL, authorize func() error) error {
+	if acl == nil {
 		return nil
 	}
-
-	policy, err := MapOwnersACL(fromACL.Owner, fromACL.Grants, toACL.Owner, features.PreserveACLGrants(ctx))
-	if err != nil {
-		return fmt.Errorf("unable to map object ACL: %w", err)
+	err := toClient.SetObjectACL(ctx, to.Bucket, to.Name, *acl, objstore.ObjectACLOptions{
+		VersionID:      to.Version,
+		PreserveGrants: features.PreserveACLGrants(ctx),
+		BeforeWrite:    authorize,
+	})
+	if errors.Is(err, dom.ErrStorageUnavailable) || errors.Is(err, dom.ErrPolicy) {
+		return fmt.Errorf("unable to apply object ACL: %w", err)
 	}
-	return putACL(ctx, toClient, to, policy)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("skip object ACL sync due to put ACL err")
+	}
+	return nil
 }
 
 // destinationACL returns nil if the ACL must not be changed because it cannot be read or is a placeholder.
@@ -731,7 +875,7 @@ func destinationACL(ctx context.Context, toClient s3client.Client, to File) (*ty
 		zerolog.Ctx(ctx).Err(err).Msg(aclMessage(ctx, "skip object ACL sync due to get ACL err", "unable to get the current one"))
 		return nil, nil
 	}
-	if IsMinIOPlaceholderACL(acl.Owner, acl.Grants) {
+	if s3.IsMinIOPlaceholderACL(acl.Owner, acl.Grants) {
 		zerolog.Ctx(ctx).Debug().Msg("skipping object ACL sync for a MinIO placeholder ACL")
 		return nil, nil
 	}
@@ -772,96 +916,17 @@ func (f File) versionID() *string {
 	return &f.Version
 }
 
-// IsMinIOPlaceholderACL recognizes the synthetic FULL_CONTROL response returned
-// by MinIO's bucket and object ACL handlers. It has no owner or user to transfer.
-func IsMinIOPlaceholderACL(owner *types.Owner, grants []types.Grant) bool {
-	if owner != nil && aws.ToString(owner.ID) != "" {
-		return false
-	}
-	if len(grants) != 1 || grants[0].Permission != types.PermissionFullControl {
-		return false
-	}
-
-	grantee := grants[0].Grantee
-	return grantee != nil && grantee.Type == types.TypeCanonicalUser && aws.ToString(grantee.ID) == ""
-}
-
-// MapOwnersACL transfers ownership to the destination while retaining grants for
-// other users and groups. Preserve mode also retains the source owner's grant.
-func MapOwnersACL(source *types.Owner, grants []types.Grant, destination *types.Owner, preserve bool) (*types.AccessControlPolicy, error) {
-	if len(grants) == 0 && (source == nil || aws.ToString(source.ID) == "") {
-		return nil, errors.New("source ACL has neither an owner nor any grants")
-	}
-
-	policy := &types.AccessControlPolicy{
-		Grants: make([]types.Grant, len(grants)),
-	}
-	if source != nil && destination != nil {
-		policy.Owner = &types.Owner{
-			ID:          destination.ID,
-			DisplayName: source.DisplayName,
-		}
-	}
-
-	for i, grant := range grants {
-		if grant.Grantee == nil {
-			return nil, errors.New("ACL grant has no grantee")
-		}
-
-		grantee := *grant.Grantee
-		if grantee.Type == types.TypeCanonicalUser && aws.ToString(grantee.ID) == "" {
-			return nil, errors.New("unable to identify the canonical user in the ACL grant")
-		}
-
-		if !preserve && grantee.ID != nil {
-			if source == nil || aws.ToString(source.ID) == "" {
-				return nil, errors.New("unable to identify the source ACL owner")
-			}
-			if *grantee.ID == *source.ID {
-				if destination == nil || aws.ToString(destination.ID) == "" {
-					return nil, errors.New("unable to identify the destination ACL owner")
-				}
-				grantee.ID = destination.ID
-			}
-		}
-
-		policy.Grants[i] = types.Grant{
-			Grantee:    &grantee,
-			Permission: grant.Permission,
-		}
-	}
-
-	return policy, nil
-}
-
 // MapAccessibleACL keeps all grants. If the owner changes, the new one gets full access too:
 // Chorus must be able to read the data again.
 func MapAccessibleACL(source *types.AccessControlPolicy, destination *types.Owner) (*types.AccessControlPolicy, error) {
-	policy, err := MapOwnersACL(source.Owner, source.Grants, destination, true)
+	policy, err := s3.MapOwnersACL(source.Owner, source.Grants, destination, true)
 	if err != nil || policy.Owner == nil {
 		return policy, err
 	}
 	if source.Owner == nil || aws.ToString(policy.Owner.ID) != aws.ToString(source.Owner.ID) {
-		grantOwnerAccess(policy)
+		s3.GrantOwnerAccess(policy)
 	}
 	return policy, nil
-}
-
-// RGW does not let an owner without a grant read the object.
-func grantOwnerAccess(policy *types.AccessControlPolicy) {
-	if policy.Owner == nil || aws.ToString(policy.Owner.ID) == "" {
-		return
-	}
-	owner := aws.ToString(policy.Owner.ID)
-	for _, grant := range policy.Grants {
-		if grant.Permission == types.PermissionFullControl && aws.ToString(grant.Grantee.ID) == owner {
-			return
-		}
-	}
-	policy.Grants = append(policy.Grants, types.Grant{
-		Grantee:    &types.Grantee{Type: types.TypeCanonicalUser, ID: &owner},
-		Permission: types.PermissionFullControl,
-	})
 }
 
 // sameObjectMetadata compares the metadata that a copy sets on an object. The user metadata is given separately because

@@ -15,6 +15,7 @@
 package cmd
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -22,6 +23,12 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
+)
+
+const (
+	replRawKey     = "example-only-key-32-bytes-long!!"
+	replPassphrase = "  test phrase: café = demo  "
+	replTransitKey = "${backupKeys:/keys/encrypted-backup:name}"
 )
 
 func TestChangedReplOptions(t *testing.T) {
@@ -190,6 +197,181 @@ func TestValidateReplOptionsUpdate(t *testing.T) {
 				return
 			}
 			r.ErrorContains(err, tt.wantErr)
+		})
+	}
+}
+
+func TestCLIReplicationEncryption(t *testing.T) {
+	r := require.New(t)
+	saved := &pb.Replication{
+		EncryptionMode: pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT.Enum(),
+		Format:         new("chorus-v1"),
+		Cipher:         new("chacha20-poly1305"),
+		KeyKind:        pb.KeyKind_KEY_KIND_TRANSIT.Enum(),
+		Names:          new("obfuscated"),
+		Opts: &pb.ReplicationOpts{
+			Tagging:  new(false),
+			Schedule: new("0 2 * * *"),
+		},
+	}
+	server, backend := newPolicyTestGateway(t, &policyTestServer{repl: saved})
+	out, err := runTestChorctl(t, server.URL, "repl", "add", "--help")
+	r.NoError(err, out)
+	r.Contains(out, `(default "chorus-v1")`)
+	r.Contains(out, "--obfuscate-names")
+	r.Empty(backend.takeRequests())
+
+	id := &pb.ReplicationID{
+		User:        "admin",
+		FromStorage: "main",
+		ToStorage:   "follower",
+	}
+	add := func(flags ...string) *pb.AddReplicationRequest {
+		t.Helper()
+		args := strings.Fields("repl add -f main -t follower -u admin")
+		out, err := runTestChorctl(t, server.URL, append(args, flags...)...)
+		r.NoError(err)
+		requests := backend.takeRequests()
+		r.Len(requests, 1)
+		req := requests[0].(*pb.AddReplicationRequest)
+		if key := req.Opts.GetKeyMaterial(); key != "" {
+			r.NotContains(out, key)
+		}
+		return req
+	}
+	r.True(proto.Equal(&pb.AddReplicationRequest{Id: id}, add()), "ordinary add must omit all encryption fields")
+
+	backup := add("--backup", "--encrypt-with-seed", replPassphrase, "--obfuscate-names")
+	r.Equal(pb.ReplicationMode_MODE_BACKUP, backup.Mode)
+	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT, backup.GetOpts().GetEncryptionMode())
+	r.True(backup.GetOpts().GetObfuscateNames())
+
+	t.Log("Encrypt all buckets on a schedule and hide object names")
+	request := add("--encrypt-with-key", replTransitKey, "--transit", "--obfuscate-names",
+		"--cipher", "chacha20-poly1305", "--tagging=false", "--schedule", "0 2 * * *")
+	r.True(proto.Equal(&pb.AddReplicationRequest{
+		Id: id,
+		Opts: &pb.ReplicationOpts{
+			Tagging:        saved.Opts.Tagging,
+			Schedule:       saved.Opts.Schedule,
+			EncryptionMode: saved.EncryptionMode,
+			KeyMaterial:    new(replTransitKey),
+			KeyKind:        saved.KeyKind,
+			Cipher:         saved.Cipher,
+			ObfuscateNames: new(true),
+		},
+	}, request), "encryption and schedule must be sent in the same options")
+
+	t.Log("Remove the schedule without sending the encryption settings")
+	out, err = runTestChorctl(t, server.URL, "repl", "update", "-f", "main", "-t", "follower", "-u", "admin", "--unset", "schedule")
+	r.NoError(err, out)
+	requests := backend.takeRequests()
+	r.Len(requests, 2)
+	r.True(proto.Equal(&pb.UpdateReplicationOptionsRequest{
+		Id:   id,
+		Opts: &pb.ReplicationOpts{Tagging: new(false)},
+	}, requests[1]))
+
+	t.Log("A raw key can be a literal or an existing file or KV reference")
+	for _, source := range []string{
+		"${files:/encrypted-backup.key}",
+		"${accounts:/backups/east:key}",
+		replRawKey,
+	} {
+		request := add("--encrypt-with-key", source).Opts
+		r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT, request.GetEncryptionMode())
+		r.Equal(source, request.GetKeyMaterial())
+		r.Equal(pb.KeyKind_KEY_KIND_RAW, request.GetKeyKind())
+		r.Nil(request.ObfuscateNames)
+		r.Nil(request.Format)
+		r.Nil(request.Cipher)
+	}
+
+	t.Log("Passphrases preserve whitespace and can be exactly 32 bytes")
+	for _, source := range []string{
+		"format",
+		replPassphrase,
+		replRawKey,
+		"${files:/encrypted-backup.passphrase}",
+		"${accounts:/backups/east:password}",
+	} {
+		request := add("--encrypt-with-seed", source, "--format=chorus-v1", "--obfuscate-names=false").Opts
+		r.Equal(source, request.GetKeyMaterial())
+		r.Equal(pb.KeyKind_KEY_KIND_SEED, request.GetKeyKind())
+		r.Equal("chorus-v1", request.GetFormat())
+		r.Equal(new(false), request.ObfuscateNames)
+	}
+
+	t.Log("Recovery leaves the name mode, format and cipher unset")
+	recovery := add("--from-bucket", "photos-archive", "--to-bucket", "photos-recovered", "--decrypt-with-key", replRawKey).Opts
+	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT, recovery.GetEncryptionMode())
+	r.Equal(pb.KeyKind_KEY_KIND_RAW, recovery.GetKeyKind())
+	r.Equal(replRawKey, recovery.GetKeyMaterial())
+	r.Nil(recovery.ObfuscateNames)
+	r.Nil(recovery.Format)
+	r.Nil(recovery.Cipher)
+	recovery = add("--decrypt-with-seed=--private.key").Opts
+	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT, recovery.GetEncryptionMode())
+	r.Equal(pb.KeyKind_KEY_KIND_SEED, recovery.GetKeyKind())
+	r.Equal("--private.key", recovery.GetKeyMaterial())
+}
+
+func TestCLIRejectsInvalidReplicationKey(t *testing.T) {
+	r := require.New(t)
+	server, backend := newPolicyTestGateway(t, &policyTestServer{})
+	out, err := runTestChorctl(t, server.URL, "repl", "add", "--tagging=private.key")
+	r.Error(err)
+	r.Contains(out, "--tagging")
+	r.NotContains(out, "private.key")
+	out, err = runTestChorctl(t, server.URL, "repl", "add", "--to")
+	r.Error(err)
+	r.Contains(out, "--to")
+	r.Empty(backend.takeRequests())
+	for _, flags := range []string{
+		"--to-bucket --obfuscate-names --to-bucket photos-archive",
+		"--to-bucket --decrypt-with-key=private.key",
+		"--to-bucket --encrypt-with-seed=private.key --to-bucket photos-archive",
+		"--config –decrypt-with-seed=private.key",
+		"--config -encrypt-with-key=private.key",
+		"-- encrypt-with-key private.key",
+		"–encrypt-with-key private.key",
+		"--from-bucket= --to-bucket= --encrypt-with-key=private.key",
+		"--to-bucket= --decrypt-with-key=private.key",
+		"--obfuscate-names",
+		"--obfuscate-names=false",
+		"--obfuscate-names=private.key",
+		"--decrypt-with-key=private.key --obfuscate-names=false",
+		"--encrypt-with-key=private.key --obfuscate-name",
+		"--encrypt-with-key=private.key --obfuscate-names --obfuscate-names=false",
+		"--transit=private.key",
+		"--encrypt-with-seed --tagging=false",
+		"--decrypt-with-seed --acl=false",
+		"--transit",
+		"--cipher=chacha20-poly1305",
+		"--format=chorus-v1",
+		"--encrypt-with-seed=private.key --format=chorus-v2",
+		"--encrypt-with-key=private.key --cipher=",
+		"--decrypt-with-key=private.key --cipher=aes-256-gcm-hkdf",
+		"--encrypt-with-key=private.key --format=",
+		"--backup --decrypt-with-key=private.key",
+		"--backup --decrypt-with-seed=private.key",
+		"--decrypt-with-seed=private.key --format=auto",
+		"--decrypt-with-key=private.key --encrypt-with-key=private.key",
+		"--encrypt-with-seed=private.key --encrypt-with-key=private.key",
+		"--encrypt-with-seed=private.key --transit",
+		"--decrypt-with-seed=private.key --transit",
+		"--encrypt-with-key=",
+		"--decrypt-with-seed=",
+		"--encrypt-with-seed=one --encrypt-with-seed=private.key",
+	} {
+		t.Run(flags, func(t *testing.T) {
+			r := require.New(t)
+			args := strings.Fields("repl add --from main --to follower --user admin --from-bucket photos --to-bucket photos-archive")
+			out, err := runTestChorctl(t, server.URL, append(args, strings.Fields(flags)...)...)
+			r.Zero(len(backend.takeRequests()), "invalid flags must not send a request")
+			r.Error(err, out)
+			r.Contains(out, "Run 'chorctl repl add --help'")
+			r.NotContains(out, "private.key")
 		})
 	}
 }

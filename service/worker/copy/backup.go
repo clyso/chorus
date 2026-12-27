@@ -39,7 +39,7 @@ import (
 	"github.com/clyso/chorus/pkg/s3client"
 )
 
-const RGWOwnerQueryParam = "rgwx-uid"
+const RGWOwnerQueryParam = s3.RGWOwnerQueryParam
 
 // backupObject with force also copies an object that the backup already has.
 func (r *S3CopySvc) backupObject(ctx context.Context, id entity.UniversalReplicationID, from, to File, resume Resume, force bool) error {
@@ -173,7 +173,7 @@ type backupCopy struct {
 // run stores what S3 cannot keep in the metadata of the object, or in a sidecar if it is too big.
 func (b *backupCopy) run(ctx context.Context, opts minio.PutObjectOptions, acl *types.AccessControlPolicy) error {
 	isOwnerDenied := false
-	if grants, ok := grantHeaders(acl); ok && b.toClient.Capabilities().SystemUser && !b.isUnknownOwner(acl.Owner) {
+	if grants, ok := s3.GrantHeaders(acl); ok && b.toClient.Capabilities().SystemUser && !b.isUnknownOwner(acl.Owner) {
 		ok, err := b.writeAsOwner(ctx, opts, acl, grants)
 		if ok {
 			return err
@@ -227,7 +227,7 @@ func (b *backupCopy) writeAsOwner(ctx context.Context, opts minio.PutObjectOptio
 }
 
 func (b *backupCopy) write(ctx context.Context, opts minio.PutObjectOptions, grants map[string]string) (info minio.UploadInfo, resumed bool, err error) {
-	metadata, sidecar, err := b.values.encode(metadataLimit(b.provider) - metadataSize(grants))
+	metadata, sidecar, err := b.values.encode(metadataLimit(b.provider) - s3.MetadataSize(grants))
 	if err != nil {
 		return minio.UploadInfo{}, false, err
 	}
@@ -283,7 +283,7 @@ func originalACL(ctx context.Context, client s3client.Client, from File) (*types
 		zerolog.Ctx(ctx).Warn().Err(err).Msg(aclMessage(ctx, "object owner and ACL are not copied: unable to get them", "unable to get it from the backup"))
 		return nil, nil
 	}
-	if IsMinIOPlaceholderACL(acl.Owner, acl.Grants) {
+	if s3.IsMinIOPlaceholderACL(acl.Owner, acl.Grants) {
 		return nil, nil
 	}
 	return &types.AccessControlPolicy{Owner: acl.Owner, Grants: acl.Grants}, nil
@@ -294,12 +294,12 @@ func putBackupACL(ctx context.Context, client s3client.Client, to File, source *
 	if err != nil || current == nil {
 		return err
 	}
-	policy, err := MapOwnersACL(source.Owner, source.Grants, current.Owner, features.PreserveACLGrants(ctx))
+	policy, err := s3.MapOwnersACL(source.Owner, source.Grants, current.Owner, features.PreserveACLGrants(ctx))
 	if err != nil {
 		return fmt.Errorf("unable to map object ACL: %w", err)
 	}
 	// the original owner can have no grant
-	grantOwnerAccess(policy)
+	s3.GrantOwnerAccess(policy)
 	return putACL(ctx, client, to, policy)
 }
 

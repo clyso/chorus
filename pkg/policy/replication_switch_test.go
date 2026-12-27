@@ -371,12 +371,27 @@ func Test_policySvc_SetDowntimeReplicationSwitch(t *testing.T) {
 		bucketReplAgent     string
 	}
 	tests := []struct {
-		name    string
-		before  before
-		policy  entity.UniversalReplicationID
-		opts    *entity.ReplicationSwitchDowntimeOpts
-		wantErr error
+		name     string
+		before   before
+		policy   entity.UniversalReplicationID
+		userOpts entity.ReplicationOptions
+		opts     *entity.ReplicationSwitchDowntimeOpts
+		wantErr  error
 	}{
+		{
+			name: "user replication encrypts objects",
+			before: before{
+				userRepl:         new(entity.NewUserReplicationPolicy("user", "main", "follower")),
+				userReplInitDone: true,
+			},
+			userOpts: entity.ReplicationOptions{Encryption: &entity.ReplicationEncryption{
+				Format:       entity.FormatChorusV1,
+				KeyReference: replicationKey,
+			}},
+			policy:  testUserReplID,
+			opts:    validSwitch,
+			wantErr: dom.ErrInvalidArg,
+		},
 		{
 			name: "ok: bucket switch",
 			before: before{
@@ -685,7 +700,7 @@ func Test_policySvc_SetDowntimeReplicationSwitch(t *testing.T) {
 			ctx := t.Context()
 
 			if tt.before.userRepl != nil {
-				_, err := svc.AddUserReplicationPolicy(ctx, *tt.before.userRepl, entity.ReplicationOptions{})
+				_, err := svc.AddUserReplicationPolicy(ctx, *tt.before.userRepl, tt.userOpts)
 				r.NoError(err)
 				if tt.before.userReplHasSwitch {
 					uid := entity.UniversalFromUserReplication(*tt.before.userRepl)
@@ -721,6 +736,10 @@ func Test_policySvc_SetDowntimeReplicationSwitch(t *testing.T) {
 				routeAfter, err := svc.getRoutingForReplication(ctx, tt.policy)
 				r.NoError(err)
 				r.EqualValues(routeBefore, routeAfter)
+				if !tt.before.userReplHasSwitch && !tt.before.bucketReplHasSwitch {
+					_, err = svc.GetReplicationSwitchInfo(ctx, tt.policy)
+					r.ErrorIs(err, dom.ErrNotFound)
+				}
 				return
 			}
 			r.NoError(err)
@@ -766,12 +785,28 @@ func Test_policySvc_AddZeroDowntimeSwitch(t *testing.T) {
 		replInitDone        bool
 	}
 	tests := []struct {
-		name    string
-		before  before
-		policy  entity.UniversalReplicationID
-		opts    *entity.ReplicationSwitchZeroDowntimeOpts
-		wantErr error
+		name     string
+		before   before
+		policy   entity.UniversalReplicationID
+		userOpts entity.ReplicationOptions
+		opts     *entity.ReplicationSwitchZeroDowntimeOpts
+		wantErr  error
 	}{
+		{
+			name: "user replication decrypts objects",
+			before: before{
+				userRepl:     new(entity.NewUserReplicationPolicy("user", "main", "follower")),
+				replInitDone: true,
+			},
+			userOpts: entity.ReplicationOptions{Encryption: &entity.ReplicationEncryption{
+				Format:       entity.FormatAuto,
+				Decrypt:      true,
+				KeyReference: replicationKey,
+			}},
+			policy:  testUserReplID,
+			opts:    validSwitch,
+			wantErr: dom.ErrInvalidArg,
+		},
 		{
 			name: "ok: bucket switch",
 			before: before{
@@ -1133,7 +1168,7 @@ func Test_policySvc_AddZeroDowntimeSwitch(t *testing.T) {
 			ctx := t.Context()
 
 			if tt.before.userRepl != nil {
-				_, err := svc.AddUserReplicationPolicy(ctx, *tt.before.userRepl, entity.ReplicationOptions{})
+				_, err := svc.AddUserReplicationPolicy(ctx, *tt.before.userRepl, tt.userOpts)
 				r.NoError(err)
 				if tt.before.userReplHasSwitch {
 					uid := entity.UniversalFromUserReplication(*tt.before.userRepl)
@@ -1175,6 +1210,13 @@ func Test_policySvc_AddZeroDowntimeSwitch(t *testing.T) {
 			err = svc.AddZeroDowntimeReplicationSwitch(ctx, tt.policy, tt.opts)
 			if tt.wantErr != nil {
 				r.ErrorIs(err, tt.wantErr)
+				routeAfter, err := svc.getRoutingForReplication(ctx, tt.policy)
+				r.NoError(err)
+				r.Equal(routeBefore, routeAfter)
+				if !tt.before.userReplHasSwitch && !tt.before.bucketReplHasSwitch {
+					_, err = svc.GetReplicationSwitchInfo(ctx, tt.policy)
+					r.ErrorIs(err, dom.ErrNotFound)
+				}
 				return
 			}
 			r.NoError(err)
