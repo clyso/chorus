@@ -38,6 +38,7 @@ import (
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/log"
+	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/replication"
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/s3client"
@@ -72,11 +73,27 @@ type bucketBackup struct {
 	fromBucket string
 	toBucket   string
 	prefix     string
+	id         entity.UniversalReplicationID
+	opts       copy.Options
+	status     copy.ReplicationStatusFunc
 }
 
-func (s *svc) newBucketBackup(from, to s3client.Client, id entity.UniversalReplicationID, bucket string) *bucketBackup {
+func (s *svc) newBucketBackup(from, to s3client.Client, id entity.UniversalReplicationID, bucket string, opts copy.Options) *bucketBackup {
 	fromBucket, toBucket := id.FromToBuckets(bucket)
-	return &bucketBackup{from: from, to: to, fromBucket: fromBucket, toBucket: toBucket, prefix: s.conf.BackupPrefix}
+	return &bucketBackup{
+		from:       from,
+		to:         to,
+		fromBucket: fromBucket,
+		toBucket:   toBucket,
+		prefix:     s.conf.BackupPrefix,
+		id:         id,
+		opts:       opts,
+		status:     s.policySvc.GetReplicationGenerationAndStatus,
+	}
+}
+
+func (b *bucketBackup) check(ctx context.Context) error {
+	return b.opts.CheckReplication(ctx, b.id, b.status)
 }
 
 // skipBackupPrefix tells whether an object has to be skipped because its name is reserved for Chorus in a backup.
@@ -94,9 +111,9 @@ func (s *svc) skipBackupPrefix(ctx context.Context, object string) bool {
 }
 
 func (s *svc) backupBucketSettings(ctx context.Context, fromClient, toClient s3client.Client, id entity.UniversalReplicationID, bucket string,
-	versioning mclient.BucketVersioningConfiguration) error {
-	b := s.newBucketBackup(fromClient, toClient, id, bucket)
-	return s.updateBucketSettings(ctx, id, b, func(saved *bucketSettings, exists bool) error {
+	versioning mclient.BucketVersioningConfiguration, opts copy.Options) error {
+	b := s.newBucketBackup(fromClient, toClient, id, bucket, opts)
+	return s.updateBucketSettings(ctx, b, func(saved *bucketSettings, exists bool) error {
 		if exists {
 			sourceHasObjects, err := hasObjects(ctx, b.from, b.fromBucket, "", false)
 			if err != nil {
@@ -120,7 +137,7 @@ func (s *svc) backupBucketSettings(ctx context.Context, fromClient, toClient s3c
 	})
 }
 
-func (s *svc) backupBucketEvent(ctx context.Context, id entity.UniversalReplicationID, bucket string, getMethod, putMethod s3.Method,
+func (s *svc) backupBucketEvent(ctx context.Context, id entity.UniversalReplicationID, bucket string, opts copy.Options, getMethod, putMethod s3.Method,
 	save func(*bucketBackup, context.Context, *bucketSettings) error) error {
 	logger := zerolog.Ctx(ctx)
 	if err := s.rateLimit(ctx, id.FromStorage(), s3.ListObjects, getMethod); err != nil {
@@ -135,8 +152,8 @@ func (s *svc) backupBucketEvent(ctx context.Context, id entity.UniversalReplicat
 	if err != nil {
 		return err
 	}
-	b := s.newBucketBackup(fromClient, toClient, id, bucket)
-	err = s.updateBucketSettings(ctx, id, b, func(saved *bucketSettings, exists bool) error {
+	b := s.newBucketBackup(fromClient, toClient, id, bucket, opts)
+	err = s.updateBucketSettings(ctx, b, func(saved *bucketSettings, exists bool) error {
 		if !exists {
 			// settings are saved when the backup of the bucket starts
 			logger.Info().Msg("skip bucket settings update: the backup bucket has no settings yet")
@@ -162,14 +179,14 @@ var errSettingsNotSaved = errors.New("bucket settings are not saved yet")
 
 // update runs under the lock of the backup bucket and must read the source itself, so that the last writer has the
 // latest values.
-func (s *svc) updateBucketSettings(ctx context.Context, id entity.UniversalReplicationID, b *bucketBackup, update func(saved *bucketSettings, exists bool) error) error {
-	lock, err := s.bucketLocker.Lock(ctx, entity.NewBucketLockID(id.ToStorage(), b.toBucket))
+func (s *svc) updateBucketSettings(ctx context.Context, b *bucketBackup, update func(saved *bucketSettings, exists bool) error) error {
+	lock, err := s.bucketLocker.Lock(ctx, entity.NewBucketLockID(b.id.ToStorage(), b.toBucket))
 	if err != nil {
 		return err
 	}
 	defer lock.Release(ctx)
 	return lock.Do(ctx, bucketSettingsLockInterval, func() error {
-		before, err := b.readSettings(ctx)
+		before, err := b.loadSettings(ctx)
 		if err != nil {
 			return err
 		}
@@ -187,6 +204,10 @@ func (s *svc) updateBucketSettings(ctx context.Context, id entity.UniversalRepli
 		if bytes.Equal(before, after) {
 			return nil
 		}
+
+		if b.opts.Encryption != nil {
+			return b.opts.WriteBackupSettings(ctx, b.id, objstore.WrapS3common(b.to), b.toBucket, after, b.status)
+		}
 		return b.writeSettings(ctx, after)
 	})
 }
@@ -201,8 +222,15 @@ func decodeBucketSettings(data []byte) (res bucketSettings, err error) {
 	return res, nil
 }
 
+// Encrypted rollback writes the verified settings bytes without encrypting them again.
 func (b *bucketBackup) writeSettings(ctx context.Context, data []byte) error {
-	_, err := b.to.S3().PutObject(ctx, b.toBucket, b.settingsKey(), bytes.NewReader(data), int64(len(data)), mclient.PutObjectOptions{ContentType: "application/json"})
+	contentType := "application/json"
+	if b.opts.Encryption != nil {
+		contentType = "application/octet-stream"
+	}
+
+	client := objstore.WrapS3common(b.to)
+	err := client.PutObject(ctx, b.toBucket, b.settingsKey(), bytes.NewReader(data), uint64(len(data)), objstore.WithContentType(contentType))
 	if err != nil {
 		return fmt.Errorf("unable to save bucket settings: %w", err)
 	}
@@ -213,7 +241,14 @@ func (b *bucketBackup) settingsKey() string {
 	return replication.BackupSettingsKey(b.prefix)
 }
 
-// readSettings returns nil if there is no settings object.
+func (b *bucketBackup) loadSettings(ctx context.Context) ([]byte, error) {
+	if enc := b.opts.Encryption; enc != nil {
+		return enc.ReadBackupSettings(ctx, objstore.WrapS3common(b.to), b.toBucket)
+	}
+	return b.readSettings(ctx)
+}
+
+// readSettings returns the original bytes for rollback, or nil if there is no settings object.
 func (b *bucketBackup) readSettings(ctx context.Context) ([]byte, error) {
 	body, _, _, err := b.to.S3().GetObjectStream(ctx, b.toBucket, b.settingsKey(), mclient.GetObjectOptions{})
 	if err != nil {
@@ -284,6 +319,9 @@ func (b *bucketBackup) saveTags(ctx context.Context, saved *bucketSettings) erro
 		return retryOrLog(ctx, err, "bucket tags are not backed up: unable to get them")
 	}
 
+	if err := b.check(ctx); err != nil {
+		return err
+	}
 	saved.Tags = nil
 	if len(bucketTags) == 0 {
 		err = b.to.S3().RemoveBucketTagging(ctx, b.toBucket)
@@ -306,9 +344,15 @@ func (b *bucketBackup) saveCORS(ctx context.Context, saved *bucketSettings) erro
 		// a storage without CORS support can take the DELETE for a bucket delete
 		current, err := b.to.S3().GetBucketCors(ctx, b.toBucket)
 		if err == nil && current != nil {
+			if err := b.check(ctx); err != nil {
+				return err
+			}
 			err = b.to.S3().SetBucketCors(ctx, b.toBucket, nil)
 		}
 		return retryOrLog(ctx, err, "unable to remove CORS of the backup bucket")
+	}
+	if err := b.check(ctx); err != nil {
+		return err
 	}
 	err = b.to.S3().SetBucketCors(ctx, b.toBucket, config)
 	if err != nil {
@@ -325,7 +369,7 @@ func (b *bucketBackup) saveACL(ctx context.Context, saved *bucketSettings) error
 	if err != nil {
 		return retryOrLog(ctx, err, "bucket ACL is not backed up: unable to get it")
 	}
-	if copy.IsMinIOPlaceholderACL(acl.Owner, acl.Grants) {
+	if s3.IsMinIOPlaceholderACL(acl.Owner, acl.Grants) {
 		saved.ACL = nil
 		return nil
 	}
@@ -409,8 +453,8 @@ func isTemporaryS3Err(err error) bool {
 }
 
 // deleteBackupBucket returns an error and removes nothing if the bucket has objects that are not of Chorus.
-func (s *svc) deleteBackupBucket(ctx context.Context, id entity.UniversalReplicationID, b *bucketBackup) error {
-	lock, err := s.bucketLocker.Lock(ctx, entity.NewBucketLockID(id.ToStorage(), b.toBucket))
+func (s *svc) deleteBackupBucket(ctx context.Context, b *bucketBackup) error {
+	lock, err := s.bucketLocker.Lock(ctx, entity.NewBucketLockID(b.id.ToStorage(), b.toBucket))
 	if err != nil {
 		return err
 	}
@@ -429,18 +473,28 @@ func (s *svc) deleteBackupBucket(ctx context.Context, id entity.UniversalReplica
 		if notEmpty {
 			return errors.New("unable to delete backup bucket: it still has objects")
 		}
-		settings, err := b.readSettings(ctx)
+
+		var settings []byte
+		if enc := b.opts.Encryption; enc != nil {
+			settings, err = enc.BackupSettingsForRollback(ctx, objstore.WrapS3common(b.to), b.toBucket)
+		} else {
+			settings, err = b.readSettings(ctx)
+		}
 		if err != nil {
 			return err
 		}
-		if err := b.removeObjects(ctx, withVersions, func(key string) bool { return key != b.settingsKey() }); err != nil {
+
+		if _, err := b.removeObjects(ctx, withVersions, func(key string) bool { return key != b.settingsKey() }); err != nil {
 			return err
 		}
-		err = b.removeObjects(ctx, withVersions, func(key string) bool { return key == b.settingsKey() })
+		attempted, err := b.removeObjects(ctx, withVersions, func(key string) bool { return key == b.settingsKey() })
+		if err == nil {
+			err = b.check(ctx)
+		}
 		if err == nil {
 			err = b.to.S3().RemoveBucket(ctx, b.toBucket)
 		}
-		if err != nil && settings != nil {
+		if err != nil && attempted && settings != nil {
 			// e.g. an object was copied after the check
 			if restoreErr := b.writeSettings(context.WithoutCancel(ctx), settings); restoreErr != nil {
 				return errors.Join(err, restoreErr)
@@ -450,20 +504,24 @@ func (s *svc) deleteBackupBucket(ctx context.Context, id entity.UniversalReplica
 	})
 }
 
-func (b *bucketBackup) removeObjects(ctx context.Context, withVersions bool, match func(key string) bool) error {
+func (b *bucketBackup) removeObjects(ctx context.Context, withVersions bool, match func(key string) bool) (attempted bool, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	for object := range b.to.S3().ListObjects(ctx, b.toBucket, mclient.ListObjectsOptions{Prefix: b.prefix, Recursive: true, WithVersions: withVersions}) {
 		if object.Err != nil {
-			return fmt.Errorf("unable to list Chorus objects in backup bucket: %w", object.Err)
+			return attempted, fmt.Errorf("unable to list Chorus objects in backup bucket: %w", object.Err)
 		}
 		if !match(object.Key) {
 			continue
 		}
+		if err := b.check(ctx); err != nil {
+			return attempted, err
+		}
+		attempted = true
 		err := b.to.S3().RemoveObject(ctx, b.toBucket, object.Key, mclient.RemoveObjectOptions{VersionID: object.VersionID})
 		if err != nil {
-			return fmt.Errorf("unable to delete %q from backup bucket: %w", object.Key, err)
+			return attempted, fmt.Errorf("unable to delete %q from backup bucket: %w", object.Key, err)
 		}
 	}
-	return ctx.Err()
+	return attempted, ctx.Err()
 }

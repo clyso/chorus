@@ -217,8 +217,8 @@ func restoreAsOwner(ctx context.Context, client s3client.Client, to File, acl *t
 	owner := aws.ToString(acl.Owner.ID)
 	setOwner(&opts, owner)
 	metadata := opts.UserMetadata
-	grants, withGrants := grantHeaders(acl)
-	withGrants = withGrants && metadataSize(metadata)+metadataSize(grants) <= cephMetadataLimit
+	grants, withGrants := s3.GrantHeaders(acl)
+	withGrants = withGrants && s3.MetadataSize(metadata, grants) <= s3.RGWMetadataLimit
 	if withGrants {
 		opts.UserMetadata = map[string]string{}
 		maps.Copy(opts.UserMetadata, metadata)

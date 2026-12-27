@@ -10,11 +10,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gophercloud/gophercloud/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/clyso/chorus/pkg/dom"
@@ -25,6 +27,11 @@ import (
 )
 
 const (
+	testObjectETag       = `"snapshot"`
+	testObjectData       = "abcdefghijklmnop"
+	testObjectType       = "application/x-sample"
+	testObjectBucket     = "bucket"
+	testObjectName       = "item"
 	concurrentMigrations = 50
 	registryStartupLimit = 10 * time.Second
 	regionForProbe       = "us-east-1"
@@ -43,11 +50,7 @@ type listStub struct {
 }
 
 func (s *listStub) ListObjects(_ context.Context, _ string, opts ...func(o *commonListOptions)) iter.Seq2[CommonObjectInfo, error] {
-	listOpts := &commonListOptions{}
-	for _, opt := range opts {
-		opt(listOpts)
-	}
-	s.prefix = listOpts.prefix
+	s.prefix = listOptions(opts).prefix
 	return func(yield func(CommonObjectInfo, error) bool) {
 		for _, object := range s.listed {
 			if !yield(object, nil) {
@@ -321,4 +324,420 @@ func TestRegistryUsesCurrentCredentials(t *testing.T) {
 	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
 	r.Nil(missing)
 	r.EqualValues(2, probes.Load())
+}
+
+type objectProvider struct {
+	storageType   dom.StorageType
+	versionParam  string
+	versionHeader string
+	metaPrefix    string
+}
+
+var s3Provider = objectProvider{
+	storageType:   dom.S3,
+	versionParam:  "versionId",
+	versionHeader: "X-Amz-Version-Id",
+	metaPrefix:    "X-Amz-Meta-",
+}
+
+var swiftProvider = objectProvider{
+	storageType:   dom.Swift,
+	versionParam:  "version-id",
+	versionHeader: "X-Object-Version-Id",
+	metaPrefix:    "X-Object-Meta-",
+}
+
+var objectProviders = []objectProvider{
+	s3Provider,
+	swiftProvider,
+}
+
+func (p objectProvider) client(t *testing.T, handler http.HandlerFunc) Common {
+	t.Helper()
+	if p.storageType == dom.Swift {
+		server := httptest.NewServer(handler)
+		t.Cleanup(server.Close)
+		return WrapSwiftCommon(&gophercloud.ServiceClient{
+			ProviderClient: &gophercloud.ProviderClient{},
+			Endpoint:       server.URL + "/",
+		})
+	}
+	return WrapS3common(newS3TestClient(t, handler))
+}
+
+func TestGetObjectRevision(t *testing.T) {
+	for _, provider := range objectProviders {
+		t.Run(string(provider.storageType), func(t *testing.T) {
+			for _, version := range []string{
+				"",
+				"null",
+				"v2",
+			} {
+				t.Run("version="+version, func(t *testing.T) {
+					r := require.New(t)
+					client := provider.client(t, func(w http.ResponseWriter, req *http.Request) {
+						match := testObjectETag
+						id := ""
+						if version == "v2" {
+							match = ""
+							id = version
+						}
+
+						if req.Header.Get("If-Match") != match || req.URL.Query().Get(provider.versionParam) != id || req.Header.Get("Range") != "bytes=0-5" {
+							t.Error("unexpected object selection")
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+
+						w.Header().Set("ETag", testObjectETag)
+						w.Header().Set(provider.versionHeader, version)
+						w.Header().Set("Content-Type", testObjectType)
+						w.Header().Set("Content-Encoding", "")
+						w.Header().Set(provider.metaPrefix+"Review", "canary")
+						w.Header().Set("Content-Range", "bytes 0-5/16")
+						w.WriteHeader(http.StatusPartialContent)
+						_, _ = io.WriteString(w, testObjectData[:6])
+					})
+
+					info := CommonObjectInfo{
+						Key:       testObjectName,
+						Etag:      "snapshot",
+						VersionID: version,
+						Size:      uint64(len(testObjectData)),
+					}
+
+					body, err := client.GetObject(t.Context(), testObjectBucket, info.Key, WithRevision(info), WithRange(0, 6))
+					r.NoError(err)
+
+					r.Equal(ObjectHeaders{
+						VersionID:       version,
+						ContentType:     new(testObjectType),
+						ContentEncoding: new(""),
+						Metadata:        map[string]string{"review": "canary"},
+					}, body.Headers())
+					data, err := io.ReadAll(body)
+					r.NoError(err)
+					r.Equal(testObjectData[:6], string(data))
+					r.NoError(body.Close())
+					_, err = body.Read(make([]byte, 1))
+					r.ErrorIs(err, io.ErrClosedPipe)
+				})
+			}
+		})
+	}
+}
+
+func TestGetObjectRejectsChangedRevision(t *testing.T) {
+	for _, provider := range objectProviders {
+		t.Run(string(provider.storageType), func(t *testing.T) {
+			r := require.New(t)
+
+			client := provider.client(t, func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("ETag", testObjectETag)
+				w.Header().Set("Content-Length", "0")
+			})
+			for _, stale := range []CommonObjectInfo{
+				{Etag: "changed"},
+				{
+					Etag: testObjectETag,
+					Size: 1,
+				},
+				{VersionID: "v2"},
+				{
+					VersionID: "null",
+					Etag:      testObjectETag,
+				},
+			} {
+				reader, err := client.GetObject(t.Context(), testObjectBucket, testObjectName, WithRevision(stale))
+				r.ErrorIs(err, dom.ErrStorageUnavailable)
+				r.True(reader == nil)
+			}
+
+			current := CommonObjectInfo{Etag: testObjectETag}
+			_, err := client.GetObject(t.Context(), testObjectBucket, testObjectName, WithRevision(CommonObjectInfo{}))
+			r.ErrorIs(err, dom.ErrInvalidArg)
+			_, err = client.GetObject(t.Context(), testObjectBucket, testObjectName, WithRevision(current), WithVersionID("v2"))
+			r.ErrorIs(err, dom.ErrInvalidArg)
+			_, err = client.GetObject(t.Context(), testObjectBucket, testObjectName, WithRevision(current), WithRange(0, 1))
+			r.ErrorIs(err, dom.ErrInvalidArg)
+			body, err := client.GetObject(t.Context(), testObjectBucket, testObjectName, WithRevision(current))
+			r.NoError(err)
+			data, err := io.ReadAll(body)
+			r.NoError(err)
+			r.Empty(data)
+			r.NoError(body.Close())
+		})
+	}
+}
+
+func TestObjectWriter(t *testing.T) {
+	for _, provider := range objectProviders {
+		t.Run(string(provider.storageType), func(t *testing.T) {
+			r := require.New(t)
+			ctx := t.Context()
+			var published atomic.Int32
+
+			client := provider.client(t, func(w http.ResponseWriter, req *http.Request) {
+				published.Add(1)
+				data, err := io.ReadAll(req.Body)
+				if err != nil || req.Method != http.MethodPut || string(data) != "example" ||
+					req.Header.Get("Content-Type") != testObjectType || req.Header.Get("Content-Disposition") != "inline" ||
+					req.Header.Get("Content-Encoding") != "identity" || req.Header.Get("Cache-Control") != "no-cache" ||
+					req.Header.Get(provider.metaPrefix+"Review") != "canary" {
+					t.Error("object body or metadata did not match the source")
+				}
+				w.Header().Set("ETag", testObjectETag)
+				w.Header().Set(provider.versionHeader, "written")
+				if provider.storageType == dom.Swift {
+					w.WriteHeader(http.StatusCreated)
+				}
+			})
+
+			headers := ObjectHeaders{
+				ContentType:        new(testObjectType),
+				ContentDisposition: new("inline"),
+				ContentEncoding:    new("identity"),
+				CacheControl:       new("no-cache"),
+				Metadata:           map[string]string{"review": "canary"},
+			}
+
+			open := func() ObjectWriter {
+				w, err := client.NewObjectWriter(ctx, testObjectBucket, testObjectName, uint64(len("example")), headers, ObjectWriteOptions{})
+				r.NoError(err)
+				return w
+			}
+
+			for _, data := range []string{
+				"example",
+				"short",
+				"too long",
+			} {
+				w := open()
+				_, err := io.WriteString(w, data)
+				switch data {
+				case "example":
+					r.NoError(err)
+				case "short":
+					r.NoError(err)
+					_, err = w.Commit(ctx)
+					r.ErrorIs(err, dom.ErrStorageUnavailable)
+				default:
+					r.ErrorIs(err, dom.ErrInvalidArg)
+					_, err = w.Commit(ctx)
+					r.Error(err)
+				}
+
+				r.NoError(w.Abort(ctx))
+				r.NoError(w.Abort(ctx))
+				_, err = w.Commit(ctx)
+				r.Error(err)
+			}
+
+			w := open()
+			_, err := io.WriteString(w, "example")
+			r.NoError(err)
+			r.Zero(published.Load())
+
+			info, err := w.Commit(ctx)
+			r.NoError(err)
+			r.Equal("written", info.VersionID)
+			r.Equal(testObjectName, info.Key)
+			r.EqualValues(len("example"), info.Size)
+			r.Equal(strings.Trim(testObjectETag, `"`), info.Etag)
+
+			r.NoError(w.Abort(ctx))
+			_, err = w.Commit(ctx)
+			r.Error(err)
+			r.EqualValues(1, published.Load())
+		})
+	}
+}
+
+func TestListObjectPrefixes(t *testing.T) {
+	for _, provider := range objectProviders {
+		t.Run(string(provider.storageType), func(t *testing.T) {
+			r := require.New(t)
+			var calls atomic.Int32
+
+			client := provider.client(t, func(w http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				q := req.URL.Query()
+				if q.Get("delimiter") != "/" {
+					t.Error("missing delimiter")
+				}
+				if provider.storageType == dom.Swift {
+					if limit := q.Get("limit"); limit != "2" {
+						t.Errorf("limit = %q, want 2", limit)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					switch q.Get("marker") {
+					case "":
+						_, _ = io.WriteString(w, `[{"name":"folder/"},{"subdir":"one/"}]`)
+					case "one/":
+						_, _ = io.WriteString(w, `[{"subdir":"two/"}]`)
+					default:
+						_, _ = io.WriteString(w, "[]")
+					}
+					return
+				}
+				if limit := q.Get("max-keys"); limit != "2" {
+					t.Errorf("max-keys = %q, want 2", limit)
+				}
+				w.Header().Set("Content-Type", "application/xml")
+				if token := q.Get("continuation-token"); token == "" {
+					_, _ = io.WriteString(w, `<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken><Contents><Key>folder/</Key><Size>0</Size></Contents><CommonPrefixes><Prefix>one/</Prefix></CommonPrefixes></ListBucketResult>`)
+					return
+				} else if token != "next" {
+					t.Errorf("continuation-token = %q, want next", token)
+				}
+				_, _ = io.WriteString(w, `<ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>two/</Prefix></CommonPrefixes></ListBucketResult>`)
+			})
+			ctx := t.Context()
+			for entry, err := range client.ListObjects(ctx, testObjectBucket, WithLimit(2), WithDelimiter("/")) {
+				r.NoError(err)
+				r.Equal("folder/", entry.Key)
+				r.False(entry.IsPrefix)
+				break
+			}
+			r.EqualValues(1, calls.Load())
+
+			var entries []CommonObjectInfo
+			for entry, err := range client.ListObjects(ctx, testObjectBucket, WithLimit(2), WithDelimiter("/")) {
+				r.NoError(err)
+				entries = append(entries, entry)
+				r.LessOrEqual(len(entries), 3)
+			}
+			r.Equal([]CommonObjectInfo{
+				{Key: "folder/"},
+				{
+					Key:      "one/",
+					IsPrefix: true,
+				},
+				{
+					Key:      "two/",
+					IsPrefix: true,
+				},
+			}, entries)
+		})
+	}
+}
+
+func TestListObjectPrefixesEmptyAndSingle(t *testing.T) {
+	for _, provider := range objectProviders {
+		t.Run(string(provider.storageType), func(t *testing.T) {
+			r := require.New(t)
+
+			client := provider.client(t, func(w http.ResponseWriter, req *http.Request) {
+				q := req.URL.Query()
+				if provider.storageType == dom.Swift {
+					w.Header().Set("Content-Type", "application/json")
+					if q.Get("prefix") == "empty" || q.Get("marker") != "" {
+						_, _ = io.WriteString(w, "[]")
+						return
+					}
+					_, _ = io.WriteString(w, `[{"subdir":"one/"}]`)
+					return
+				}
+				if q.Get("prefix") == "empty" {
+					_, _ = io.WriteString(w, `<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`)
+					return
+				}
+				_, _ = io.WriteString(w, `<ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>one/</Prefix></CommonPrefixes></ListBucketResult>`)
+			})
+			for _, err := range client.ListObjects(t.Context(), testObjectBucket, WithDelimiter("/"), WithPrefix("empty")) {
+				r.FailNow("unexpected entry in an empty listing", "error %v", err)
+			}
+
+			var entries []CommonObjectInfo
+			for info, err := range client.ListObjects(t.Context(), testObjectBucket, WithDelimiter("/")) {
+				r.NoError(err)
+				entries = append(entries, info)
+				r.Len(entries, 1)
+			}
+			r.Equal([]CommonObjectInfo{{
+				Key:      "one/",
+				IsPrefix: true,
+			}}, entries)
+		})
+	}
+}
+
+func TestSwiftWriterRejectsUnsupportedProperties(t *testing.T) {
+	r := require.New(t)
+	client := swiftProvider.client(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("unsupported writes must fail locally")
+	})
+	for _, h := range []ObjectHeaders{
+		{Metadata: map[string]string{"review_field": "canary"}},
+		{Metadata: map[string]string{
+			"review": "first",
+			"Review": "second",
+		}},
+		{ContentLanguage: new("de")},
+		{ContentType: new("")},
+		{Expires: new(time.Now())},
+	} {
+		_, err := client.NewObjectWriter(t.Context(), testObjectBucket, testObjectName, 0, h, ObjectWriteOptions{})
+		r.ErrorIs(err, dom.ErrNotImplemented)
+	}
+	for _, opts := range []ObjectWriteOptions{
+		{Tags: map[string]string{"tag": "value"}},
+		{ACL: &dom.ObjectACL{Owner: "owner"}},
+		{KeepOwner: true},
+		{VersionID: "original"},
+	} {
+		_, err := client.NewObjectWriter(t.Context(), testObjectBucket, testObjectName, 0, ObjectHeaders{}, opts)
+		r.ErrorIs(err, dom.ErrNotImplemented)
+	}
+	supported, err := client.SupportsObjectTags(t.Context(), testObjectBucket, testObjectName)
+	r.NoError(err)
+	r.False(supported)
+	_, err = client.NewObjectWriter(t.Context(), testObjectBucket, testObjectName, (16<<20)+1, ObjectHeaders{}, ObjectWriteOptions{})
+	r.ErrorIs(err, dom.ErrNotImplemented)
+}
+
+func TestSwiftObjectConfirmation(t *testing.T) {
+	ctx := t.Context()
+	client := swiftProvider.client(t, func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("ETag", testObjectETag)
+		if req.Method == http.MethodPut {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.WriteHeader(http.StatusNotModified)
+	})
+
+	t.Run("not modified", func(t *testing.T) {
+		r := require.New(t)
+		body, err := client.GetObject(ctx, testObjectBucket, testObjectName)
+		if body != nil {
+			r.NoError(body.Close())
+		}
+		r.ErrorIs(err, dom.ErrStorageUnavailable)
+	})
+
+	t.Run("accepted", func(t *testing.T) {
+		r := require.New(t)
+		writer, err := client.NewObjectWriter(ctx, testObjectBucket, testObjectName, 0, ObjectHeaders{}, ObjectWriteOptions{})
+		r.NoError(err)
+		_, err = writer.Commit(ctx)
+		r.ErrorIs(err, dom.ErrStorageUnavailable)
+		r.NoError(writer.Abort(ctx))
+	})
+}
+
+func TestSwiftRejectsObjectTagsAndGrants(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := swiftProvider.client(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("object tags and grants have no Swift equivalent")
+	})
+
+	_, err := client.ObjectTags(ctx, testObjectBucket, testObjectName)
+	r.ErrorIs(err, dom.ErrNotImplemented)
+	r.ErrorIs(client.SetObjectTags(ctx, testObjectBucket, testObjectName, nil), dom.ErrNotImplemented)
+
+	_, err = client.ObjectACL(ctx, testObjectBucket, testObjectName)
+	r.ErrorIs(err, dom.ErrNotImplemented)
+	r.ErrorIs(client.SetObjectACL(ctx, testObjectBucket, testObjectName, dom.ObjectACL{}, ObjectACLOptions{}), dom.ErrNotImplemented)
 }

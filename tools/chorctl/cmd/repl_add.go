@@ -18,10 +18,13 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/tools/chorctl/internal/api"
@@ -72,8 +75,46 @@ Restart the replication every day at 02:00 (worker's local time):
 Backup: lifecycle, policy, owner and ACL of the source buckets are saved in the
 destination buckets but not applied to them. Cannot be changed later, and a
 backup cannot be switched:
-  chorctl repl add --from main --to follower --user admin --backup --lifecycle --policy`,
+  chorctl repl add --from main --to follower --user admin --backup --lifecycle --policy
+
+Encryption is optional for current S3 objects. Choose one key or passphrase
+flag when adding the replication. Set --versioning=false if the worker copies
+all versions by default. Object names stay visible unless you add --obfuscate-names.
+For a migration with hidden names, disable --lifecycle and --policy.
+A decrypting migration leaves restored objects in place when the encrypted
+source objects are deleted.
+
+Encrypt a backup, restore it using the same key and return to backup.
+Check repl status and wait for each operation to finish before starting the next.
+  chorctl repl add -f main -t follower -u admin -b data --backup --versioning=false --encrypt-with-key '${files:/encrypted-backup.key}' --obfuscate-names
+  chorctl repl restore -f main -t follower -u admin -b data
+  chorctl repl end-restore -f main -t follower -u admin -b data
+
+Read the same 32-byte key from a file and Vault KV. Both must supply identical bytes.
+  chorctl repl add -f main -t follower -u admin -b data --encrypt-with-key '${files:/encrypted-backup.key}'
+  chorctl repl add -f follower -t main -u recovery -b data --to-bucket recovered --decrypt-with-key '${accounts:/backups/east:key}'
+
+Derive a key from a passphrase. Use exactly the same bytes in both directions.
+  chorctl repl add -f main -t follower -u admin -b data --obfuscate-names --encrypt-with-seed '${files:/encrypted-backup.passphrase}'
+  chorctl repl add -f follower -t main -u recovery -b data --to-bucket recovered --decrypt-with-seed '${accounts:/backups/east:password}'
+
+Use a Vault Transit key to wrap the data key. The worker encrypts each object.
+  chorctl repl add -f main -t follower -u admin -b data --encrypt-with-key '${backupKeys:/keys/encrypted-backup:name}' --transit --format chorus-v1 --cipher xchacha20-poly1305
+  chorctl repl add -f follower -t main -u recovery -b data --to-bucket recovered --decrypt-with-key '${backupKeys:/keys/encrypted-backup:name}' --transit
+
+Literal keys and passphrases can appear in shell history and require
+storage.dynamicCredentials.masterPassword on the worker. Public test values only.
+  chorctl repl add -f main -t follower -u admin -b data --encrypt-with-key 'example-only-key-32-bytes-long!!'
+  chorctl repl add -f follower -t main -u recovery -b data --to-bucket recovered --decrypt-with-key 'example-only-key-32-bytes-long!!'
+  chorctl repl add -f main -t follower -u admin -b data --encrypt-with-seed 'public example only'
+  chorctl repl add -f follower -t main -u recovery -b data --to-bucket recovered --decrypt-with-seed 'public example only'`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
+		if len(args) != 0 {
+			return fmt.Errorf("repl add accepts flags only")
+		}
+		if err := validateEncryptionFlags(cmd, os.Args[1:]); err != nil {
+			return err
+		}
 		if raToBucket != "" && raFromBucket == "" {
 			return fmt.Errorf("--from-bucket must be set when --to-bucket is set")
 		}
@@ -84,13 +125,7 @@ backup cannot be switched:
 		}
 		return nil
 	},
-	Run: func(cmd *cobra.Command, args []string) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		conn, client := newPolicyClient(ctx)
-		defer conn.Close()
-
+	RunE: func(cmd *cobra.Command, args []string) error {
 		id := buildReplicationID(raUser, raFrom, raTo, raFromBucket, raToBucket)
 		mode := pb.ReplicationMode_MODE_MIGRATION
 		if raBackup {
@@ -102,17 +137,37 @@ backup cannot be switched:
 			EventSource: raEventSourceVal,
 			Mode:        mode,
 		}
+		if err := setReplicationEncryption(cmd, req); err != nil {
+			return err
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		conn, client := newPolicyClient(ctx)
+		defer conn.Close()
 
 		_, err := client.AddReplication(ctx, req)
 		if err != nil {
 			api.PrintGrpcError(err)
 		}
 		fmt.Printf("Replication %s created.\n", api.ReplIDToString(id))
+		return nil
 	},
 }
 
 func init() {
 	replCmd.AddCommand(addCmd)
+	// Flag parsing errors can quote a mistyped key before PreRunE runs.
+	addCmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		if missing, ok := errors.AsType[*pflag.ValueRequiredError](err); ok {
+			return fmt.Errorf("missing value for --%s", missing.GetFlag().Name)
+		}
+		if invalid, ok := errors.AsType[*pflag.InvalidValueError](err); ok {
+			return fmt.Errorf("invalid value for --%s", invalid.GetFlag().Name)
+		}
+		return fmt.Errorf("invalid flags for repl add")
+	})
 	addCmd.Flags().StringVarP(&raFrom, "from", "f", "", "source storage name")
 	addCmd.Flags().StringVarP(&raTo, "to", "t", "", "destination storage name")
 	addCmd.Flags().StringVarP(&raUser, "user", "u", "", "replication user")
@@ -122,6 +177,7 @@ func init() {
 	addCmd.Flags().BoolVar(&raBackup, "backup", false, "create a backup: save bucket settings that can break the backup instead of applying them")
 	addReplOptionFlags(addCmd, raOpts)
 	addScheduleFlag(addCmd, &raSchedule)
+	addEncryptionFlags(addCmd)
 
 	if err := addCmd.MarkFlagRequired("from"); err != nil {
 		logrus.WithError(err).Fatal()

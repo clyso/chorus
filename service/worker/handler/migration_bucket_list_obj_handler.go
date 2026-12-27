@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/hibiken/asynq"
 	mclient "github.com/minio/minio-go/v7"
@@ -33,13 +34,17 @@ import (
 	"github.com/clyso/chorus/pkg/log"
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/tasks"
+	"github.com/clyso/chorus/service/worker/copy"
 )
 
-func (s *svc) HandleMigrationBucketListObj(ctx context.Context, t *asynq.Task) error {
+func (s *svc) HandleMigrationBucketListObj(ctx context.Context, t *asynq.Task, opts copy.Options) error {
 	// todo: aggregate task to not list multiple times
 	var p tasks.MigrateBucketListObjectsPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("HandleMigrationBucketListObj Unmarshal failed: %w: %w", err, asynq.SkipRetry)
+	}
+	if p.Versioned && opts.Encryption != nil {
+		return fmt.Errorf("encrypted replication requires current objects: %w", asynq.SkipRetry)
 	}
 	ctx = log.WithBucket(ctx, p.Bucket)
 	id := direction(ctx, p.ID)
@@ -86,6 +91,10 @@ func (s *svc) HandleMigrationBucketListObj(ctx context.Context, t *asynq.Task) e
 		}
 		if s.skipBackupPrefix(ctx, object.Key) {
 			continue
+		}
+		// Invalid UTF-8 would select a different object after JSON task encoding.
+		if opts.Encryption != nil && !utf8.ValidString(object.Key) {
+			return fmt.Errorf("invalid UTF-8 in object key: %w", asynq.SkipRetry)
 		}
 		isDir := object.Size == 0 && strings.HasSuffix(object.Key, "/")
 		logger.Debug().Str(log.Object, object.Key).Str("obj_version_id", object.VersionID).Bool("is_dir", isDir).Msg("migration bucket list obj: start processing object from the list")

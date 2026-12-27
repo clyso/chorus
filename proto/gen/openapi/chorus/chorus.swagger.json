@@ -510,7 +510,7 @@
     },
     "/replication/options": {
       "put": {
-        "summary": "Replaces all options of an existing replication, also those not set in\nopts. To change only some options, read the current ones with\nGetReplication and send them with your changes.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is archived, the schedule is not a\n  valid cron expression, or a schedule is set for a replication with a\n  switch.",
+        "summary": "Replaces all editable options, including those omitted from opts.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is archived, the schedule is not a\n  valid cron expression, or a schedule is set for a replication with a\n  switch. The options must also be compatible with the replication's\n  encryption settings.",
         "operationId": "Policy_UpdateReplicationOptions",
         "responses": {
           "200": {
@@ -579,7 +579,7 @@
     },
     "/replication/restart": {
       "put": {
-        "summary": "Restarts initial replication of given replication: copies source objects\nthat are missing on the destination or differ in ETag or size. Use it when\ndestination objects are missing or different, e.g. after fixing the cause\nof init_obj_failed or init_list_failed. Does not delete destination\nobjects deleted from the source. In MODE_RESTORE the restore runs again. A\nuser-level replication also replicates buckets created on the source\nwithout the Chorus proxy.\nIf the call fails, call it again.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is paused, archived or has a switch\n  in progress.",
+        "summary": "Restarts initial replication of given replication: copies source objects\nthat are missing on the destination or differ in ETag or size. Encrypted\nmigrations recopy all current objects. Encrypted backups and restores\nverify stored data and skip unchanged objects.\nWait for pending copies to finish before restarting. Use it when\ndestination objects are missing or different, e.g. after fixing the cause\nof init_obj_failed or init_list_failed. Does not delete destination\nobjects deleted from the source. In MODE_RESTORE the restore runs again. A\nuser-level replication also replicates buckets created on the source\nwithout the Chorus proxy.\nIf the call fails, call it again.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication is paused, archived or has a switch\n  in progress.",
         "operationId": "Policy_RestartReplication",
         "responses": {
           "200": {
@@ -614,7 +614,7 @@
     },
     "/replication/restore": {
       "put": {
-        "summary": "Copies a backup back to its source: buckets, all object versions and saved\nbucket settings. The replication changes to MODE_RESTORE and stays in it\nuntil EndRestore is called. Until then, changes of the source are not backed\nup and the schedule has no effect.\n- Source objects are overwritten if they differ from the backup, and kept if\nthe backup does not have them. If the version history of an object differs,\nall its source versions are replaced.\n- Version IDs and owners are restored only on Ceph RGW with a system user.\n- To run a restore with failures again, call RestartReplication.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication cannot be restored, see the message.\n  E.g. it is not a backup, it is paused, or it has unfinished tasks and\n  force is not set.\n  - INTERNAL: check the mode. In MODE_RESTORE, call RestartReplication. In\n  MODE_BACKUP, repeat the call, or call RestartReplication to continue the\n  backup.",
+        "summary": "Copies buckets, backed-up objects and saved bucket settings back to the\nsource. An encrypted backup uses its configured key to recover the current\nobjects and their original names. The replication stays in MODE_RESTORE\nuntil EndRestore is called. Until then, changes of the source are not\nbacked up and the schedule has no effect.\n- Objects that differ from the backup are overwritten. Objects missing\nfrom the backup stay on the source. When restoring version history,\nChorus replaces all source versions of an object if the histories differ.\n- Version IDs and owners are restored only on Ceph RGW with a system user.\n- To run a restore with failures again, call RestartReplication.\nErrors:\n  - NOT_FOUND: the replication does not exist.\n  - INVALID_ARGUMENT: the replication cannot be restored, see the message.\n  E.g. it is not a backup, it is paused, or it has unfinished tasks and\n  force is not set.\n  - INTERNAL: check the mode. In MODE_RESTORE, call RestartReplication. In\n  MODE_BACKUP, repeat the call, or call RestartReplication to continue the\n  backup.",
         "operationId": "Policy_RestoreReplication",
         "responses": {
           "200": {
@@ -684,7 +684,7 @@
     "/replication/switch": {
       "post": {
         "summary": "Schedules downtime window to switch source\u003c-\u003edestination replication\ntargets. See SwitchDowntimeOpts for downtime scheduling options.\nCan be edited if downtime window has not started yet.",
-        "description": "During downtime window all requests to replication target are blocked on\nchorus proxy. When all replication tasks are processed, chorus can perform\noptional data equality check and complete the switch. On completion, proxy\nunblocks requests to target and routes all requests to destination target.\n\nUnlike zero-downtime switch, downtime switch can perform optional data\nequality check and rollback to source target without data loss.\nRequirements:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - replication must not have a schedule (see ReplicationOpts)\n  - replication must be in MODE_MIGRATION\n  - switch is not started. Use DeleteBucketSwitch in this case.",
+        "description": "During downtime window all requests to replication target are blocked on\nchorus proxy. When all replication tasks are processed, chorus can perform\noptional data equality check and complete the switch. On completion, proxy\nunblocks requests to target and routes all requests to destination target.\n\nUnlike zero-downtime switch, downtime switch can perform optional data\nequality check and rollback to source target without data loss.\nRequirements:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - replication must have no schedule or encryption mode\n  - replication must be in MODE_MIGRATION\n  - switch is not started. Use DeleteBucketSwitch in this case.",
         "operationId": "Policy_SwitchWithDowntime",
         "responses": {
           "200": {
@@ -790,7 +790,7 @@
     "/replication/switch/zero-downtime": {
       "post": {
         "summary": "Switches source\u003c-\u003edestination replication targets without downtime.\nZero-downtime switch will take effect immediately on chorus proxy:\n- all writes will be now routed to replication destination\n- all reads will be routed to target with latest data\nWhen all replication tasks will be processed, switch will be completed and\nall reads and writes will be routed to destination target only.",
-        "description": "Unlike switch with downtime, zero-downtime switch is not checking bucket\ncontents on completion and cannot be aborted or reverted without risk of\ndata loss.\nRequirements for zero-downtime switch:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - replication must not have a schedule (see ReplicationOpts)\n  - replication must be in MODE_MIGRATION\n  - no existing switch must exist for given replication. Zero downtime\n  switch cannot be updated. Use DeleteBucketSwitch in this case.",
+        "description": "Unlike switch with downtime, zero-downtime switch is not checking bucket\ncontents on completion and cannot be aborted or reverted without risk of\ndata loss.\nRequirements for zero-downtime switch:\n  - replication must exist\n  - replication must be proxy-based (agent replication is not supported)\n  - for bucket-level replication, from/to bucket names must be the same\n  - replication must have no schedule or encryption mode\n  - replication must be in MODE_MIGRATION\n  - no existing switch must exist for given replication. Zero downtime\n  switch cannot be updated. Use DeleteBucketSwitch in this case.",
         "operationId": "Policy_SwitchWithZeroDowntime",
         "responses": {
           "200": {
@@ -1395,6 +1395,16 @@
         }
       }
     },
+    "chorusEncryptionMode": {
+      "type": "string",
+      "enum": [
+        "ENCRYPTION_MODE_NONE",
+        "ENCRYPTION_MODE_ENCRYPT",
+        "ENCRYPTION_MODE_DECRYPT"
+      ],
+      "default": "ENCRYPTION_MODE_NONE",
+      "description": " - ENCRYPTION_MODE_NONE: Unspecified. Omit the field instead of sending this value.\n - ENCRYPTION_MODE_ENCRYPT: Encrypt current objects on the destination.\n - ENCRYPTION_MODE_DECRYPT: Recover the original objects and names. Detect the format and cipher\nfrom each object. Deleting a source object leaves its restored copy\nin place."
+    },
     "chorusEndRestoreRequest": {
       "type": "object",
       "properties": {
@@ -1502,6 +1512,16 @@
           }
         }
       }
+    },
+    "chorusKeyKind": {
+      "type": "string",
+      "enum": [
+        "KEY_KIND_RAW",
+        "KEY_KIND_SEED",
+        "KEY_KIND_TRANSIT"
+      ],
+      "default": "KEY_KIND_RAW",
+      "description": " - KEY_KIND_RAW: A 32-byte key.\n - KEY_KIND_SEED: A passphrase from which to derive a key using Argon2id.\n - KEY_KIND_TRANSIT: A reference to a Vault Transit key. Backups and migrations with hidden\nnames also require permission to decrypt wrapped keys when encrypting."
     },
     "chorusListDiffChecksResponse": {
       "type": "object",
@@ -1719,6 +1739,25 @@
         "mode": {
           "$ref": "#/definitions/chorusReplicationMode",
           "description": "Changed only by RestoreReplication and EndRestore."
+        },
+        "encryptionMode": {
+          "$ref": "#/definitions/chorusEncryptionMode",
+          "description": "Current direction. An encrypted backup reports ENCRYPTION_MODE_DECRYPT\nduring restore. Omitted for replications without encryption."
+        },
+        "keyKind": {
+          "$ref": "#/definitions/chorusKeyKind"
+        },
+        "format": {
+          "type": "string",
+          "description": "Encrypted object format, or \"auto\" on decryption."
+        },
+        "cipher": {
+          "type": "string",
+          "description": "Cipher used for encryption. Omitted on decryption."
+        },
+        "names": {
+          "type": "string",
+          "description": "Object names are \"visible\" or \"obfuscated\" on encryption and \"auto\"\non decryption."
         }
       },
       "description": "Represents specification and status of user-level or bucket-level\nreplication."
@@ -1789,6 +1828,30 @@
         "schedule": {
           "type": "string",
           "description": "OPTIONAL: cron expression, e.g. \"0 1 * * *\". The replication is restarted\non this schedule, as with RestartReplication. If not set, it is restarted\nonly by RestartReplication calls. Times are in the local time zone of the\nchorus worker.\nA restart is due when a scheduled time has passed since the replication\nwas created or last restarted, whichever is later. So a schedule added to\nan old replication can restart it right away. A due restart waits while\nthe replication is paused or the source is still being listed. Scheduled\ntimes missed in the meantime result in one restart."
+        },
+        "encryptionMode": {
+          "$ref": "#/definitions/chorusEncryptionMode",
+          "description": "Set encryption options only in AddReplication. Omit them to copy objects\nunchanged. Both directions require S3 and versioning set to false,\neither explicitly or by default. In MODE_BACKUP choose ENCRYPTION_MODE_ENCRYPT.\nRestoreReplication selects decryption automatically."
+        },
+        "keyMaterial": {
+          "type": "string",
+          "description": "Required with encryption_mode. A literal key, passphrase or credential\nreference. Never returned in replication status."
+        },
+        "keyKind": {
+          "$ref": "#/definitions/chorusKeyKind",
+          "description": "How to interpret key_material. Defaults to KEY_KIND_RAW."
+        },
+        "format": {
+          "type": "string",
+          "description": "Encryption only. The encrypted object format defaults to chorus-v1."
+        },
+        "cipher": {
+          "type": "string",
+          "description": "Encryption only. Defaults to aes-256-gcm-hkdf. Also accepts\naes-128-gcm-hkdf, aes-256-ctr-hmac-sha256, aes-128-ctr-hmac-sha256,\nchacha20-poly1305 and xchacha20-poly1305."
+        },
+        "obfuscateNames": {
+          "type": "boolean",
+          "description": "Encryption only. Replace object names with opaque identifiers. Defaults\nto false. In MODE_MIGRATION disable lifecycle and bucket policy copying."
         }
       },
       "description": "Additional replication options for bucket and user-level replications."
@@ -2273,7 +2336,7 @@
         },
         "opts": {
           "$ref": "#/definitions/chorusReplicationOpts",
-          "description": "OPTIONAL: new options of the replication."
+          "description": "OPTIONAL: New editable options. Omit encryption settings, which are\nfixed at creation. Use the opts returned by GetReplication as a base."
         }
       }
     },

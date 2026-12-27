@@ -15,121 +15,53 @@
 package copy
 
 import (
+	"io"
+	"net/http"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/stretchr/testify/require"
+
+	"github.com/clyso/chorus/pkg/objstore"
 )
 
-const (
-	sourceOwnerID  = "source-owner"
-	targetOwnerID  = "target-owner"
-	otherGranteeID = "another-user"
-	groupURI       = "http://acs.amazonaws.com/groups/global/AuthenticatedUsers"
-)
-
-func TestMinIOPlaceholderACL(t *testing.T) {
-	r := require.New(t)
-	owner := &types.Owner{}
-	grants := []types.Grant{{
-		Grantee:    &types.Grantee{Type: types.TypeCanonicalUser},
-		Permission: types.PermissionFullControl,
-	}}
-
-	r.True(IsMinIOPlaceholderACL(owner, grants))
-	r.False(IsMinIOPlaceholderACL(nil, nil))
-
-	grants[0].Grantee.ID = aws.String(otherGranteeID)
-	r.False(IsMinIOPlaceholderACL(owner, grants), "a real grant needs an owner mapping")
-}
+// ACL reads select the requested version and omit the query parameter when
+// the caller wants the current object.
 
 func TestACLVersionID(t *testing.T) {
 	r := require.New(t)
-	object := File{Name: "object"}
-	r.Nil(object.versionID(), "a current-version request must omit the version query")
-
-	object.Version = "version-1"
-	r.Equal(object.Version, aws.ToString(object.versionID()))
-}
-
-func TestMapOwnersACL(t *testing.T) {
-	source := &types.Owner{ID: aws.String(sourceOwnerID)}
-	target := &types.Owner{ID: aws.String(targetOwnerID)}
-	grants := []types.Grant{
-		{
-			Grantee: &types.Grantee{
-				ID:   source.ID,
-				Type: types.TypeCanonicalUser,
-			},
-			Permission: types.PermissionFullControl,
-		},
-		{
-			Grantee: &types.Grantee{
-				ID:   aws.String(otherGranteeID),
-				Type: types.TypeCanonicalUser,
-			},
-			Permission: types.PermissionRead,
-		},
-		{
-			Grantee: &types.Grantee{
-				Type: types.TypeGroup,
-				URI:  aws.String(groupURI),
-			},
-			Permission: types.PermissionReadAcp,
-		},
+	queries := make(chan []string, 1)
+	client, _ := newFakeS3Client(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if !req.URL.Query().Has("acl") {
+				next.ServeHTTP(w, req)
+				return
+			}
+			select {
+			case queries <- req.URL.Query()["versionId"]:
+			default:
+				t.Error("unexpected extra ACL request")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = io.WriteString(w, "<AccessControlPolicy/>")
+		})
+	})
+	common := objstore.WrapS3common(client)
+	object := File{
+		Bucket: "bucket",
+		Name:   "object",
 	}
-
-	t.Run("remap only the owner grant without changing the source", func(t *testing.T) {
-		r := require.New(t)
-		policy, err := MapOwnersACL(source, grants, target, false)
-		r.NoError(err)
-		r.Equal(target, policy.Owner)
-		r.Len(policy.Grants, len(grants))
-		r.Equal(targetOwnerID, aws.ToString(policy.Grants[0].Grantee.ID))
-		r.Equal(types.PermissionFullControl, policy.Grants[0].Permission)
-		r.Equal(grants[1:], policy.Grants[1:])
-		r.Equal(sourceOwnerID, aws.ToString(grants[0].Grantee.ID))
-	})
-
-	t.Run("preserve grants while changing ownership", func(t *testing.T) {
-		r := require.New(t)
-		policy, err := MapOwnersACL(source, grants, target, true)
-		r.NoError(err)
-		r.Equal(target, policy.Owner)
-		r.Equal(grants, policy.Grants)
-	})
-
-	t.Run("a group grant has no canonical owner ID to remap", func(t *testing.T) {
-		r := require.New(t)
-		policy, err := MapOwnersACL(nil, grants[2:], nil, false)
-		r.NoError(err)
-		r.Equal(grants[2:], policy.Grants)
-	})
-
-	t.Run("incomplete user ACL cannot be safely remapped", func(t *testing.T) {
-		r := require.New(t)
-		_, err := MapOwnersACL(nil, grants, target, false)
-		r.Error(err)
-		_, err = MapOwnersACL(source, grants, &types.Owner{}, false)
-		r.Error(err)
-		_, err = MapOwnersACL(source, []types.Grant{{}}, target, false)
-		r.Error(err)
-	})
-
-	t.Run("canonical user grants require an ID even in preserve mode", func(t *testing.T) {
-		r := require.New(t)
-		grantee := &types.Grantee{Type: types.TypeCanonicalUser}
-		grants := []types.Grant{{
-			Grantee:    grantee,
-			Permission: types.PermissionRead,
-		}}
-
-		_, err := MapOwnersACL(source, grants, target, false)
-		r.Error(err)
-
-		grantee.ID = aws.String("")
-		_, err = MapOwnersACL(source, grants, target, true)
-		r.Error(err)
-	})
+	r.Nil(object.versionID())
+	acl, err := ReadObjectACL(t.Context(), common, object)
+	r.NoError(err)
+	r.NotNil(acl)
+	r.Len(queries, 1)
+	r.Nil(<-queries)
+	object.Version = "version-1"
+	r.Equal(&object.Version, object.versionID())
+	acl, err = ReadObjectACL(t.Context(), common, object)
+	r.NoError(err)
+	r.NotNil(acl)
+	r.Len(queries, 1)
+	r.Equal([]string{object.Version}, <-queries)
 }

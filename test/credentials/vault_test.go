@@ -15,6 +15,7 @@
 package credentials
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -29,7 +30,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/clyso/chorus/pkg/credentials"
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/s3"
+	"github.com/clyso/chorus/service/worker/copy"
 	"github.com/clyso/chorus/test/app"
 	"github.com/clyso/chorus/test/env"
 )
@@ -42,6 +45,16 @@ const (
 	vaultID          = `${accounts:/departments/cloud\:east:username}`
 	vaultKey         = `${accounts:/departments/cloud\:east:signing.current\.key}`
 	createOnly       = 0
+
+	activeKeyReference   = `${accounts:/departments/cloud\:east:activeKey}`
+	retainedKeyReference = `${accounts:/departments/cloud\:east:retainedKey}`
+	originalKey          = "example-only-key-32-bytes-long!!"
+	rotatedKey           = "example-only-key-32-bytes-long22"
+
+	transitMount     = "team/archive"
+	transitName      = "photos"
+	transitReference = "${archive:/keys/photos:name}"
+	transitKeyType   = "aes256-gcm96"
 )
 
 type accountWrite struct {
@@ -50,12 +63,18 @@ type accountWrite struct {
 }
 
 type vaultAccount struct {
-	Username string       `json:"username"`
-	Signing  *signingKeys `json:"signing,omitempty"`
+	Username    string       `json:"username"`
+	Signing     *signingKeys `json:"signing,omitempty"`
+	ActiveKey   string       `json:"activeKey,omitempty"`
+	RetainedKey string       `json:"retainedKey,omitempty"`
 }
 
 type versionCheck struct {
 	Current int `json:"cas"`
+}
+
+type transitKeySettings struct {
+	Type string `json:"type"`
 }
 
 func TestVaultCredentials(t *testing.T) {
@@ -80,8 +99,97 @@ func TestVaultCredentials(t *testing.T) {
 			access, err := environment.GetVaultAccessConfig(name)
 			r.NoError(err)
 			verifyReadOnlyAccount(t, access)
+			verifyTransitKeys(t, access)
 		})
 	}
+}
+
+func verifyTransitKeys(t *testing.T, access *env.VaultAccessConfig) {
+	t.Helper()
+	r := require.New(t)
+	ctx := t.Context()
+	admin, err := access.Client(access.RootToken)
+	r.NoError(err)
+	r.NoError(admin.Sys().MountWithContext(ctx, transitMount, &vaultapi.MountInput{Type: "transit"}))
+	keyPath := path.Join(transitMount, "keys", transitName)
+	keyType, err := json.Marshal(transitKeySettings{Type: transitKeyType})
+	r.NoError(err)
+	_, err = admin.Logical().WriteBytesWithContext(ctx, keyPath, keyType)
+	r.NoError(err)
+
+	dir := t.TempDir()
+	cfg := credentials.Config{
+		Type:      credentials.Vault,
+		Address:   access.Address(),
+		Mount:     transitMount,
+		CAFile:    filepath.Join(dir, "ca.pem"),
+		TokenFile: filepath.Join(dir, "token"),
+	}
+	r.NoError(os.WriteFile(cfg.CAFile, access.CAPEM, secretFileMode))
+	providers := credentials.Providers{"archive": cfg}
+	writer := env.VaultPolicy{Name: "archive-writer"}
+	writer.Grant(keyPath, "read")
+	writer.Grant(path.Join(transitMount, "datakey", "plaintext", transitName), "update")
+	token, err := writer.CreateToken(ctx, admin)
+	r.NoError(err)
+	r.NoError(os.WriteFile(cfg.TokenFile, []byte(token), secretFileMode))
+
+	t.Log("A writer with generation permission alone cannot reopen an object name key")
+	resolver, err := credentials.NewResolver(ctx, providers)
+	r.NoError(err)
+	keys, err := resolver.Lookup().TransitKey(ctx, transitReference)
+	r.NoError(err)
+	r.NoError(keys.Validate(ctx, credentials.TransitOperations{Generate: true}))
+	dataKey, wrappedData, err := keys.Generate(ctx)
+	r.NoError(err)
+	_, err = keys.Unwrap(ctx, wrappedData)
+	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
+
+	t.Log("An obfuscating writer must also be able to unwrap its separate name key")
+	writer.Name = "archive-name-writer"
+	decryptPath := path.Join(transitMount, "decrypt", transitName)
+	writer.Grant(decryptPath, "update")
+	token, err = writer.CreateToken(ctx, admin)
+	r.NoError(err)
+	r.NoError(os.WriteFile(cfg.TokenFile, []byte(token), secretFileMode))
+	r.NoError(keys.Validate(ctx, credentials.TransitOperations{
+		Generate: true,
+		Unwrap:   true,
+	}))
+	nameKey, wrappedName, err := keys.Generate(ctx)
+	r.NoError(err)
+	r.False(bytes.Equal(dataKey, nameKey))
+	got, err := keys.Unwrap(ctx, wrappedName)
+	r.NoError(err)
+	r.True(bytes.Equal(nameKey, got))
+
+	t.Log("Revoking the writer must take effect on its next operation")
+	r.NoError(admin.Auth().Token().RevokeTreeWithContext(ctx, token))
+	_, _, err = keys.Generate(ctx)
+	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
+
+	t.Log("After rotation a fresh reader can still open both earlier keys")
+	_, err = admin.Logical().WriteWithContext(ctx, path.Join(keyPath, "rotate"), nil)
+	r.NoError(err)
+	reader := env.VaultPolicy{Name: "archive-reader"}
+	reader.Grant(keyPath, "read")
+	reader.Grant(decryptPath, "update")
+	token, err = reader.CreateToken(ctx, admin)
+	r.NoError(err)
+	r.NoError(os.WriteFile(cfg.TokenFile, []byte(token), secretFileMode))
+	fresh, err := credentials.NewResolver(ctx, providers)
+	r.NoError(err)
+	recovery, err := fresh.Lookup().TransitKey(ctx, "${archive:keys/photos}")
+	r.NoError(err)
+	r.NoError(recovery.Validate(ctx, credentials.TransitOperations{Unwrap: true}))
+	got, err = recovery.Unwrap(ctx, wrappedData)
+	r.NoError(err)
+	r.True(bytes.Equal(dataKey, got))
+	got, err = recovery.Unwrap(ctx, wrappedName)
+	r.NoError(err)
+	r.True(bytes.Equal(nameKey, got))
+	_, _, err = recovery.Generate(ctx)
+	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
 }
 
 // KVv2.Put only accepts a dynamic map. The SDK's byte API lets the operator
@@ -141,7 +249,10 @@ func verifyReadOnlyAccount(t *testing.T, access *env.VaultAccessConfig) {
 		AccessKeyID:     "cloud-owner",
 		SecretAccessKey: "account-signing-key",
 	}
-	account := vaultAccount{Username: pair.AccessKeyID}
+	account := vaultAccount{
+		Username:  pair.AccessKeyID,
+		ActiveKey: originalKey,
+	}
 	publishAccount(t, admin, account, createOnly)
 	client := signedProxy(t, deployment, pair)
 	_, err = client.ListBuckets(ctx)
@@ -152,6 +263,16 @@ func verifyReadOnlyAccount(t *testing.T, access *env.VaultAccessConfig) {
 	publishAccount(t, admin, account, 1)
 	settings.requireInitialCopy(t, deployment, client)
 
+	t.Log("Wrapping a data key with the active value from the same KV document")
+	resolver, err := credentials.NewResolver(ctx, providers)
+	r.NoError(err)
+	active, err := resolver.Lookup().Resolve(ctx, activeKeyReference)
+	r.NoError(err)
+	keys, err := copy.NewLocalKeys([]byte(active))
+	r.NoError(err)
+	data, wrapped, err := keys.Generate(ctx)
+	r.NoError(err)
+
 	t.Log("A token for a different document cannot keep using a warmed S3 client")
 	other := env.VaultPolicy{Name: "different-account"}
 	other.Grant(path.Join(env.CVaultMount, "data", "other"), "read")
@@ -160,6 +281,8 @@ func verifyReadOnlyAccount(t *testing.T, access *env.VaultAccessConfig) {
 	r.NoError(os.WriteFile(tokenFile, []byte(replacement), secretFileMode))
 	_, err = client.ListBuckets(ctx)
 	r.Equal(http.StatusServiceUnavailable, minio.ToErrorResponse(err).StatusCode)
+	_, err = resolver.Lookup().Resolve(ctx, activeKeyReference)
+	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
 
 	t.Log("Restoring read permission and rotating only the signing key invalidates the old signature")
 	r.NoError(os.WriteFile(tokenFile, []byte(token), secretFileMode))
@@ -170,4 +293,29 @@ func verifyReadOnlyAccount(t *testing.T, access *env.VaultAccessConfig) {
 	r.Equal(http.StatusForbidden, minio.ToErrorResponse(err).StatusCode)
 	_, err = signedProxy(t, deployment, pair).ListBuckets(ctx)
 	r.NoError(err)
+	deployment.StopServices()
+
+	t.Log("After rotating the active field only the retained value can reopen the old data key")
+	account.RetainedKey = account.ActiveKey
+	account.ActiveKey = rotatedKey
+	publishAccount(t, admin, account, 3)
+	active, err = resolver.Lookup().Resolve(ctx, activeKeyReference)
+	r.NoError(err)
+	changed, err := copy.NewLocalKeys([]byte(active))
+	r.NoError(err)
+	_, err = changed.Unwrap(ctx, wrapped)
+	r.ErrorIs(err, dom.ErrInvalidArg)
+
+	reader, err := credentials.NewResolver(ctx, providers)
+	r.NoError(err)
+	retained, err := reader.Lookup().Resolve(ctx, retainedKeyReference)
+	r.NoError(err)
+	recovery, err := copy.NewLocalKeys([]byte(retained))
+	r.NoError(err)
+	got, err := recovery.Unwrap(ctx, wrapped)
+	r.NoError(err)
+	r.True(bytes.Equal(data, got))
+	r.NoError(admin.KVv2(env.CVaultMount).Delete(ctx, accountPath))
+	_, err = reader.Lookup().Resolve(ctx, retainedKeyReference)
+	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
 }

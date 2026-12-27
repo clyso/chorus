@@ -91,29 +91,45 @@ func (s *credsSvc) encryptionFor(ctx context.Context, encoded string) (credentia
 	if s.config.DynamicCredentials.DisableEncryption {
 		return credentialEncryption{}, nil
 	}
+	if encoded == "" {
+		return credentialEncryption{}, fmt.Errorf("%w: invalid Redis credential salt", dom.ErrInternal)
+	}
 	if current := s.current.Load(); current != nil && current.encryption.salt == encoded && current.encryption.cipher != nil {
 		return current.encryption, nil
 	}
 
-	salt, parallelism, err := decodeSalt(ctx, encoded)
+	aead, _, err := NewCredentialCipher(ctx, s.config.DynamicCredentials.MasterPassword, encoded)
 	if err != nil {
 		return credentialEncryption{}, err
-	}
-	key := deriveKey(s.config.DynamicCredentials.MasterPassword, salt, parallelism)
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return credentialEncryption{}, fmt.Errorf("unable to initialize the credential cipher: %w", err)
-	}
-
-	// Chorus already stores the random 96-bit nonce before the ciphertext.
-	aead, err := cipher.NewGCMWithRandomNonce(block)
-	if err != nil {
-		return credentialEncryption{}, fmt.Errorf("unable to initialize credential encryption: %w", err)
 	}
 	return credentialEncryption{
 		salt:   encoded,
 		cipher: aead,
 	}, nil
+}
+
+// NewCredentialCipher derives the same credential cipher on each Worker.
+// Supply an empty salt when creating an independent encrypted credential.
+func NewCredentialCipher(ctx context.Context, password, encoded string) (cipher.AEAD, string, error) {
+	if encoded == "" {
+		encoded = newSalt()
+	}
+	salt, parallelism, err := decodeSalt(ctx, encoded)
+	if err != nil {
+		return nil, "", err
+	}
+	key := deriveKey(password, salt, parallelism)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, "", fmt.Errorf("unable to initialize the credential cipher: %w", err)
+	}
+
+	// Chorus already stores the random 96-bit nonce before the ciphertext.
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil, "", fmt.Errorf("unable to initialize credential encryption: %w", err)
+	}
+	return aead, encoded, nil
 }
 
 func (c credentialEncryption) encode(plaintext []byte) string {

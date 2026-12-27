@@ -22,10 +22,18 @@ import (
 	mclient "github.com/minio/minio-go/v7"
 )
 
+// Invalid data cannot be recovered by retrying the same object. Other
+// invalid arguments, such as a missing client configuration, can change.
+type invalidObjectError struct{ error }
+
+func (e invalidObjectError) Unwrap() error { return e.error }
+
 // IsNonRetryableErr tells whether the copy failed because of the object itself
-// (its metadata, size or key), so that a retry gets the same answer. Only these S3
-// error codes count: any other error, including other 4xx, is retried.
+// (its metadata, size, key or contents), so that a retry gets the same answer.
 func IsNonRetryableErr(err error) bool {
+	if _, ok := errors.AsType[invalidObjectError](err); ok {
+		return true
+	}
 	var errResp mclient.ErrorResponse
 	if !errors.As(err, &errResp) {
 		return false

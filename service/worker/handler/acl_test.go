@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,10 +97,11 @@ type aclRequest struct {
 }
 
 type aclEndpoint struct {
-	address  string
-	lock     sync.Mutex
-	requests []aclRequest
-	policy   aclPolicy
+	beforeRead func()
+	address    string
+	lock       sync.Mutex
+	requests   []aclRequest
+	policy     aclPolicy
 }
 
 func newACLEndpoint(t *testing.T, policy string, objects http.Handler) *aclEndpoint {
@@ -122,6 +124,9 @@ func newACLEndpoint(t *testing.T, policy string, objects http.Handler) *aclEndpo
 		w.Header().Set("Content-Type", "application/xml")
 		switch req.Method {
 		case http.MethodGet:
+			if endpoint.beforeRead != nil {
+				endpoint.beforeRead()
+			}
 			if _, err := io.WriteString(w, policy); err != nil {
 				t.Errorf("unable to send the test ACL: %v", err)
 			}
@@ -267,7 +272,7 @@ func TestACLReplication(t *testing.T) {
 				Bucket: aclSourceBucket,
 				Name:   aclObject,
 			}
-			err := handler.HandleObjectACL(ctx, newObjectACLTask(t, id, object))
+			err := handler.HandleObjectACL(ctx, newObjectACLTask(t, id, object), copy.Options{})
 			r.NotErrorIs(err, asynq.SkipRetry, "an ACL transfer failure must remain retryable")
 
 			from := copy.NewFile(aclSource, aclSourceBucket, aclObject)
@@ -357,6 +362,106 @@ func TestObjectCopyKeepsCredentialsThroughACL(t *testing.T) {
 	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
 }
 
+func TestEncryptedCopyAppliesACLToNullVersion(t *testing.T) {
+	r := require.New(t)
+	features.Set(&features.Config{ACL: true})
+	t.Cleanup(func() { features.Set(nil) })
+	backend := s3mem.New()
+	r.NoError(backend.CreateBucket(aclSourceBucket))
+	r.NoError(backend.CreateBucket(aclDestinationBucket))
+	var reads atomic.Int32
+	buckets := gofakes3.New(backend).Server()
+	source := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if !strings.HasSuffix(req.URL.Path, "/"+aclObject) {
+			buckets.ServeHTTP(w, req)
+			return
+		}
+		reads.Add(1)
+		w.Header().Set("Content-Length", "4")
+		w.Header().Set("ETag", `"source"`)
+		w.Header().Set("Last-Modified", "Tue, 06 May 2025 09:00:00 GMT")
+		w.Header().Set("x-amz-version-id", "null")
+		if req.Method == http.MethodGet {
+			_, _ = io.WriteString(w, "body")
+		}
+	})
+	origin := newACLEndpoint(t, fmt.Sprintf(aclResponse, aclSourceOwner, aclSourceOwner), source)
+	target := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if !strings.HasSuffix(req.URL.Path, "/"+aclObject) {
+			buckets.ServeHTTP(w, req)
+			return
+		}
+		origin.lock.Lock()
+		hasACL := len(origin.requests) == 1
+		origin.lock.Unlock()
+		if !hasACL {
+			t.Error("the source ACL can change while the destination is writing a previous body")
+		}
+		_, _ = io.Copy(io.Discard, req.Body)
+		w.Header().Set("x-amz-version-id", "null")
+		w.Header().Set("ETag", `"target"`)
+	})
+	transfer := aclTransfer{
+		aclScenario: aclScenario{expectWrite: true},
+		source:      origin,
+		destination: newACLEndpoint(t, fmt.Sprintf(aclResponse, aclDestinationOwner, aclDestinationOwner), target),
+	}
+	transfer.connect(t, aclSigningKey, nil)
+	key, err := copy.NewLocalKeys(make([]byte, 32))
+	r.NoError(err)
+	id := aclReplication()
+	ctx := t.Context()
+	options := entity.ReplicationEncryption{
+		Format: entity.FormatChorusV1,
+		Cipher: entity.DefaultCipher,
+	}
+	opts := copy.Options{
+		Generation: aclGeneration,
+		Encryption: &copy.Encryption{
+			Options: options,
+			Keys:    key,
+		},
+	}
+	status := entity.ReplicationStatus{
+		CreatedAt:  entity.TimeNow(),
+		Encryption: &options,
+	}
+	registry := &recordingS3Clients{
+		t:          t,
+		Clients:    transfer.registry,
+		commonOnly: true,
+		alias:      aclUser,
+		failsAt:    aclDestination,
+		err:        dom.ErrNotFound,
+	}
+	svc := copy.NewS3CopySvc(1, transfer.creds, registry, metrics.NewS3Service(false),
+		func(context.Context, entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error) {
+			return aclGeneration, status, nil
+		}, "")
+	from := copy.NewFile(aclSource, aclSourceBucket, aclObject)
+	to := copy.NewFile(aclDestination, aclDestinationBucket, aclObject)
+
+	t.Log("A missing destination credential must not skip the source as missing")
+	err = svc.CopyObjectWithOptions(ctx, id, from, to, opts)
+	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
+	r.NotErrorIs(err, dom.ErrNotFound)
+	r.False(copy.IsNonRetryableErr(err))
+	r.Zero(reads.Load())
+
+	t.Log("Retrying after the destination credential is available")
+	registry.failsAt = ""
+	err = svc.CopyObjectWithOptions(ctx, id, from, to, opts)
+	from.Version = "null"
+	to.Version = "null"
+	r.Equal([]string{
+		aclSource,
+		aclDestination,
+		aclSource,
+		aclDestination,
+	}, registry.calls)
+	transfer.check(t, err, from, to)
+}
+
 type aclVersionWriter struct {
 	meta.VersionService
 	clock    *miniredis.Miniredis
@@ -430,7 +535,7 @@ func TestObjectACLTaskRetriesAndPublishesOnce(t *testing.T) {
 	}
 
 	t.Log("With ACL replication disabled, a pending change needs no storage clients")
-	r.NoError(handler.HandleObjectACL(ctx, task))
+	r.NoError(handler.HandleObjectACL(ctx, task, copy.Options{}))
 	r.Empty(registry.calls)
 
 	t.Log("An unknown source user needs operator action")
@@ -438,7 +543,7 @@ func TestObjectACLTaskRetriesAndPublishesOnce(t *testing.T) {
 	registry.failsAt = aclSource
 	registry.err = dom.ErrNotFound
 
-	err = handler.HandleObjectACL(ctx, task)
+	err = handler.HandleObjectACL(ctx, task, copy.Options{})
 	r.ErrorIs(err, dom.ErrNotFound)
 	r.ErrorIs(err, asynq.SkipRetry)
 	r.Equal([]string{aclSource}, registry.calls)
@@ -448,7 +553,7 @@ func TestObjectACLTaskRetriesAndPublishesOnce(t *testing.T) {
 	registry.failsAt = aclDestination
 	registry.err = dom.ErrCredentialsUnavailable
 
-	err = handler.HandleObjectACL(ctx, task)
+	err = handler.HandleObjectACL(ctx, task, copy.Options{})
 	r.ErrorIs(err, dom.ErrCredentialsUnavailable)
 	r.NotErrorIs(err, asynq.SkipRetry)
 
@@ -467,7 +572,7 @@ func TestObjectACLTaskRetriesAndPublishesOnce(t *testing.T) {
 	registry.calls = nil
 	registry.failsAt = ""
 
-	err = handler.HandleObjectACL(ctx, task)
+	err = handler.HandleObjectACL(ctx, task, copy.Options{})
 	r.NoError(err)
 	r.Equal(wantLookups, registry.calls)
 	r.True(versions.lockHeld, "the object lock expired before the ACL version was published")
@@ -481,12 +586,47 @@ func TestObjectACLTaskRetriesAndPublishesOnce(t *testing.T) {
 	registry.calls = nil
 	registry.failsAt = aclSource
 
-	err = handler.HandleObjectACL(ctx, task)
+	err = handler.HandleObjectACL(ctx, task, copy.Options{})
 	r.Empty(registry.calls)
 
 	from := copy.NewFile(aclSource, aclSourceBucket, aclObject)
 	to := copy.NewFile(aclDestination, aclDestinationBucket, aclObject)
 	transfer.check(t, err, from, to)
+
+	t.Log("A new PUT during the ACL read must not change the previous object's permissions")
+	registry.failsAt = ""
+	body, err := versions.IncrementObj(ctx, id, object, origin)
+	r.NoError(err)
+	dest := meta.Destination{
+		Storage: aclDestination,
+		Bucket:  aclDestinationBucket,
+	}
+	r.NoError(versions.UpdateIfGreater(ctx, id, object, dest, body))
+	_, err = versions.IncrementACL(ctx, id, object, origin)
+	r.NoError(err)
+	transfer.source.lock.Lock()
+	transfer.source.beforeRead = func() {
+		if _, err := versions.IncrementObj(ctx, id, object, origin); err != nil {
+			t.Errorf("unable to record the next PUT: %v", err)
+		}
+	}
+	transfer.source.lock.Unlock()
+	enc := &copy.Encryption{Options: entity.ReplicationEncryption{
+		Format:  entity.FormatAuto,
+		Decrypt: true,
+	}}
+	r.NoError(handler.HandleObjectACL(ctx, task, copy.Options{Encryption: enc}))
+	after, err := versions.GetObj(ctx, id, object)
+	r.NoError(err)
+	r.Equal(body+1, after.From)
+	r.Equal(body, after.To)
+	recorded, err = versions.GetACL(ctx, id, object)
+	r.NoError(err)
+	r.Greater(recorded.From, recorded.To)
+	r.Equal(change, recorded.To)
+	transfer.destination.lock.Lock()
+	defer transfer.destination.lock.Unlock()
+	r.Len(transfer.destination.requests, 2, "only the GET and PUT for the earlier ACL should have reached the destination")
 }
 
 type aclTransfer struct {

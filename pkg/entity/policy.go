@@ -15,12 +15,31 @@
 package entity
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strconv"
 	"time"
 
 	"github.com/clyso/chorus/pkg/dom"
+)
+
+const (
+	FormatChorusV1 = "chorus-v1"
+	FormatAuto     = "auto"
+)
+
+type Cipher string
+
+const (
+	CipherAES256GCMHKDF       Cipher = "aes-256-gcm-hkdf"
+	CipherAES128GCMHKDF       Cipher = "aes-128-gcm-hkdf"
+	CipherAES256CTRHMACSHA256 Cipher = "aes-256-ctr-hmac-sha256"
+	CipherAES128CTRHMACSHA256 Cipher = "aes-128-ctr-hmac-sha256"
+	CipherChaCha20Poly1305    Cipher = "chacha20-poly1305"
+	CipherXChaCha20Poly1305   Cipher = "xchacha20-poly1305"
+
+	DefaultCipher = CipherAES256GCMHKDF
 )
 
 type BucketReplicationPolicyID struct {
@@ -47,6 +66,8 @@ type UserReplicationPolicy struct {
 }
 
 type ReplicationOptions struct {
+	Encryption *ReplicationEncryption
+
 	// A nil option uses the value from the worker's features config.
 	Versioning        *bool
 	Tagging           *bool
@@ -60,6 +81,58 @@ type ReplicationOptions struct {
 	EventSource dom.EventSource
 	// Set on creation only: ModeMigration or ModeBackup.
 	Mode ReplicationMode
+}
+
+type ReplicationEncryption struct {
+	Format string
+	Cipher Cipher `json:",omitzero"`
+
+	KeyReference   string `json:",omitzero"`
+	TransitMount   string `json:",omitzero"`
+	SeedSalt       string `json:",omitzero"`
+	Salt           string `json:",omitzero"`
+	Sealed         string `json:",omitzero"`
+	WrappedNameKey string `json:",omitzero"`
+
+	Decrypt        bool
+	Transit        bool `json:",omitzero"`
+	DeriveKey      bool `json:",omitzero"`
+	ObfuscateNames bool `json:",omitzero"`
+}
+
+func (e ReplicationEncryption) Decrypting(mode ReplicationMode) bool {
+	return e.Decrypt || mode == ModeRestore
+}
+
+func (e ReplicationEncryption) ValidateOptions(mode ReplicationMode, versioning, lifecycle, policy bool) error {
+	if e.Decrypt && mode != ModeMigration {
+		return fmt.Errorf("%w: a backup requires encryption, use restore to decrypt it", dom.ErrInvalidArg)
+	}
+	if versioning {
+		return fmt.Errorf("%w: versioning must be false when encrypting or decrypting objects", dom.ErrInvalidArg)
+	}
+	if mode == ModeMigration && e.ObfuscateNames && (lifecycle || policy) {
+		return fmt.Errorf("%w: lifecycle and policy must be false when obfuscating object names", dom.ErrInvalidArg)
+	}
+	return nil
+}
+
+func (e ReplicationEncryption) ValidFormat() bool {
+	if e.Decrypt {
+		return e.Format == FormatAuto
+	}
+	return e.Format == FormatChorusV1
+}
+
+func (e ReplicationEncryption) MarshalBinary() ([]byte, error) {
+	return json.Marshal(e)
+}
+
+func (e *ReplicationEncryption) UnmarshalBinary(data []byte) error {
+	if err := json.Unmarshal(data, e, json.RejectUnknownMembers(true)); err != nil || !e.ValidFormat() {
+		return fmt.Errorf("%w: invalid replication encryption settings", dom.ErrInternal)
+	}
+	return nil
 }
 
 func (p UserReplicationPolicy) LookupID() string {
@@ -136,6 +209,8 @@ func (m ReplicationMode) MarshalBinary() ([]byte, error) {
 type ReplicationStatus struct {
 	CreatedAt time.Time `redis:"created_at"`
 
+	Encryption *ReplicationEncryption `redis:"encryption,omitempty" json:"-"`
+
 	ArchivedAt *time.Time `redis:"archived_at,omitempty"`
 	// Nil or before CreatedAt in the first run of the initial replication, see RunStartedAt.
 	InitStartedAt *time.Time `redis:"init_started_at,omitempty"`
@@ -171,6 +246,7 @@ type ReplicationStatus struct {
 func StatusFromOptions(opts ReplicationOptions) ReplicationStatus {
 	// TODO: add other replication options here, like copy origin timestamp, etc.
 	return ReplicationStatus{
+		Encryption:        opts.Encryption,
 		AgentURL:          opts.AgentURL,
 		EventSource:       string(opts.EventSource),
 		Versioning:        opts.Versioning,

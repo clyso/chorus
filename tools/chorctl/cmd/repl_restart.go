@@ -40,10 +40,15 @@ var restartCmd = &cobra.Command{
 	Short: "restart the initial replication of a replication policy",
 	Long: `Restart the initial replication of a replication policy.
 
-All source data is listed again. Objects missing or different on the
-destination are copied, identical ones are skipped. Objects deleted from
-the source stay on the destination. A user-level policy also picks up
-buckets created since it was added. In restore mode, the restore runs again.
+Wait for pending copies to finish before restarting.
+Chorus lists the source again and copies missing or changed objects.
+Objects deleted from the source stay on the destination. A user-level
+policy also picks up buckets created since it was added. In restore mode,
+the restore runs again.
+
+A migration with encryption or decryption copies every current object
+again. An encrypted backup or restore verifies and reuses unchanged
+objects.
 
 A paused or archived policy, or one with a switch in progress, cannot be
 restarted; resume a paused policy first.

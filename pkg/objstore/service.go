@@ -20,12 +20,14 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gophercloud/gophercloud/v2"
-	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/objects"
-	"github.com/minio/minio-go/v7"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/clyso/chorus/pkg/dom"
@@ -34,6 +36,8 @@ import (
 	"github.com/clyso/chorus/pkg/s3client"
 	"github.com/clyso/chorus/pkg/swift"
 )
+
+const objectPartSize = 16 << 20
 
 var (
 	ErrBucketDoesntExist = errors.New("bucket doesn't exists")
@@ -49,36 +53,37 @@ type NameAndVersion struct {
 
 type CommonObjectInfo struct {
 	LastModified   time.Time
+	Tags           map[string]string
+	TagCount       *int
 	Key            string
 	VersionID      string
 	Etag           string
 	Size           uint64
 	IsLatest       bool
 	IsDeleteMarker bool
+	IsPrefix       bool
 }
 
 type commonListOptions struct {
+	delimiter string
 	prefix    string
 	after     string
 	versioned bool
 	limit     uint32
 }
 
-func (r *commonListOptions) toSwiftListOptions() objects.ListOpts {
-	return objects.ListOpts{
-		Prefix:   r.prefix,
-		Marker:   r.after,
-		Versions: r.versioned,
-		Limit:    int(r.limit),
+func listOptions(opts []func(*commonListOptions)) commonListOptions {
+	var o commonListOptions
+	for _, opt := range opts {
+		opt(&o)
 	}
+	return o
 }
 
-func (r *commonListOptions) toMinioListOptions() minio.ListObjectsOptions {
-	return minio.ListObjectsOptions{
-		Prefix:       r.prefix,
-		StartAfter:   r.after,
-		WithVersions: r.versioned,
-		MaxKeys:      int(r.limit),
+// WithDelimiter groups current keys into prefixes. Prefixes have IsPrefix set.
+func WithDelimiter(delimiter string) func(*commonListOptions) {
+	return func(o *commonListOptions) {
+		o.delimiter = delimiter
 	}
 }
 
@@ -106,8 +111,89 @@ func WithLimit(limit uint32) func(o *commonListOptions) {
 	}
 }
 
+// ObjectHeaders preserves the difference between absent and empty content
+// headers. VersionID and LastModified describe the revision that was read.
+type ObjectHeaders struct {
+	ContentType        *string
+	ContentEncoding    *string
+	ContentDisposition *string
+	ContentLanguage    *string
+	CacheControl       *string
+	Expires            *time.Time
+	Metadata           map[string]string
+	LastModified       *time.Time
+	VersionID          string
+}
+
+// The caller owns the body and must check read and close errors before publishing a copy.
+type ObjectReader interface {
+	io.ReadCloser
+	Headers() ObjectHeaders
+}
+
+// ObjectWriter stages an exact number of bytes. Call Abort on exit, including
+// after a failed Commit. A successful Commit makes Abort a no-op.
+type ObjectWriter interface {
+	io.Writer
+	Commit(ctx context.Context) (CommonObjectInfo, error)
+	Abort(ctx context.Context) error
+}
+
+// ObjectWriteOptions requests the original version and owner where the
+// destination supports them. Tags are applied with the content.
+type ObjectWriteOptions struct {
+	Tags map[string]string
+	ACL  *dom.ObjectACL
+	// BeforeRetry can stop a replacement PUT after a rejected owner or grant.
+	BeforeRetry func() error
+	VersionID   string
+	// KeepOwner asks the storage to keep the owner even when it rejects the grants.
+	KeepOwner bool
+}
+
+type ObjectACLOptions struct {
+	// BeforeWrite runs after the destination ACL read and before the update.
+	BeforeWrite    func() error
+	VersionID      string
+	PreserveGrants bool
+	// KeepOwnerAccess keeps the copy readable by the destination account.
+	KeepOwnerAccess bool
+}
+
+type objectRange struct {
+	offset uint64
+	length uint64
+}
+
 type commonObjectOptions struct {
+	revision  *CommonObjectInfo
+	span      *objectRange
 	versionID string
+}
+
+func objectOptions(opts []func(*commonObjectOptions)) commonObjectOptions {
+	var o commonObjectOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
+}
+
+// WithRevision pins GetObject to a known size and version or ETag.
+func WithRevision(info CommonObjectInfo) func(*commonObjectOptions) {
+	return func(o *commonObjectOptions) {
+		o.revision = &info
+	}
+}
+
+// WithRange requests exactly length bytes starting at offset.
+func WithRange(offset, length uint64) func(*commonObjectOptions) {
+	return func(o *commonObjectOptions) {
+		o.span = &objectRange{
+			offset: offset,
+			length: length,
+		}
+	}
 }
 
 func WithVersionID(versionID string) func(o *commonObjectOptions) {
@@ -117,16 +203,25 @@ func WithVersionID(versionID string) func(o *commonObjectOptions) {
 }
 
 type commonPutOptions struct {
+	contentType     string
 	unsignedPayload bool
 }
 
-func (r *commonPutOptions) toMinioPutOptions() minio.PutObjectOptions {
-	return minio.PutObjectOptions{
-		DisableContentSha256: r.unsignedPayload,
+type PutObjectOption func(o *commonPutOptions)
+
+func putOptions(opts []PutObjectOption) commonPutOptions {
+	var o commonPutOptions
+	for _, opt := range opts {
+		opt(&o)
 	}
+	return o
 }
 
-type PutObjectOption func(o *commonPutOptions)
+func WithContentType(contentType string) PutObjectOption {
+	return func(o *commonPutOptions) {
+		o.contentType = contentType
+	}
+}
 
 func WithUnsignedPayload() PutObjectOption {
 	return func(o *commonPutOptions) {
@@ -158,10 +253,23 @@ type CommonBase interface {
 	CreateBucket(ctx context.Context, bucket string) error
 	RemoveBucket(ctx context.Context, bucket string) error
 	EnableBucketVersioning(ctx context.Context, bucket string) error
-	GetObject(ctx context.Context, bucket string, name string, opts ...func(o *commonObjectOptions)) (io.Reader, error)
-	PutObject(ctx context.Context, bucket string, name string, reader io.Reader, len uint64, opts ...PutObjectOption) error
+
+	GetObject(ctx context.Context, bucket, name string, opts ...func(*commonObjectOptions)) (ObjectReader, error)
+	PutObject(ctx context.Context, bucket, name string, reader io.Reader, size uint64, opts ...PutObjectOption) error
+	// ValidateObjectWrite checks local name and size limits without starting an upload.
+	ValidateObjectWrite(name string, size uint64) error
+	NewObjectWriter(ctx context.Context, bucket, name string, size uint64,
+		headers ObjectHeaders, options ObjectWriteOptions) (ObjectWriter, error)
+
 	ObjectInfo(ctx context.Context, bucket string, name string, opts ...func(o *commonObjectOptions)) (*CommonObjectInfo, error)
 	ObjectExists(ctx context.Context, bucket string, name string, opts ...func(o *commonObjectOptions)) (bool, error)
+	ObjectTags(ctx context.Context, bucket, name string, opts ...func(*commonObjectOptions)) (map[string]string, error)
+	SetObjectTags(ctx context.Context, bucket, name string, tags map[string]string, opts ...func(*commonObjectOptions)) error
+	CanSetObjectOwner() bool
+	SupportsObjectTags(ctx context.Context, bucket, name string) (bool, error)
+	ObjectACL(ctx context.Context, bucket, name string, opts ...func(*commonObjectOptions)) (dom.ObjectACL, error)
+	SetObjectACL(ctx context.Context, bucket, name string, acl dom.ObjectACL, options ObjectACLOptions) error
+
 	RemoveObject(ctx context.Context, bucket string, name string, opts ...func(o *commonObjectOptions)) error
 	RemoveObjects(ctx context.Context, bucket string, names []string) []error
 	RemoveObjectsSingleErr(ctx context.Context, bucket string, names []string) error
@@ -184,6 +292,306 @@ func (c commonClient) ObjectVersions(ctx context.Context, bucket string, name st
 			}
 		}
 	}
+}
+
+func readOptions(name string, opts []func(*commonObjectOptions)) (commonObjectOptions, error) {
+	o := objectOptions(opts)
+	if span := o.span; span != nil && (span.length == 0 || span.offset > math.MaxInt64 || span.length > math.MaxInt64-span.offset) {
+		return o, fmt.Errorf("%w: invalid object range", dom.ErrInvalidArg)
+	}
+
+	info := o.revision
+	if info == nil {
+		return o, nil
+	}
+	if info.Key != "" && info.Key != name ||
+		o.versionID != "" && o.versionID != info.VersionID ||
+		info.Size > math.MaxInt64 ||
+		o.span != nil && o.span.offset+o.span.length > info.Size {
+		return o, fmt.Errorf("%w: inconsistent object revision", dom.ErrInvalidArg)
+	}
+
+	o.versionID = info.VersionID
+	if o.versionID == "" || o.versionID == "null" {
+		// A null version can be overwritten while versioning is suspended.
+		o.versionID = ""
+		tag := strings.Trim(info.Etag, `"`)
+		if tag == "" || strings.ContainsAny(tag, "\"\r\n") {
+			return o, fmt.Errorf("%w: missing or invalid source ETag", dom.ErrInvalidArg)
+		}
+	}
+	return o, nil
+}
+
+func (o commonObjectOptions) ifMatch() string {
+	if o.revision == nil || o.versionID != "" {
+		return ""
+	}
+	return `"` + strings.Trim(o.revision.Etag, `"`) + `"`
+}
+
+func (o commonObjectOptions) readStatus() int {
+	if o.span != nil {
+		return http.StatusPartialContent
+	}
+	return http.StatusOK
+}
+
+func (o commonObjectOptions) rangeHeader() string {
+	if o.span == nil {
+		return ""
+	}
+	return fmt.Sprintf("bytes=%d-%d", o.span.offset, o.span.offset+o.span.length-1)
+}
+
+type objectReader struct {
+	body      io.ReadCloser
+	next      func() (*objectReader, error)
+	headers   ObjectHeaders
+	remaining int64
+}
+
+// The SDKs collapse repeated headers. Check the original response before
+// selecting a value that might become the only copy of a property.
+func (o commonObjectOptions) reader(body io.ReadCloser, h http.Header, versionHeader, metadataPrefix string) (*objectReader, error) {
+	out := &objectReader{
+		body:      body,
+		remaining: -1,
+	}
+	if err := out.checkResponse(o, h, versionHeader, metadataPrefix); err != nil {
+		_ = body.Close()
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *objectReader) checkResponse(o commonObjectOptions, h http.Header, versionHeader, metadataPrefix string) error {
+	if length := h.Get("Content-Length"); length != "" {
+		n, err := strconv.ParseInt(length, 10, 64)
+		if err != nil || n < 0 {
+			return fmt.Errorf("%w: invalid source length", dom.ErrStorageUnavailable)
+		}
+		r.remaining = n
+	}
+
+	r.headers.VersionID = h.Get(versionHeader)
+	if src := o.revision; src != nil {
+		if src.VersionID != "" && src.VersionID != r.headers.VersionID ||
+			src.Etag != "" && strings.Trim(src.Etag, `"`) != strings.Trim(h.Get("ETag"), `"`) ||
+			o.span == nil && r.remaining != int64(src.Size) {
+			return fmt.Errorf("%w: source is incomplete or changed during transfer", dom.ErrStorageUnavailable)
+		}
+	}
+
+	if span := o.span; span != nil {
+		bounds, size, _ := strings.Cut(h.Get("Content-Range"), "/")
+		total, err := strconv.ParseUint(size, 10, 64)
+		end := span.offset + span.length
+		if err != nil || total < end ||
+			o.revision != nil && total != o.revision.Size ||
+			bounds != fmt.Sprintf("bytes %d-%d", span.offset, end-1) ||
+			r.remaining != int64(span.length) {
+			return fmt.Errorf("%w: invalid source range", dom.ErrStorageUnavailable)
+		}
+	} else if h.Get("Content-Range") != "" {
+		return fmt.Errorf("%w: unexpected source range", dom.ErrStorageUnavailable)
+	}
+
+	return r.readHeaders(h, versionHeader, metadataPrefix)
+}
+
+func (r *objectReader) readHeaders(h http.Header, versionHeader, metadataPrefix string) error {
+	versionHeader = http.CanonicalHeaderKey(versionHeader)
+	metadataPrefix = http.CanonicalHeaderKey(metadataPrefix)
+
+	for name, values := range h {
+		if len(values) != 1 {
+			switch name {
+			case "Content-Type", "Content-Encoding", "Content-Language", "Content-Disposition",
+				"Cache-Control", "Expires", "Last-Modified", "Etag", "Content-Range", "Content-Length", versionHeader:
+				return fmt.Errorf("%w: ambiguous object header", dom.ErrStorageUnavailable)
+			}
+		}
+
+		field, found := strings.CutPrefix(name, metadataPrefix)
+		if !found {
+			continue
+		}
+		if field == "" || len(values) != 1 {
+			return fmt.Errorf("%w: invalid object metadata", dom.ErrStorageUnavailable)
+		}
+		if r.headers.Metadata == nil {
+			r.headers.Metadata = make(map[string]string)
+		}
+		r.headers.Metadata[strings.ToLower(field)] = values[0]
+	}
+
+	r.headers.ContentType = headerValue(h, "Content-Type")
+	r.headers.ContentEncoding = headerValue(h, "Content-Encoding")
+	r.headers.ContentLanguage = headerValue(h, "Content-Language")
+	r.headers.ContentDisposition = headerValue(h, "Content-Disposition")
+	r.headers.CacheControl = headerValue(h, "Cache-Control")
+
+	if h.Values("Expires") != nil {
+		expires, err := http.ParseTime(h.Get("Expires"))
+		if err != nil {
+			return fmt.Errorf("%w: invalid source Expires value", dom.ErrInvalidArg)
+		}
+		r.headers.Expires = &expires
+	}
+	if h.Values("Last-Modified") != nil {
+		modified, err := http.ParseTime(h.Get("Last-Modified"))
+		if err != nil {
+			return fmt.Errorf("%w: invalid source modification time", dom.ErrStorageUnavailable)
+		}
+		r.headers.LastModified = &modified
+	}
+	return nil
+}
+
+func headerValue(h http.Header, name string) *string {
+	if h.Values(name) == nil {
+		return nil
+	}
+	return new(h.Get(name))
+}
+
+func (r *objectReader) Headers() ObjectHeaders {
+	return r.headers
+}
+
+func (r *objectReader) Read(p []byte) (int, error) {
+	if r.body == nil {
+		if r.next == nil {
+			return 0, io.ErrClosedPipe
+		}
+		part, err := r.next()
+		if err != nil {
+			return 0, err
+		}
+		r.body = part.body
+		r.remaining = part.remaining
+		r.next = part.next
+	}
+
+	n, err := r.body.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return n, fmt.Errorf("%w: interrupted source read", dom.ErrStorageUnavailable)
+	}
+	if r.remaining >= 0 {
+		r.remaining -= int64(n)
+		if r.remaining < 0 || errors.Is(err, io.EOF) && r.remaining != 0 {
+			return n, fmt.Errorf("%w: source range length mismatch", dom.ErrStorageUnavailable)
+		}
+	}
+
+	if !errors.Is(err, io.EOF) || r.next == nil {
+		return n, err
+	}
+	return n, r.closeBody()
+}
+
+func (r *objectReader) Close() error {
+	r.next = nil
+	return r.closeBody()
+}
+
+func (r *objectReader) closeBody() error {
+	if r.body == nil {
+		return nil
+	}
+
+	err := r.body.Close()
+	r.body = nil
+	if err != nil {
+		return fmt.Errorf("%w: unable to close source", dom.ErrStorageUnavailable)
+	}
+	return nil
+}
+
+type objectWriter struct {
+	ctx       context.Context
+	err       error
+	stage     func([]byte) error
+	publish   func(context.Context, []byte) (CommonObjectInfo, error)
+	discard   func(context.Context) error
+	buffer    []byte
+	remaining uint64
+}
+
+func newObjectWriter(ctx context.Context, size uint64) *objectWriter {
+	return &objectWriter{
+		ctx:       ctx,
+		buffer:    make([]byte, 0, min(objectPartSize, size)),
+		remaining: size,
+	}
+}
+
+func (w *objectWriter) Write(data []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	if uint64(len(data)) > w.remaining {
+		w.err = fmt.Errorf("%w: oversized object data", dom.ErrInvalidArg)
+		return 0, w.err
+	}
+
+	written := 0
+	for len(data) > 0 {
+		if w.err = w.ctx.Err(); w.err != nil {
+			return written, w.err
+		}
+		n := min(len(data), cap(w.buffer)-len(w.buffer))
+		w.buffer = append(w.buffer, data[:n]...)
+		w.remaining -= uint64(n)
+		written += n
+		data = data[n:]
+
+		// Commit must not start another part after the caller's final checks.
+		if w.stage != nil && (w.remaining == 0 || len(w.buffer) == cap(w.buffer)) {
+			if w.err = w.stage(w.buffer); w.err != nil {
+				return written, w.err
+			}
+			w.buffer = w.buffer[:0]
+		}
+	}
+	return written, nil
+}
+
+func (w *objectWriter) Commit(ctx context.Context) (CommonObjectInfo, error) {
+	if w.err != nil {
+		return CommonObjectInfo{}, w.err
+	}
+
+	w.err = io.ErrClosedPipe
+	if err := w.ctx.Err(); err != nil {
+		return CommonObjectInfo{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return CommonObjectInfo{}, err
+	}
+	if w.remaining != 0 {
+		return CommonObjectInfo{}, fmt.Errorf("%w: incomplete transfer", dom.ErrStorageUnavailable)
+	}
+
+	info, err := w.publish(ctx, w.buffer)
+	if err == nil {
+		w.discard = nil
+	}
+	w.buffer = nil
+	return info, err
+}
+
+func (w *objectWriter) Abort(ctx context.Context) error {
+	w.err = io.ErrClosedPipe
+	w.buffer = nil
+
+	discard := w.discard
+	if discard == nil {
+		return nil
+	}
+	w.discard = nil
+	return discard(ctx)
 }
 
 func NewRegistry(ctx context.Context, creds CredsService, metricsSvc metrics.Service) (*clients, error) {

@@ -50,6 +50,9 @@ const (
 	defaultZeroDowntimeMultipartTTL = time.Hour
 )
 
+type prepareEncryptionFunc func(ctx context.Context, id entity.UniversalReplicationID,
+	mode entity.ReplicationMode, settings *entity.ReplicationEncryption, key string) error
+
 func PolicyHandlers(
 	credsSvc objstore.CredsService,
 	clients objstore.Clients,
@@ -63,6 +66,7 @@ func PolicyHandlers(
 	userLocker *store.UserLocker,
 	replicationManager *replication.Manager,
 	webhookConf *WebhookConfig,
+	prepareEncryption prepareEncryptionFunc,
 ) pb.PolicyServer {
 	return &policyHandlers{
 		credsSvc:                credsSvc,
@@ -77,6 +81,7 @@ func PolicyHandlers(
 		userLocker:              userLocker,
 		replicationManager:      replicationManager,
 		webhookConf:             webhookConf,
+		prepareEncryption:       prepareEncryption,
 	}
 }
 
@@ -95,6 +100,7 @@ type policyHandlers struct {
 	userLocker              *store.UserLocker
 	replicationManager      *replication.Manager
 	webhookConf             *WebhookConfig
+	prepareEncryption       prepareEncryptionFunc
 }
 
 func (h *policyHandlers) AddReplication(ctx context.Context, req *pb.AddReplicationRequest) (*emptypb.Empty, error) {
@@ -106,9 +112,6 @@ func (h *policyHandlers) AddReplication(ctx context.Context, req *pb.AddReplicat
 	if err := h.credsSvc.ValidateReplicationID(uid); err != nil {
 		return nil, err
 	}
-	if err := validateReplicationOpts(req.Opts); err != nil {
-		return nil, err
-	}
 	mode, err := pbToCreateMode(req.Mode)
 	if err != nil {
 		return nil, err
@@ -117,16 +120,27 @@ func (h *policyHandlers) AddReplication(ctx context.Context, req *pb.AddReplicat
 	if mode == entity.ModeBackup && h.credsSvc.Storages()[uid.FromStorage()] != dom.S3 {
 		return nil, fmt.Errorf("%w: backup is only supported for S3 storages", dom.ErrInvalidArg)
 	}
+
+	opts, err := h.prepareReplicationOptions(ctx, uid, mode, req.Opts)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Mode == entity.ModeBackup && opts.Encryption == nil {
+		if err := h.replicationManager.CheckPlainBackup(ctx, uid, opts.Mode); err != nil {
+			return nil, err
+		}
+	}
+
 	// lock order: user, then replication
 	err = h.inUserLock(ctx, req.Id.User, func() error {
 		// until the first task is enqueued, the initial replication looks done
 		return h.inReplicationLock(ctx, uid, func() error {
 			if userRepl, ok := uid.AsUserID(); ok {
 				// create user replication
-				return h.addUserReplication(ctx, userRepl, req, mode)
+				return h.addUserReplication(ctx, userRepl, req.EventSource, opts)
 			} else if bucketRepl, ok := uid.AsBucketID(); ok {
 				// create bucket replication
-				return h.addBucketReplication(ctx, bucketRepl, req, mode)
+				return h.addBucketReplication(ctx, bucketRepl, req.EventSource, opts)
 			} else {
 				return fmt.Errorf("%w: invalid replication ID", dom.ErrInvalidArg)
 			}
@@ -138,17 +152,42 @@ func (h *policyHandlers) AddReplication(ctx context.Context, req *pb.AddReplicat
 	return &emptypb.Empty{}, nil
 }
 
-func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID entity.UserReplicationPolicy, req *pb.AddReplicationRequest, mode entity.ReplicationMode) (err error) {
-	eventSource := req.EventSource
+func (h *policyHandlers) prepareReplicationOptions(ctx context.Context, id entity.UniversalReplicationID,
+	mode entity.ReplicationMode, req *pb.ReplicationOpts) (entity.ReplicationOptions, error) {
+	if err := validateReplicationOpts(req); err != nil {
+		return entity.ReplicationOptions{}, err
+	}
+
+	opts := pbToReplicationOpts(req)
+	opts.Mode = mode
+
+	settings, err := pbToReplicationEncryption(req)
+	if err != nil || settings == nil {
+		return opts, err
+	}
+
+	if err := policy.ValidateReplicationEncryption(ctx, settings, opts); err != nil {
+		return opts, err
+	}
+	if h.prepareEncryption == nil {
+		return opts, fmt.Errorf("%w: replication key preparation unavailable", dom.ErrInternal)
+	}
+	if err := h.prepareEncryption(ctx, id, mode, settings, req.GetKeyMaterial()); err != nil {
+		return opts, err
+	}
+	opts.Encryption = settings
+	return opts, nil
+}
+
+func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID entity.UserReplicationPolicy,
+	eventSource pb.EventSource, opts entity.ReplicationOptions) (err error) {
 	if eventSource == pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION {
 		return fmt.Errorf("%w: s3_notification event source is not supported for user-level replication", dom.ErrInvalidArg)
 	}
 	if err := h.validateWebhookEventSource(eventSource); err != nil {
 		return err
 	}
-	opts := pbToReplicationOpts(req.Opts)
 	opts.EventSource = pbToEventSource(eventSource)
-	opts.Mode = mode
 	if err := h.policySvc.ValidateUserReplicationCreation(ctx, replicationID); err != nil {
 		return err
 	}
@@ -179,12 +218,10 @@ func (h *policyHandlers) addUserReplication(ctx context.Context, replicationID e
 	return h.queueSvc.EnqueueTask(ctx, task)
 }
 
-func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID entity.BucketReplicationPolicy, req *pb.AddReplicationRequest, mode entity.ReplicationMode) error {
+func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID entity.BucketReplicationPolicy,
+	eventSource pb.EventSource, opts entity.ReplicationOptions) error {
 	storageType := h.credsSvc.Storages()[replicationID.FromStorage]
-	eventSource := req.EventSource
-	opts := pbToReplicationOpts(req.Opts)
 	opts.EventSource = pbToEventSource(eventSource)
-	opts.Mode = mode
 
 	switch eventSource {
 	case pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION:
@@ -225,7 +262,7 @@ func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID
 		return fmt.Errorf("%w: unable to validate source bucket", err)
 	}
 	restoreOnly := false
-	if !sourceExists && mode == entity.ModeBackup {
+	if !sourceExists && opts.Mode == entity.ModeBackup {
 		restoreOnly, err = h.bucketExists(ctx, replicationID.ToStorage, replicationID.User, replicationID.ToBucket)
 		if err != nil {
 			return fmt.Errorf("%w: unable to validate backup bucket", err)
@@ -350,6 +387,9 @@ func (h *policyHandlers) UpdateReplicationOptions(ctx context.Context, req *pb.U
 	uid, err := pbToReplicationID(req.Id)
 	if err != nil {
 		return nil, err
+	}
+	if hasEncryptionOptions(req.Opts) {
+		return nil, fmt.Errorf("%w: encryption options can only be set when adding a replication", dom.ErrInvalidArg)
 	}
 	if err := validateReplicationOpts(req.Opts); err != nil {
 		return nil, err

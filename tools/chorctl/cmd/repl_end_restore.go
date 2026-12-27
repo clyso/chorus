@@ -40,7 +40,8 @@ var endRestoreCmd = &cobra.Command{
 	Long: `End a restore and continue the backup.
 
 The policy goes back to backup and copies the source to the backup again. Check
-the restored data before.
+the restored data first. An encrypted backup resumes with its original
+encryption and object name settings.
 
 The restore must be finished and have no failures. Use --force to cancel a
 running restore or to accept failures.

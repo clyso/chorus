@@ -30,6 +30,7 @@ import (
 	"github.com/clyso/chorus/pkg/ratelimit"
 	"github.com/clyso/chorus/pkg/s3client"
 	"github.com/clyso/chorus/pkg/tasks"
+	"github.com/clyso/chorus/service/worker/copy"
 )
 
 const (
@@ -101,7 +102,7 @@ func TestMigrationRetriesUnavailableCredentials(t *testing.T) {
 			failsAt:   migrationSource,
 			wantCalls: []string{migrationSource},
 			run: func(ctx context.Context, s *svc) error {
-				return s.HandleMigrationBucketListObj(ctx, asynq.NewTask("bucket-list", bucketJSON))
+				return s.HandleMigrationBucketListObj(ctx, asynq.NewTask("bucket-list", bucketJSON), copy.Options{})
 			},
 		},
 		{
@@ -185,27 +186,42 @@ func TestMigrationRetriesUnavailableCredentials(t *testing.T) {
 
 type recordingS3Clients struct {
 	objstore.Clients
-	t       *testing.T
-	alias   string
-	failsAt string
-	err     error
-	calls   []string
+	t          *testing.T
+	alias      string
+	failsAt    string
+	err        error
+	calls      []string
+	commonOnly bool
 }
 
 func (registry *recordingS3Clients) AsS3(ctx context.Context, storage, user string) (s3client.Client, error) {
 	registry.t.Helper()
+	if registry.commonOnly {
+		registry.t.Errorf("unexpected S3 lookup for storage %q", storage)
+	}
+	if err := registry.record(storage, user); err != nil || registry.Clients == nil {
+		return nil, err
+	}
+	return registry.Clients.AsS3(ctx, storage, user)
+}
 
+func (registry *recordingS3Clients) AsCommon(ctx context.Context, storage, user string) (objstore.Common, error) {
+	registry.t.Helper()
+	if err := registry.record(storage, user); err != nil || registry.Clients == nil {
+		return nil, err
+	}
+	return registry.Clients.AsCommon(ctx, storage, user)
+}
+
+func (registry *recordingS3Clients) record(storage, user string) error {
+	registry.t.Helper()
 	if user != registry.alias {
 		registry.t.Errorf("unexpected S3 user for storage %q", storage)
 	}
 
 	registry.calls = append(registry.calls, storage)
 	if storage == registry.failsAt {
-		return nil, fmt.Errorf("unable to acquire S3 client for %q: %w", storage, registry.err)
+		return fmt.Errorf("unable to acquire S3 client for %q: %w", storage, registry.err)
 	}
-
-	if registry.Clients == nil {
-		return nil, nil
-	}
-	return registry.Clients.AsS3(ctx, storage, user)
+	return nil
 }

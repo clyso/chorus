@@ -17,6 +17,8 @@ package migration
 import (
 	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
+	"io"
 	"math"
 	"net/http"
 	"strings"
@@ -25,6 +27,7 @@ import (
 	"testing"
 
 	mclient "github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/lifecycle"
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -37,17 +40,29 @@ import (
 
 const (
 	backupSettingsKey = ".chorus/bucket-settings"
+	backupPhotoKey    = "trip/photo"
 
 	backupLifecycle = `<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix>tmp/</Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>`
 	backupPolicy    = `{"Version":"2012-10-17","Statement":[]}`
 	backupTopics    = `<ListTopicsResponse><ListTopicsResult><Topics><member><TopicArn>arn:aws:sns:::chorus-test</TopicArn></member></Topics></ListTopicsResult></ListTopicsResponse>`
+
+	// Keep both chorus-v1 records fixed so the current writer cannot mask an incompatible reader.
+	backupV1Source   = "photos-v1"
+	backupV1Bucket   = "backup-v1"
+	backupV1Key      = "example-only-key-32-bytes-long!!"
+	backupV1Policy   = `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::photos-v1/trip/*"}]}`
+	backupV1Name     = "ch1.tl0NBb7orFgMto81xFphZV8H-1FHild0yL9AsJ2lbpQ/SoZqt6p0Dvxd-6FA3FThniZnYA2XfwLV8GNl9zXWHHc"
+	backupV1Settings = "Q0hSQgECAEFsb2NhbC12MS5aZ3h0ck85RXV1RC8rNzdnMmV0UDVYNHRjcHlDRk1sZkUwUFd4bHhTTVpKR2xOQlZpclF6Qnc9PSj2Y4gbTiuKuxwibDZXc7rqVF872UaOevIlckchmPp88n+lTqXGME2/3UOvP3QIWmy4dDGKmaGWE1Bofas4X990CQ3FnfHapUZhLJDVJk4GIj+sV+Fq/bvyYSa53Avk5TsYULoBJgU1PsbKd6+KaoPv6eE8HqVXj7uuChBsIs1BFlIZi6xgqYQlFofggHEJiCoSypAvRN+NXaUxk0uZvv4WattmcO2UnBu+ln7mnyMRVqJqub5I9tnItuKwdupDvNr4R7LWiDwkZidoUS5py6t89WHFh+JP67bCepuDo1xCPcyM/j0L/jqguaXGZbHkwbDfzdIIpBDIxQkFzI1VC5LpA9lhIz1Rrm92wV9iIerQeD+4jVmhQcNSv1x24h0fLInbbeeBJO5W9t9A0GyxjBuBR3fE9Vz/HDnmHVDMh6Z91gb1ae1zOu/LLv70t0dUBc68+0C/8E7hA1yjC6YW42z+1uHtnjX8LtKv85wvvaXg3SYV6KfkpV6I3ufLA/7Kqhv04sn3cUpGcBu+W/SN6XhcAUfalcpTSVgk0Em+VoVHu3mW+aHxa2F9DY8MF/MlLSmoM6lBM2SHMnv66rCQ9/8uJVnm4jW+sXRHZl1NwjalGPog1LJRZ9za5VzqKdVaPavrC79XRgVYDt9esYBpwjZ+8kWLAw+Kp7ESmiitprGEdsN/n7f+uiYK75d0Q6IMaphdwS9j+O87Tu0rPlvYACWcx2QRWUH/Nb3xbk01H05lvfqq5/8+H8qxOCl/2dEK26Tv+tYenj/vloZdbwHWZIqXMucsJrGOF8O/OEm1zyayiczh2sNU1KHVdUVItlyYTzrqDm1kdxtNRwgF8Pm7eRPPO1mH+g0Rt2l6kTlYcPVCE5t2mR7jqHTzwAiYo+53kk0Y7D2I/dGfJr7yR/JCNB+C1w6h1LJeRzeXg9W2KUXozOq/+caNVIvDk6wQcqV1i/4UtdbEbVkbYuI1iAQORTVnA04E7Jfvybg+WjiFivfa/58="
+	backupV1Photo    = "Q0hSQgGCAEFsb2NhbC12MS44Vit5cC9MM1VsVWQwWlZKeTlWM2JYRFNRMlNGd3k0aHlxRlFpNjBwdTZGcXU3bklhUXhWRnc9PSj4aJeF2VddWwdYOaxngOnQIq6MDn5Ou8EuSn96SK4OhznEmGJ+oG+ILxlf+5pU2RyAMNQm1qBTCwTKLXnyAQ7x6+y97vpeErM9jqD0QQpmUpz0WfY2LUcvZI515ESLMtlEQS8FlsZzxGHxhnrQ4lfGupulaKpAV6oQs2+Q8RrjOevJuVwNLf25nk2CUTiVVsQroJVM+rJGlXhLPf6G8qNG1BJ2SBqPTrVTbyqp4ancpojI7r+3a7y9lLHtthwIpmfNmftcR5Z0J+huetHeuxOVNoV4oEM0Rw5OpjtIubhMawJgdefR8GvtfpMZt/cC9sUVJMAoM/M24nGJ/bN0wIp9bl3V9mSokJghw9LqQT/BvzA7U8sYuOugE9rErBzaBMngA2EsulFbUvwAzV4C5IwOyJGk3PhS+GXtHAz6egFk6rjjFpPYE87XXtO+ZIXHjigLyiijp9DuqMVopYRrP+djyi+b"
 )
 
 // bucketAPI serves bucket lifecycle, policy and notifications, which the fake S3 does not have, and records writes to them.
 type bucketAPI struct {
-	writes []string
-	mu     sync.Mutex
-	isLost atomic.Bool
+	writes    []string
+	policy    []byte
+	lifecycle []byte
+	mu        sync.Mutex
+	isLost    atomic.Bool
 }
 
 func (c *bucketAPI) Middleware(next http.Handler) http.Handler {
@@ -62,9 +77,22 @@ func (c *bucketAPI) Middleware(next http.Handler) http.Handler {
 			}
 			switch {
 			case req.Method == http.MethodPut:
+				data, err := io.ReadAll(req.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+
 				c.mu.Lock()
 				defer c.mu.Unlock()
 				c.writes = append(c.writes, name)
+
+				switch name {
+				case "policy":
+					c.policy = data
+				case "lifecycle":
+					c.lifecycle = data
+				}
 			case c.isLost.Load() && name != "notification":
 				w.WriteHeader(http.StatusNotFound)
 				code := map[string]string{"lifecycle": "NoSuchLifecycleConfiguration", "policy": "NoSuchBucketPolicy"}[name]
@@ -241,10 +269,20 @@ func TestBackup_SourceBucketDeleted(t *testing.T) {
 func TestRestore_User(t *testing.T) {
 	r := require.New(t)
 	ctx := t.Context()
+	var registering atomic.Bool
 	var isBlocked atomic.Bool
 	isBlocked.Store(true)
 	e := app.SetupEmbedded(t, workerConf, proxyConf, app.WithStorageMiddleware("f1", func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Query().Has("location") {
+				_, _ = io.WriteString(w, "<LocationConstraint>eu-west-1</LocationConstraint>")
+				return
+			}
+			if registering.Load() && (req.URL.Path == "/not-a-backup/"+backupSettingsKey ||
+				req.URL.Query().Has("versionId") || !strings.Contains(req.Header.Get("Authorization"), "/eu-west-1/s3/")) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			if isBlocked.Load() && req.Method == http.MethodPut && strings.HasSuffix(req.URL.Path, "/blocked") {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
@@ -271,8 +309,25 @@ func TestRestore_User(t *testing.T) {
 		setTag(e.MainClient, bucket, "backed up")
 	}
 	r.NoError(e.F1Client.MakeBucket(ctx, "not-a-backup", mclient.MakeBucketOptions{}))
-	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id, Opts: &pb.ReplicationOpts{Tagging: new(true)}, Mode: pb.ReplicationMode_MODE_BACKUP})
+	r.NoError(e.F1Client.MakeBucket(ctx, buckets[0], mclient.MakeBucketOptions{}))
+	r.NoError(e.F1Client.EnableVersioning(ctx, buckets[0]))
+	req := &pb.AddReplicationRequest{
+		Id:   id,
+		Opts: &pb.ReplicationOpts{Tagging: new(true)},
+		Mode: pb.ReplicationMode_MODE_BACKUP,
+	}
+	settings, err := base64.StdEncoding.DecodeString(backupV1Settings)
 	r.NoError(err)
+	putObj(t, e.F1Client, buckets[0], backupSettingsKey, string(settings))
+	_, err = e.PolicyClient.AddReplication(ctx, req)
+	r.Equal(codes.InvalidArgument, status.Code(err))
+	r.ErrorContains(err, "saved bucket settings are encrypted or invalid")
+
+	putObj(t, e.F1Client, buckets[0], backupSettingsKey, "{}")
+	registering.Store(true)
+	_, err = e.PolicyClient.AddReplication(ctx, req)
+	registering.Store(false)
+	r.NoError(err, "read current settings in the backup region only for buckets matching the source")
 	waitInitDone(t, e, id)
 	setTag(e.ProxyClient, buckets[1], "changed")
 	waitEventsDone(t, e, id, 1)
@@ -330,5 +385,239 @@ func TestRestore_User(t *testing.T) {
 	r.NoError(err)
 	for _, client := range []*mclient.Client{e.MainClient, e.F1Client} {
 		r.Equal(buckets[0], objContent(t, client, buckets[0], "obj"))
+	}
+}
+
+func TestBackup_Encrypted(t *testing.T) {
+	r := require.New(t)
+	conf, err := app.DeepCopyStruct(workerConf)
+	r.NoError(err)
+
+	conf.Storage.DynamicCredentials.MasterPassword = "test-master-password"
+	conf.Worker.CustomMaxRetry = new(2)
+
+	sourceAPI := &bucketAPI{}
+	backupAPI := &bucketAPI{}
+	rejectTags := &app.FailResponses{
+		Match:  func(r *http.Request) bool { return r.URL.Query().Has("tagging") },
+		Code:   "NotImplemented",
+		Status: http.StatusNotImplemented,
+		Count:  math.MaxInt32,
+	}
+
+	e := app.SetupEmbedded(t, conf, proxyConf,
+		app.WithStorageMiddleware("main", sourceAPI.Middleware),
+		app.WithStorageMiddleware("f1", func(next http.Handler) http.Handler {
+			return backupAPI.Middleware(rejectTags.Middleware(next))
+		}))
+
+	backupRequest := func(source, dest, key string, obfuscate bool) *pb.AddReplicationRequest {
+		return &pb.AddReplicationRequest{
+			Id: &pb.ReplicationID{
+				User:        user,
+				FromStorage: "main",
+				ToStorage:   "f1",
+				FromBucket:  &source,
+				ToBucket:    &dest,
+			},
+			Mode: pb.ReplicationMode_MODE_BACKUP,
+			Opts: &pb.ReplicationOpts{
+				EncryptionMode: pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT.Enum(),
+				KeyMaterial:    &key,
+				ObfuscateNames: &obfuscate,
+				Versioning:     new(false),
+				Tagging:        new(true),
+				Lifecycle:      new(true),
+				Policy:         new(true),
+			},
+		}
+	}
+
+	t.Run("restore-v1", func(t *testing.T) {
+		r := require.New(t)
+		ctx := t.Context()
+
+		t.Log("Recover using only the backup and its key")
+		sourceAPI.isLost.Store(true)
+		defer sourceAPI.isLost.Store(false)
+
+		settings, err := base64.StdEncoding.DecodeString(backupV1Settings)
+		r.NoError(err)
+		photo, err := base64.StdEncoding.DecodeString(backupV1Photo)
+		r.NoError(err)
+
+		r.NoError(e.F1Client.MakeBucket(ctx, backupV1Bucket, mclient.MakeBucketOptions{}))
+		putObj(t, e.F1Client, backupV1Bucket, backupSettingsKey, string(settings))
+		putObj(t, e.F1Client, backupV1Bucket, backupV1Name, string(photo))
+
+		req := backupRequest(backupV1Source, backupV1Bucket, backupV1Key, true)
+		_, err = e.PolicyClient.AddReplication(ctx, req)
+		r.NoError(err)
+		repl := waitInitDone(t, e, req.Id)
+		r.Zero(repl.InitListFailed + repl.InitObjFailed)
+
+		_, err = e.PolicyClient.RestoreReplication(ctx, &pb.RestoreReplicationRequest{Id: req.Id})
+		r.NoError(err)
+		repl = waitInitDone(t, e, req.Id)
+		r.Zero(repl.InitListFailed + repl.InitObjFailed)
+
+		objects, err := listObjects(e.MainClient, backupV1Source, "")
+		r.NoError(err)
+		r.Equal([]string{backupPhotoKey}, objects)
+		r.Equal("first photo", objContent(t, e.MainClient, backupV1Source, backupPhotoKey))
+
+		info, err := e.MainClient.StatObject(ctx, backupV1Source, backupPhotoKey, mclient.StatObjectOptions{})
+		r.NoError(err)
+		r.Equal("image/jpeg", info.ContentType)
+		r.Equal("summer", info.UserMetadata["Album"])
+
+		got, err := e.MainClient.GetObjectTagging(ctx, backupV1Source, backupPhotoKey, mclient.GetObjectTaggingOptions{})
+		r.NoError(err)
+		r.Equal(map[string]string{"category": "travel"}, got.ToMap())
+
+		r.True(string(settings) == objContent(t, e.F1Client, backupV1Bucket, backupSettingsKey), "restore changed the saved settings")
+		r.True(string(photo) == objContent(t, e.F1Client, backupV1Bucket, backupV1Name), "restore changed the saved photo")
+
+		sourceAPI.mu.Lock()
+		defer sourceAPI.mu.Unlock()
+		r.JSONEq(backupV1Policy, string(sourceAPI.policy))
+
+		var config lifecycle.Configuration
+		r.NoError(xml.Unmarshal(sourceAPI.lifecycle, &config))
+		r.Len(config.Rules, 1)
+
+		rule := config.Rules[0]
+		r.Equal("expire-drafts", rule.ID)
+		r.Equal("Enabled", rule.Status)
+		r.Equal("drafts/", rule.RuleFilter.Prefix)
+		r.EqualValues(30, rule.Expiration.Days)
+	})
+
+	for _, obfuscate := range []bool{
+		false,
+		true,
+	} {
+		names := "visible"
+		if obfuscate {
+			names = "hidden"
+		}
+
+		t.Run(names, func(t *testing.T) {
+			r := require.New(t)
+			ctx := t.Context()
+
+			source := "photos-" + names
+			dest := "backup-" + names
+			r.NoError(e.MainClient.MakeBucket(ctx, source, mclient.MakeBucketOptions{}))
+			putObj(t, e.MainClient, source, backupPhotoKey, "original photo")
+
+			req := backupRequest(source, dest, "backup test passphrase", obfuscate)
+			req.Opts.KeyKind = pb.KeyKind_KEY_KIND_SEED.Enum()
+			id := req.Id
+			_, err := e.PolicyClient.AddReplication(ctx, req)
+			r.NoError(err)
+			repl := waitInitDone(t, e, id)
+			r.Zero(repl.InitListFailed + repl.InitObjFailed)
+
+			objects, err := listObjects(e.F1Client, dest, "")
+			r.NoError(err)
+			r.Len(objects, 2)
+			r.Contains(objects, backupSettingsKey)
+
+			settings := objContent(t, e.F1Client, dest, backupSettingsKey)
+			r.True(strings.HasPrefix(settings, "CHRB\x01"), "the settings must be encrypted")
+			r.NotContains(settings, "expire")
+			r.Empty(backupAPI.written())
+
+			key := objects[0]
+			if key == backupSettingsKey {
+				key = objects[1]
+			}
+			if obfuscate {
+				r.Regexp(`^ch1\.[a-zA-Z0-9_-]{43}/[a-zA-Z0-9_-]{43}$`, key)
+			} else {
+				r.Equal(backupPhotoKey, key)
+			}
+
+			data := objContent(t, e.F1Client, dest, key)
+			r.True(strings.HasPrefix(data, "CHRB\x01"))
+			r.NotContains(data, "original photo")
+
+			t.Log("Reopen the backup with the original passphrase")
+			_, err = e.PolicyClient.DeleteReplication(ctx, id)
+			r.NoError(err)
+			_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{
+				Id:   id,
+				Mode: pb.ReplicationMode_MODE_BACKUP,
+			})
+			r.Equal(codes.InvalidArgument, status.Code(err), "a plain writer cannot reuse an encrypted backup")
+
+			wrong := proto.CloneOf(req)
+			wrong.Opts.KeyMaterial = new("another passphrase")
+			_, err = e.PolicyClient.AddReplication(ctx, wrong)
+			r.Equal(codes.InvalidArgument, status.Code(err))
+
+			_, err = e.PolicyClient.AddReplication(ctx, req)
+			r.NoError(err)
+			repl = waitInitDone(t, e, id)
+			r.Zero(repl.InitListFailed + repl.InitObjFailed)
+
+			r.True(data == objContent(t, e.F1Client, dest, key), "a new policy reuses a record with the previous salt")
+
+			t.Log("Update tags on a backup storage without tag support")
+			tag, err := tags.NewTags(map[string]string{"category": "private-tag"}, true)
+			r.NoError(err)
+			r.NoError(e.ProxyClient.PutObjectTagging(ctx, source, backupPhotoKey, tag, mclient.PutObjectTaggingOptions{}))
+			waitEventsDone(t, e, id, 1)
+			data = objContent(t, e.F1Client, dest, key)
+			r.True(strings.HasPrefix(data, "CHRB\x01"))
+			r.NotContains(data, "private-tag")
+
+			objects, err = listObjects(e.F1Client, dest, "")
+			r.NoError(err)
+			r.ElementsMatch([]string{
+				backupSettingsKey,
+				key,
+			}, objects)
+
+			t.Log("Reject incomplete settings before replacing source data")
+			putObj(t, e.MainClient, source, backupPhotoKey, "changed locally")
+			putObj(t, e.F1Client, dest, backupSettingsKey, settings[:len(settings)-1])
+			_, err = e.PolicyClient.RestoreReplication(ctx, &pb.RestoreReplicationRequest{
+				Id:    id,
+				Force: true,
+			})
+			r.Equal(codes.InvalidArgument, status.Code(err))
+
+			repl, err = e.PolicyClient.GetReplication(ctx, id)
+			r.NoError(err)
+			r.Equal(pb.ReplicationMode_MODE_BACKUP, repl.Mode)
+			r.Equal("changed locally", objContent(t, e.MainClient, source, backupPhotoKey))
+
+			t.Log("Restore the object, tags and bucket settings")
+			putObj(t, e.F1Client, dest, backupSettingsKey, settings)
+			before := len(sourceAPI.written())
+			_, err = e.PolicyClient.RestoreReplication(ctx, &pb.RestoreReplicationRequest{Id: id})
+			r.NoError(err)
+			repl = waitInitDone(t, e, id)
+			r.Zero(repl.InitListFailed + repl.InitObjFailed)
+			r.Equal("original photo", objContent(t, e.MainClient, source, backupPhotoKey))
+			got, err := e.MainClient.GetObjectTagging(ctx, source, backupPhotoKey, mclient.GetObjectTaggingOptions{})
+			r.NoError(err)
+			r.Equal(tag.ToMap(), got.ToMap())
+			r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT, repl.GetEncryptionMode())
+			r.Equal("auto", repl.GetFormat())
+			r.Contains(sourceAPI.written()[before:], "lifecycle")
+			r.Contains(sourceAPI.written()[before:], "policy")
+
+			t.Log("Resume the backup without rewriting unchanged objects")
+			_, err = e.PolicyClient.EndRestore(ctx, &pb.EndRestoreRequest{Id: id})
+			r.NoError(err)
+			repl = waitInitDone(t, e, id)
+			r.Zero(repl.InitListFailed + repl.InitObjFailed)
+			r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT, repl.GetEncryptionMode())
+			r.True(settings == objContent(t, e.F1Client, dest, backupSettingsKey), "end-restore keeps unchanged settings")
+			r.True(data == objContent(t, e.F1Client, dest, key), "end-restore keeps an unchanged backup")
+		})
 	}
 }

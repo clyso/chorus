@@ -11,6 +11,8 @@ import (
 	"github.com/clyso/chorus/pkg/testutil"
 )
 
+const statusEncryptionKey = "${vault:/keys/key:name}"
+
 func TestReplicationStatusKeyFields(t *testing.T) {
 	r := require.New(t)
 	ctx := t.Context()
@@ -465,6 +467,7 @@ func TestUserReplicationStatusStore(t *testing.T) {
 
 func replicationStatusOptions(s entity.ReplicationStatus) entity.ReplicationStatus {
 	return entity.ReplicationStatus{
+		Encryption:        s.Encryption,
 		Versioning:        s.Versioning,
 		Tagging:           s.Tagging,
 		ACL:               s.ACL,
@@ -483,29 +486,85 @@ func TestReplicationStatusOptions(t *testing.T) {
 	t.Run("bucket status round-trips nil, false and true", func(t *testing.T) {
 		r := require.New(t)
 		ctx := t.Context()
-		store := NewBucketReplicationStatusStore(testutil.SetupRedis(t))
-		r.NoError(store.AddOp(ctx, bucketID, opts).Get())
+		client := testutil.SetupRedis(t)
+		store := NewBucketReplicationStatusStore(client)
+		status := opts
+		status.Encryption = &entity.ReplicationEncryption{
+			Format:         entity.FormatChorusV1,
+			Cipher:         "chacha20-poly1305",
+			Transit:        true,
+			KeyReference:   statusEncryptionKey,
+			TransitMount:   "https://vault.example.org/transit",
+			ObfuscateNames: true,
+			WrappedNameKey: "vault:v1:wrapped-name-key",
+		}
+		r.NoError(store.AddOp(ctx, bucketID, status).Get())
 
 		got, err := store.GetOp(ctx, bucketID).Get()
 		r.NoError(err)
-		r.Equal(opts, replicationStatusOptions(got))
+		r.Equal(status, replicationStatusOptions(got))
 		list, err := store.List(ctx, bucketID.User)
 		r.NoError(err)
-		r.Equal(opts, replicationStatusOptions(list[bucketID]))
+		r.Equal(status, replicationStatusOptions(list[bucketID]))
+
+		key, err := store.status.MakeKey(bucketID)
+		r.NoError(err)
+		fields, err := client.HGetAll(ctx, key).Result()
+		r.NoError(err)
+		r.NotEmpty(fields["encryption"])
+
+		t.Log("A Worker that cannot write the configured format must stop")
+		r.NoError(client.HSet(ctx, key, "encryption", `{"Format":"chorus-v2"}`).Err())
+		_, err = store.GetOp(ctx, bucketID).Get()
+		r.ErrorContains(err, "invalid replication encryption settings")
 	})
 
 	t.Run("user status round-trips nil, false and true", func(t *testing.T) {
 		r := require.New(t)
 		ctx := t.Context()
-		store := NewUserReplicationStatusStore(testutil.SetupRedis(t))
-		r.NoError(store.AddOp(ctx, userID, opts).Get())
+		client := testutil.SetupRedis(t)
+		store := NewUserReplicationStatusStore(client)
+		status := opts
+		status.Encryption = &entity.ReplicationEncryption{
+			Format:  entity.FormatAuto,
+			Decrypt: true,
+			Sealed:  "ciphertext",
+		}
+		r.NoError(store.AddOp(ctx, userID, status).Get())
 
 		got, err := store.GetOp(ctx, userID).Get()
 		r.NoError(err)
-		r.Equal(opts, replicationStatusOptions(got))
+		r.Equal(status, replicationStatusOptions(got))
 		list, err := store.List(ctx)
 		r.NoError(err)
-		r.Equal(opts, replicationStatusOptions(list[userID]))
+		r.Equal(status, replicationStatusOptions(list[userID]))
+
+		key, err := store.status.MakeKey(userID)
+		r.NoError(err)
+		fields, err := client.HGetAll(ctx, key).Result()
+		r.NoError(err)
+		r.NotEmpty(fields["encryption"])
+	})
+
+	t.Run("updating a schedule leaves the passphrase salt intact", func(t *testing.T) {
+		r := require.New(t)
+		ctx := t.Context()
+		store := NewBucketReplicationStatusStore(testutil.SetupRedis(t))
+		status := opts
+		status.Encryption = &entity.ReplicationEncryption{
+			Format:    entity.FormatChorusV1,
+			DeriveKey: true,
+			SeedSalt:  "AAECAwQFBgcICQoLDA0ODw==",
+			Salt:      "credential salt",
+			Sealed:    "ciphertext",
+		}
+		r.NoError(store.AddOp(ctx, bucketID, status).Get())
+		update := entity.ReplicationStatus{Schedule: new("0 2 * * *")}
+		r.NoError(store.UpdateOptionsOp(ctx, bucketID, update).Get())
+		got, err := store.GetOp(ctx, bucketID).Get()
+		r.NoError(err)
+		r.Equal(update.Schedule, got.Schedule)
+		r.Equal(status.Encryption, got.Encryption)
 	})
 
 	t.Run("nil options are not stored", func(t *testing.T) {
@@ -519,7 +578,12 @@ func TestReplicationStatusOptions(t *testing.T) {
 		r.NoError(err)
 		fields, err := c.HGetAll(ctx, key).Result()
 		r.NoError(err)
-		for _, field := range []string{"versioning", "lifecycle", "preserve_acl_grants"} {
+		for _, field := range []string{
+			"versioning",
+			"lifecycle",
+			"preserve_acl_grants",
+			"encryption",
+		} {
 			r.NotContains(fields, field, "nil option is not stored")
 		}
 		r.Equal("0", fields["tagging"])

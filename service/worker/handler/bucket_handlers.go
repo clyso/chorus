@@ -33,12 +33,14 @@ import (
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/log"
+	"github.com/clyso/chorus/pkg/objstore"
 	s3api "github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/s3client"
 	"github.com/clyso/chorus/pkg/tasks"
+	"github.com/clyso/chorus/service/worker/copy"
 )
 
-func (s *svc) HandleBucketCreate(ctx context.Context, t *asynq.Task) (err error) {
+func (s *svc) HandleBucketCreate(ctx context.Context, t *asynq.Task, opts copy.Options) (err error) {
 	var p tasks.BucketCreatePayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("BucketCreatePayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
@@ -63,7 +65,7 @@ func (s *svc) HandleBucketCreate(ctx context.Context, t *asynq.Task) (err error)
 		logger.Debug().Err(err).Str(log.Storage, p.ID.ToStorage()).Msg("rate limit error")
 		return err
 	}
-	fromBucket, _ := p.ID.FromToBuckets(p.Bucket)
+	fromBucket, toBucket := p.ID.FromToBuckets(p.Bucket)
 
 	replicationID := p.ID
 
@@ -83,14 +85,18 @@ func (s *svc) HandleBucketCreate(ctx context.Context, t *asynq.Task) (err error)
 	shouldListVersions := versioningConfig.Enabled() && features.Versioning(ctx)
 
 	// 1. create bucket
-	err = s.createBucketIfNotExists(ctx, toClient, p)
+	err = s.createBucketIfNotExists(ctx, toClient, p, opts)
 	if err != nil {
+		return err
+	}
+
+	if err := checkBucketNames(ctx, opts.Encryption, fromClient, toClient, fromBucket, toBucket); err != nil {
 		return err
 	}
 
 	// 2. copy settings
 	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
-		err = s.backupBucketSettings(ctx, fromClient, toClient, p.ID, p.Bucket, versioningConfig)
+		err = s.backupBucketSettings(ctx, fromClient, toClient, p.ID, p.Bucket, versioningConfig, opts)
 	} else {
 		err = s.copyBucketSettings(ctx, fromClient, toClient, p)
 	}
@@ -134,10 +140,25 @@ func (s *svc) copyBucketSettings(ctx context.Context, fromClient, toClient s3cli
 	return s.bucketCopyVersioning(ctx, fromClient, toClient, p)
 }
 
-func (s *svc) createBucketIfNotExists(ctx context.Context, toClient s3client.Client, p tasks.BucketCreatePayload) error {
+// A live bucket event can run independently of the initial scan.
+func checkBucketNames(ctx context.Context, enc *copy.Encryption, fromClient, toClient s3client.Client, fromBucket, toBucket string) error {
+	if enc == nil {
+		return nil
+	}
+	if !enc.Decrypting() {
+		return encryptedBucketError(enc.CheckBucketNames(ctx, objstore.WrapS3common(toClient), toBucket))
+	}
+	if features.Lifecycle(ctx) || features.Policy(ctx) {
+		return encryptedBucketError(enc.CheckBucketNames(ctx, objstore.WrapS3common(fromClient), fromBucket))
+	}
+	return nil
+}
+
+func (s *svc) createBucketIfNotExists(ctx context.Context, toClient s3client.Client, p tasks.BucketCreatePayload, opts copy.Options) error {
 	ctx = log.WithBucket(ctx, p.Bucket)
 	logger := zerolog.Ctx(ctx)
-	_, toBucket := p.ID.FromToBuckets(p.Bucket)
+	id := direction(ctx, p.ID)
+	_, toBucket := id.FromToBuckets(p.Bucket)
 
 	client := toClient.AWS()
 	_, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: &toBucket})
@@ -145,15 +166,24 @@ func (s *svc) createBucketIfNotExists(ctx context.Context, toClient s3client.Cli
 		return nil
 	}
 
-	_, err = client.CreateBucket(ctx, createBucketInput(toBucket, p.Location))
+	create := func(region string) error {
+		if opts.Encryption != nil {
+			if err := opts.CheckReplication(ctx, p.ID, s.policySvc.GetReplicationGenerationAndStatus); err != nil {
+				return err
+			}
+		}
+		_, err := client.CreateBucket(ctx, createBucketInput(toBucket, region))
+		return err
+	}
+	err = create(p.Location)
 	if isBucketLocationError(err) {
-		address, lookupErr := s.credsSvc.GetS3Address(p.ID.ToStorage())
+		address, lookupErr := s.credsSvc.GetS3Address(id.ToStorage())
 		if lookupErr != nil {
-			return fmt.Errorf("unable to get storage config for storage %q: %w", p.ID.ToStorage(), lookupErr)
+			return fmt.Errorf("unable to get storage config for storage %q: %w", id.ToStorage(), lookupErr)
 		}
 
 		logger.Warn().Msgf("unable to create bucket in region %q, retrying in %q", p.Location, address.DefaultRegion)
-		_, err = client.CreateBucket(ctx, createBucketInput(toBucket, address.DefaultRegion))
+		err = create(address.DefaultRegion)
 	}
 
 	// A concurrent task can create the bucket between HEAD and PUT.
@@ -297,7 +327,7 @@ func (s *svc) bucketCopyVersioning(ctx context.Context, fromClient, toClient s3c
 	return nil
 }
 
-func (s *svc) HandleBucketDelete(ctx context.Context, t *asynq.Task) (err error) {
+func (s *svc) HandleBucketDelete(ctx context.Context, t *asynq.Task, opts copy.Options) (err error) {
 	var p tasks.BucketDeletePayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		return fmt.Errorf("BucketDeletePayload Unmarshal failed: %w: %w", err, asynq.SkipRetry)
@@ -330,8 +360,11 @@ func (s *svc) HandleBucketDelete(ctx context.Context, t *asynq.Task) (err error)
 	}
 
 	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
-		return s.deleteBackupBucket(ctx, p.ID, s.newBucketBackup(fromClient, toClient, p.ID, p.Bucket))
+		return s.deleteBackupBucket(ctx, s.newBucketBackup(fromClient, toClient, p.ID, p.Bucket, opts))
 	}
 
+	if err := opts.CheckReplication(ctx, p.ID, s.policySvc.GetReplicationGenerationAndStatus); err != nil {
+		return err
+	}
 	return toClient.S3().RemoveBucket(ctx, toBucket)
 }

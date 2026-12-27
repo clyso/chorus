@@ -32,13 +32,14 @@ service Policy {
   rpc PauseReplication(ReplicationID) returns (google.protobuf.Empty);
   // Resumes given replication
   rpc ResumeReplication(ReplicationID) returns (google.protobuf.Empty);
-  // Copies a backup back to its source: buckets, all object versions and saved
-  // bucket settings. The replication changes to MODE_RESTORE and stays in it
-  // until EndRestore is called. Until then, changes of the source are not backed
-  // up and the schedule has no effect.
-  // - Source objects are overwritten if they differ from the backup, and kept if
-  // the backup does not have them. If the version history of an object differs,
-  // all its source versions are replaced.
+  // Copies buckets, backed-up objects and saved bucket settings back to the
+  // source. An encrypted backup uses its configured key to recover the current
+  // objects and their original names. The replication stays in MODE_RESTORE
+  // until EndRestore is called. Until then, changes of the source are not
+  // backed up and the schedule has no effect.
+  // - Objects that differ from the backup are overwritten. Objects missing
+  // from the backup stay on the source. When restoring version history,
+  // Chorus replaces all source versions of an object if the histories differ.
   // - Version IDs and owners are restored only on Ceph RGW with a system user.
   // - To run a restore with failures again, call RestartReplication.
   // Errors:
@@ -61,7 +62,10 @@ service Policy {
   //   MODE_RESTORE, repeat the call with force.
   rpc EndRestore(EndRestoreRequest) returns (google.protobuf.Empty);
   // Restarts initial replication of given replication: copies source objects
-  // that are missing on the destination or differ in ETag or size. Use it when
+  // that are missing on the destination or differ in ETag or size. Encrypted
+  // migrations recopy all current objects. Encrypted backups and restores
+  // verify stored data and skip unchanged objects.
+  // Wait for pending copies to finish before restarting. Use it when
   // destination objects are missing or different, e.g. after fixing the cause
   // of init_obj_failed or init_list_failed. Does not delete destination
   // objects deleted from the source. In MODE_RESTORE the restore runs again. A
@@ -76,14 +80,13 @@ service Policy {
   // Deletes given replication
   rpc DeleteReplication(ReplicationID) returns (google.protobuf.Empty);
 
-  // Replaces all options of an existing replication, also those not set in
-  // opts. To change only some options, read the current ones with
-  // GetReplication and send them with your changes.
+  // Replaces all editable options, including those omitted from opts.
   // Errors:
   //   - NOT_FOUND: the replication does not exist.
   //   - INVALID_ARGUMENT: the replication is archived, the schedule is not a
   //   valid cron expression, or a schedule is set for a replication with a
-  //   switch.
+  //   switch. The options must also be compatible with the replication's
+  //   encryption settings.
   rpc UpdateReplicationOptions(UpdateReplicationOptionsRequest)
       returns (google.protobuf.Empty);
 
@@ -101,7 +104,7 @@ service Policy {
   //   - replication must exist
   //   - replication must be proxy-based (agent replication is not supported)
   //   - for bucket-level replication, from/to bucket names must be the same
-  //   - replication must not have a schedule (see ReplicationOpts)
+  //   - replication must have no schedule or encryption mode
   //   - replication must be in MODE_MIGRATION
   //   - no existing switch must exist for given replication. Zero downtime
   //   switch cannot be updated. Use DeleteBucketSwitch in this case.
@@ -123,7 +126,7 @@ service Policy {
   //   - replication must exist
   //   - replication must be proxy-based (agent replication is not supported)
   //   - for bucket-level replication, from/to bucket names must be the same
-  //   - replication must not have a schedule (see ReplicationOpts)
+  //   - replication must have no schedule or encryption mode
   //   - replication must be in MODE_MIGRATION
   //   - switch is not started. Use DeleteBucketSwitch in this case.
   rpc SwitchWithDowntime(SwitchDowntimeRequest) returns (google.protobuf.Empty);
@@ -223,7 +226,8 @@ message AddReplicationRequest {
 message UpdateReplicationOptionsRequest {
   // REQUIRED: replication to change.
   ReplicationID id = 1;
-  // OPTIONAL: new options of the replication.
+  // OPTIONAL: New editable options. Omit encryption settings, which are
+  // fixed at creation. Use the opts returned by GetReplication as a base.
   ReplicationOpts opts = 2;
 }
 
@@ -239,13 +243,34 @@ enum EventSource {
   EVENT_SOURCE_WEBHOOK = 2;
 }
 
+enum EncryptionMode {
+  // Unspecified. Omit the field instead of sending this value.
+  ENCRYPTION_MODE_NONE = 0;
+  // Encrypt current objects on the destination.
+  ENCRYPTION_MODE_ENCRYPT = 1;
+  // Recover the original objects and names. Detect the format and cipher
+  // from each object. Deleting a source object leaves its restored copy
+  // in place.
+  ENCRYPTION_MODE_DECRYPT = 2;
+}
+
+enum KeyKind {
+  // A 32-byte key.
+  KEY_KIND_RAW = 0;
+  // A passphrase from which to derive a key using Argon2id.
+  KEY_KIND_SEED = 1;
+  // A reference to a Vault Transit key. Backups and migrations with hidden
+  // names also require permission to decrypt wrapped keys when encrypting.
+  KEY_KIND_TRANSIT = 2;
+}
+
 // Additional replication options for bucket and user-level replications.
 message ReplicationOpts {
   reserved 1; // was agent_url, removed in favor of event_source
   reserved 2; // was event_source, moved to AddReplicationRequest
 
-  // The options below choose what is copied besides object data. An option
-  // that is not set uses the worker's default from its `features` config.
+  // The following feature flags choose what is copied besides object data.
+  // An unset flag uses the worker's default from its `features` config.
   // Bucket CORS has no option, it is always copied.
 
   // OPTIONAL: if true, bucket versioning is copied to the destination
@@ -282,6 +307,26 @@ message ReplicationOpts {
   // the replication is paused or the source is still being listed. Scheduled
   // times missed in the meantime result in one restart.
   optional string schedule = 9;
+
+  // Set encryption options only in AddReplication. Omit them to copy objects
+  // unchanged. Both directions require S3 and versioning set to false,
+  // either explicitly or by default. In MODE_BACKUP choose ENCRYPTION_MODE_ENCRYPT.
+  // RestoreReplication selects decryption automatically.
+  optional EncryptionMode encryption_mode = 11;
+  // Required with encryption_mode. A literal key, passphrase or credential
+  // reference. Never returned in replication status.
+  optional string key_material = 12;
+  // How to interpret key_material. Defaults to KEY_KIND_RAW.
+  optional KeyKind key_kind = 13;
+  // Encryption only. The encrypted object format defaults to chorus-v1.
+  optional string format = 14;
+  // Encryption only. Defaults to aes-256-gcm-hkdf. Also accepts
+  // aes-128-gcm-hkdf, aes-256-ctr-hmac-sha256, aes-128-ctr-hmac-sha256,
+  // chacha20-poly1305 and xchacha20-poly1305.
+  optional string cipher = 15;
+  // Encryption only. Replace object names with opaque identifiers. Defaults
+  // to false. In MODE_MIGRATION disable lifecycle and bucket policy copying.
+  optional bool obfuscate_names = 16;
 
   // TODO: implement for https://github.com/clyso/chorus/issues/141
   // message OriginToMeta {
@@ -451,6 +496,18 @@ message Replication {
   repeated string init_history = 23;
   // Changed only by RestoreReplication and EndRestore.
   ReplicationMode mode = 24;
+
+  // Current direction. An encrypted backup reports ENCRYPTION_MODE_DECRYPT
+  // during restore. Omitted for replications without encryption.
+  optional EncryptionMode encryption_mode = 25;
+  optional KeyKind key_kind = 26;
+  // Encrypted object format, or "auto" on decryption.
+  optional string format = 27;
+  // Cipher used for encryption. Omitted on decryption.
+  optional string cipher = 28;
+  // Object names are "visible" or "obfuscated" on encryption and "auto"
+  // on decryption.
+  optional string names = 29;
 }
 
 // Request list of bucket available for replication for given user and from/to

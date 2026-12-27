@@ -17,18 +17,38 @@ package credentials
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"time"
+	"unicode/utf8"
 
 	vaultapi "github.com/openbao/openbao/api/v2"
 
 	"github.com/clyso/chorus/pkg/dom"
 )
 
-const maxTokenBytes = 16 << 10
+const (
+	maxTokenBytes        = 16 << 10
+	transitKeyBytes      = 32
+	maxTransitCiphertext = 4096
+	transitMetadata      = "keys"
+	transitGenerate      = "datakey/plaintext"
+	transitDecrypt       = "decrypt"
+)
+
+type transitKeyType string
+
+const (
+	transitAES128GCM96      transitKeyType = "aes128-gcm96"
+	transitAES256GCM96      transitKeyType = "aes256-gcm96"
+	transitChaCha20Poly1305 transitKeyType = "chacha20-poly1305"
+)
 
 type vaultReader struct {
 	client    *vaultapi.Client
@@ -90,11 +110,14 @@ func readVaultFile(name string, limit int64) ([]byte, error) {
 	return readRegularFile(file, limit)
 }
 
-func (r *vaultReader) read(ctx context.Context, key string) (document, error) {
+func (r *vaultReader) do(ctx context.Context, request func(*vaultapi.Client) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	raw, err := readVaultFile(r.tokenFile, maxTokenBytes)
 	token := bytes.TrimSpace(raw)
 	if err != nil || len(token) == 0 {
-		return nil, fmt.Errorf("%w: unable to read the Vault token", dom.ErrCredentialsUnavailable)
+		return fmt.Errorf("%w: unable to read the Vault token", dom.ErrCredentialsUnavailable)
 	}
 
 	// WithResponseCallbacks gives this read an independent token while sharing
@@ -106,16 +129,32 @@ func (r *vaultReader) read(ctx context.Context, key string) (document, error) {
 	})
 	client.SetToken(string(token))
 
-	secret, err := client.KVv2(r.mount).Get(ctx, key)
+	err = request(client)
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return ctx.Err()
 	}
 	// The SDK accepts some redirects and 404 bodies as secret responses.
 	// Its errors can include the key and response body. Report only the status.
 	if status != 0 && status != http.StatusOK {
-		return nil, fmt.Errorf("%w: Vault KV v2 read returned HTTP %d", dom.ErrCredentialsUnavailable, status)
+		return fmt.Errorf("%w: Vault returned HTTP %d", dom.ErrCredentialsUnavailable, status)
 	}
-	if err != nil || secret == nil || secret.Data == nil {
+	if err != nil || status == 0 {
+		return fmt.Errorf("%w: Vault request failed", dom.ErrCredentialsUnavailable)
+	}
+	return nil
+}
+
+func (r *vaultReader) read(ctx context.Context, key string) (document, error) {
+	var secret *vaultapi.KVSecret
+	err := r.do(ctx, func(client *vaultapi.Client) error {
+		var err error
+		secret, err = client.KVv2(r.mount).Get(ctx, key)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if secret == nil || secret.Data == nil {
 		return nil, fmt.Errorf("%w: unable to read a current Vault KV v2 secret", dom.ErrCredentialsUnavailable)
 	}
 
@@ -155,4 +194,166 @@ func (d vaultDocument) value(fields []string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%w: a Vault reference requires a field", dom.ErrCredentialsUnavailable)
+}
+
+// TransitKey uses the provider's TLS client and reads its current token on each operation.
+type TransitKey struct {
+	reader   *vaultReader
+	mountURL string
+	name     string
+}
+
+// Mount identifies the key's Vault origin and mount across Workers.
+func (k *TransitKey) Mount() string {
+	return k.mountURL
+}
+
+type TransitOperations struct {
+	Generate bool
+	Unwrap   bool
+}
+
+type transitRequest struct {
+	Ciphertext string `json:"ciphertext,omitzero"`
+	Bits       int    `json:"bits,omitzero"`
+}
+
+type transitResponse[T any] struct {
+	Data T `json:"data"`
+}
+
+type transitKeyMetadata struct {
+	Derived            *bool          `json:"derived"`
+	Name               string         `json:"name"`
+	Type               transitKeyType `json:"type"`
+	SupportsEncryption bool           `json:"supports_encryption"`
+	SupportsDecryption bool           `json:"supports_decryption"`
+}
+
+type transitPlaintext struct {
+	Plaintext string `json:"plaintext"`
+}
+
+type transitGeneratedKey struct {
+	transitPlaintext
+	Ciphertext string `json:"ciphertext"`
+	KeyVersion int    `json:"key_version"`
+}
+
+type transitKeyData[T any] struct {
+	key T
+}
+
+// Vault adds metadata to the envelope. Only data must match the requested operation.
+func (d *transitKeyData[T]) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	return json.UnmarshalDecode(dec, &d.key, json.RejectUnknownMembers(true))
+}
+
+// Validate checks key metadata at replication creation. Task tokens only
+// need permission for the operations performed on each object.
+func (k *TransitKey) Validate(ctx context.Context, required TransitOperations) error {
+	var reply transitResponse[transitKeyMetadata]
+	err := k.reader.do(ctx, func(client *vaultapi.Client) error {
+		// ReadWithContext also accepts an unwrapped object as Secret.Data.
+		// Transit metadata must come from the key response's data field.
+		resp, err := client.Logical().ReadRawWithContext(ctx, path.Join(k.reader.mount, transitMetadata, k.name))
+		if resp != nil {
+			defer resp.Body.Close()
+		}
+		if err != nil {
+			return err
+		}
+
+		return json.UnmarshalRead(resp.Body, &reply)
+	})
+	if err != nil {
+		return fmt.Errorf("unable to read Transit key metadata: %w", err)
+	}
+
+	metadata := reply.Data
+	if metadata.Name != k.name || metadata.Type == "" || metadata.Derived == nil {
+		return fmt.Errorf("%w: invalid Transit key metadata", dom.ErrCredentialsUnavailable)
+	}
+
+	if *metadata.Derived {
+		return fmt.Errorf("%w: derived Transit keys are unsupported", dom.ErrInvalidArg)
+	}
+	switch metadata.Type {
+	case transitAES128GCM96, transitAES256GCM96, transitChaCha20Poly1305:
+	default:
+		return fmt.Errorf("%w: unsupported Transit key type", dom.ErrInvalidArg)
+	}
+
+	if required.Unwrap && !metadata.SupportsDecryption {
+		return fmt.Errorf("%w: Transit key does not support decryption", dom.ErrInvalidArg)
+	}
+	if required.Generate && !metadata.SupportsEncryption {
+		return fmt.Errorf("%w: Transit key does not support encryption", dom.ErrInvalidArg)
+	}
+	return nil
+}
+
+func (k *TransitKey) Generate(ctx context.Context) ([]byte, string, error) {
+	input := transitRequest{Bits: transitKeyBytes * 8}
+	key, err := requestTransitKey[transitGeneratedKey](ctx, k, transitGenerate, input)
+	if err != nil {
+		return nil, "", err
+	}
+	if key.Ciphertext == "" || len(key.Ciphertext) > maxTransitCiphertext {
+		return nil, "", fmt.Errorf("%w: missing or invalid wrapped data key", dom.ErrCredentialsUnavailable)
+	}
+
+	raw, err := key.decode()
+	if err != nil {
+		return nil, "", err
+	}
+	return raw, key.Ciphertext, nil
+}
+
+func (k *TransitKey) Unwrap(ctx context.Context, wrapped string) ([]byte, error) {
+	// The SDK's SetJSONBody replaces invalid UTF-8 in a stored wrapped key.
+	if !utf8.ValidString(wrapped) {
+		return nil, fmt.Errorf("%w: invalid Transit request", dom.ErrInvalidArg)
+	}
+
+	input := transitRequest{Ciphertext: wrapped}
+	key, err := requestTransitKey[transitPlaintext](ctx, k, transitDecrypt, input)
+	if err != nil {
+		return nil, err
+	}
+	return key.decode()
+}
+
+func (p transitPlaintext) decode() ([]byte, error) {
+	raw, err := base64.StdEncoding.Strict().DecodeString(p.Plaintext)
+	if err != nil || len(raw) != transitKeyBytes {
+		return nil, fmt.Errorf("%w: invalid Transit data key", dom.ErrCredentialsUnavailable)
+	}
+	return raw, nil
+}
+
+func requestTransitKey[T transitGeneratedKey | transitPlaintext](
+	ctx context.Context,
+	k *TransitKey,
+	operation string,
+	input transitRequest,
+) (T, error) {
+	var result transitResponse[transitKeyData[T]]
+	err := k.reader.do(ctx, func(client *vaultapi.Client) error {
+		// The SDK's logical write also accepts fields outside the data envelope.
+		req := client.NewRequest(http.MethodPut, path.Join("/v1", k.reader.mount, operation, k.name))
+		if err := req.SetJSONBody(input); err != nil {
+			return err
+		}
+
+		resp, err := client.RawRequestWithContext(ctx, req)
+		if resp != nil {
+			defer resp.Body.Close()
+		}
+		if err != nil {
+			return err
+		}
+		return json.UnmarshalRead(resp.Body, &result)
+	})
+	return result.Data.key, err
 }

@@ -120,7 +120,7 @@ func (c Config) validate() error {
 		}
 
 		if !validKey(c.Mount) || strings.ContainsAny(c.Mount, "?#") {
-			return fmt.Errorf("a relative Vault KV v2 mount is required")
+			return fmt.Errorf("a relative Vault mount is required")
 		}
 		if c.TokenFile == "" {
 			return fmt.Errorf("a Vault tokenFile is required")

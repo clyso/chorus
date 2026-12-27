@@ -24,26 +24,36 @@ import (
 	"github.com/rs/zerolog"
 
 	xctx "github.com/clyso/chorus/pkg/ctx"
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
 )
 
-// ReplicationMiddleware drops tasks of deleted replications and puts the options and the mode of the task's replication into ctx.
-// It also drops events of replications in restore mode.
-// A task that fails its last attempt is dropped instead of archived and counted with countDropped.
-// It recognizes replication tasks by queue, not by task type:
-// diff fix reuses replication task types with IDs that are not replication policies.
+// Replication is the policy snapshot for one running task. The payload
+// carries the ID and generation. The Worker reads the settings at dispatch.
+type Replication struct {
+	Encryption *entity.ReplicationEncryption
+	ID         entity.UniversalReplicationID
+	Generation int64
+	Mode       entity.ReplicationMode
+}
+
+type ReplicationHandler func(context.Context, *asynq.Task, Replication) error
+
+// ReplicationMiddleware skips stale tasks and counts failed last attempts.
+// Only replication queues carry policy generations.
+// Events are dropped while the replication is in restore mode.
 func ReplicationMiddleware(
 	generationAndStatus func(ctx context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error),
 	countDropped func(ctx context.Context, id entity.UniversalReplicationID, queue Queue) error,
 	maxRetry *int,
-) asynq.MiddlewareFunc {
-	return func(next asynq.Handler) asynq.Handler {
-		return asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
+) func(ReplicationHandler) asynq.HandlerFunc {
+	return func(next ReplicationHandler) asynq.HandlerFunc {
+		return func(ctx context.Context, t *asynq.Task) error {
 			queueName, _ := asynq.GetQueueName(ctx)
 			queue, ok := replicationQueuePrefix(queueName)
 			if !ok {
-				return next.ProcessTask(ctx, t)
+				return next(ctx, t, Replication{})
 			}
 			var task replicationID
 			if err := json.Unmarshal(t.Payload(), &task); err != nil {
@@ -61,13 +71,13 @@ func ReplicationMiddleware(
 				zerolog.Ctx(ctx).Warn().Err(countErr).Msg("unable to count dropped task")
 			}
 			return fmt.Errorf("%w: %w", err, asynq.RevokeTask)
-		})
+		}
 	}
 }
 
 func processReplicationTask(ctx context.Context, t *asynq.Task, task replicationID, queue Queue,
 	generationAndStatus func(ctx context.Context, id entity.UniversalReplicationID) (int64, entity.ReplicationStatus, error),
-	next asynq.Handler,
+	next ReplicationHandler,
 ) error {
 	generation, status, err := generationAndStatus(ctx, task.ID)
 	if err != nil {
@@ -84,8 +94,60 @@ func processReplicationTask(ctx context.Context, t *asynq.Task, task replication
 		zerolog.Ctx(ctx).Debug().Msg("drop event: replication is in restore mode")
 		return nil
 	}
+	if status.CreatedAt.IsZero() {
+		return fmt.Errorf("missing replication status: %w", dom.ErrPolicy)
+	}
 	ctx = xctx.SetReplicationMode(withFeatures(ctx, status), status.Mode)
-	return next.ProcessTask(ctx, t)
+	if status.Encryption != nil {
+		err := status.Encryption.ValidateOptions(status.Mode, features.Versioning(ctx), features.Lifecycle(ctx), features.Policy(ctx))
+		if err != nil {
+			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
+		}
+		if run, err := encryptedTaskInScope(ctx, t, status.Encryption.Decrypting(status.Mode)); err != nil || !run {
+			return err
+		}
+	}
+	return next(ctx, t, Replication{
+		Mode:       status.Mode,
+		ID:         task.ID,
+		Generation: generation,
+		Encryption: status.Encryption,
+	})
+}
+
+// A transformed PUT creates a new destination version. A version ID from
+// the source must never select a version for deletion, tagging or ACL changes.
+func encryptedTaskInScope(ctx context.Context, t *asynq.Task, decrypt bool) (bool, error) {
+	switch t.Type() {
+	case TypeBucketDelete:
+		return !decrypt, nil
+	case TypeMigrateVersionedObject, TypeMigrateObjectListVersions:
+		return false, fmt.Errorf("encrypted replication requires versioning=false: %w", asynq.SkipRetry)
+	case TypeBucketSyncTags, TypeObjectSyncTags:
+		if !features.Tagging(ctx) {
+			return false, nil
+		}
+	case TypeBucketSyncACL, TypeObjectSyncACL:
+		if !features.ACL(ctx) {
+			return false, nil
+		}
+	}
+	switch t.Type() {
+	case TypeObjectSync, TypeObjectSyncTags, TypeObjectSyncACL:
+		var event ObjectSyncPayload
+		if err := json.Unmarshal(t.Payload(), &event); err != nil {
+			return false, fmt.Errorf("unable to read object event: %w: %w", err, asynq.SkipRetry)
+		}
+		// Once the encrypted object is gone, its original name may be lost.
+		// Decryption preserves the destination for both name modes.
+		if decrypt && event.Deleted {
+			return false, nil
+		}
+		if event.Object.Version != "" {
+			return false, fmt.Errorf("encrypted replication cannot apply an event to a specific object version: %w", asynq.SkipRetry)
+		}
+	}
+	return true, nil
 }
 
 // isLastAttempt tells whether asynq would archive the task after it returned err.

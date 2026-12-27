@@ -33,6 +33,8 @@ import (
 	"github.com/clyso/chorus/pkg/tasks"
 )
 
+type CheckEncryptedBackup func(context.Context, entity.UniversalReplicationID, *entity.ReplicationEncryption) error
+
 func NewManager(
 	credsSvc objstore.CredsService,
 	clients objstore.Clients,
@@ -44,6 +46,7 @@ func NewManager(
 	userLocker *store.UserLocker,
 	initHistorySize int,
 	backupPrefix string,
+	checkEncryptedBackup CheckEncryptedBackup,
 ) *Manager {
 	return &Manager{
 		credsSvc:                credsSvc,
@@ -56,10 +59,12 @@ func NewManager(
 		userLocker:              userLocker,
 		initHistorySize:         initHistorySize,
 		backupPrefix:            backupPrefix,
+		checkEncryptedBackup:    checkEncryptedBackup,
 	}
 }
 
 type Manager struct {
+	checkEncryptedBackup    CheckEncryptedBackup
 	credsSvc                objstore.CredsService
 	clients                 objstore.Clients
 	queueSvc                tasks.QueueService

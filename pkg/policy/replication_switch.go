@@ -99,6 +99,9 @@ func (r *policySvc) validateDowntimeSwitchCreation(ctx context.Context, requeste
 	if policyInfo.AgentURL != "" {
 		return fmt.Errorf("%w: cannot create downtime switch: given replication is agent based", dom.ErrInvalidArg)
 	}
+	if policyInfo.Encryption != nil {
+		return fmt.Errorf("%w: cannot switch a replication that encrypts or decrypts objects", dom.ErrInvalidArg)
+	}
 	if policyInfo.Schedule != nil {
 		return fmt.Errorf("%w: cannot create downtime switch: replication has a schedule, remove it first", dom.ErrInvalidArg)
 	}
@@ -235,6 +238,9 @@ func (r *policySvc) validateZeroDowntimeSwitchCreation(ctx context.Context, requ
 	}
 	if policyInfo.AgentURL != "" {
 		return fmt.Errorf("%w: cannot create zero downtime switch: given replication is agent based", dom.ErrInvalidArg)
+	}
+	if policyInfo.Encryption != nil {
+		return fmt.Errorf("%w: cannot switch a replication that encrypts or decrypts objects", dom.ErrInvalidArg)
 	}
 	if policyInfo.Schedule != nil {
 		return fmt.Errorf("%w: cannot create zero-downtime switch: replication has a schedule, remove it first", dom.ErrInvalidArg)

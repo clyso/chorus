@@ -64,13 +64,14 @@ type PolicyClient interface {
 	PauseReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Resumes given replication
 	ResumeReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// Copies a backup back to its source: buckets, all object versions and saved
-	// bucket settings. The replication changes to MODE_RESTORE and stays in it
-	// until EndRestore is called. Until then, changes of the source are not backed
-	// up and the schedule has no effect.
-	// - Source objects are overwritten if they differ from the backup, and kept if
-	// the backup does not have them. If the version history of an object differs,
-	// all its source versions are replaced.
+	// Copies buckets, backed-up objects and saved bucket settings back to the
+	// source. An encrypted backup uses its configured key to recover the current
+	// objects and their original names. The replication stays in MODE_RESTORE
+	// until EndRestore is called. Until then, changes of the source are not
+	// backed up and the schedule has no effect.
+	// - Objects that differ from the backup are overwritten. Objects missing
+	// from the backup stay on the source. When restoring version history,
+	// Chorus replaces all source versions of an object if the histories differ.
 	// - Version IDs and owners are restored only on Ceph RGW with a system user.
 	// - To run a restore with failures again, call RestartReplication.
 	// Errors:
@@ -92,7 +93,10 @@ type PolicyClient interface {
 	//   MODE_RESTORE, repeat the call with force.
 	EndRestore(ctx context.Context, in *EndRestoreRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Restarts initial replication of given replication: copies source objects
-	// that are missing on the destination or differ in ETag or size. Use it when
+	// that are missing on the destination or differ in ETag or size. Encrypted
+	// migrations recopy all current objects. Encrypted backups and restores
+	// verify stored data and skip unchanged objects.
+	// Wait for pending copies to finish before restarting. Use it when
 	// destination objects are missing or different, e.g. after fixing the cause
 	// of init_obj_failed or init_list_failed. Does not delete destination
 	// objects deleted from the source. In MODE_RESTORE the restore runs again. A
@@ -106,14 +110,13 @@ type PolicyClient interface {
 	RestartReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Deletes given replication
 	DeleteReplication(ctx context.Context, in *ReplicationID, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// Replaces all options of an existing replication, also those not set in
-	// opts. To change only some options, read the current ones with
-	// GetReplication and send them with your changes.
+	// Replaces all editable options, including those omitted from opts.
 	// Errors:
 	//   - NOT_FOUND: the replication does not exist.
 	//   - INVALID_ARGUMENT: the replication is archived, the schedule is not a
 	//   valid cron expression, or a schedule is set for a replication with a
-	//   switch.
+	//   switch. The options must also be compatible with the replication's
+	//   encryption settings.
 	UpdateReplicationOptions(ctx context.Context, in *UpdateReplicationOptionsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Switches source<->destination replication targets without downtime.
 	// Zero-downtime switch will take effect immediately on chorus proxy:
@@ -129,7 +132,7 @@ type PolicyClient interface {
 	//   - replication must exist
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
-	//   - replication must not have a schedule (see ReplicationOpts)
+	//   - replication must have no schedule or encryption mode
 	//   - replication must be in MODE_MIGRATION
 	//   - no existing switch must exist for given replication. Zero downtime
 	//   switch cannot be updated. Use DeleteBucketSwitch in this case.
@@ -149,7 +152,7 @@ type PolicyClient interface {
 	//   - replication must exist
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
-	//   - replication must not have a schedule (see ReplicationOpts)
+	//   - replication must have no schedule or encryption mode
 	//   - replication must be in MODE_MIGRATION
 	//   - switch is not started. Use DeleteBucketSwitch in this case.
 	SwitchWithDowntime(ctx context.Context, in *SwitchDowntimeRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -441,13 +444,14 @@ type PolicyServer interface {
 	PauseReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
 	// Resumes given replication
 	ResumeReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
-	// Copies a backup back to its source: buckets, all object versions and saved
-	// bucket settings. The replication changes to MODE_RESTORE and stays in it
-	// until EndRestore is called. Until then, changes of the source are not backed
-	// up and the schedule has no effect.
-	// - Source objects are overwritten if they differ from the backup, and kept if
-	// the backup does not have them. If the version history of an object differs,
-	// all its source versions are replaced.
+	// Copies buckets, backed-up objects and saved bucket settings back to the
+	// source. An encrypted backup uses its configured key to recover the current
+	// objects and their original names. The replication stays in MODE_RESTORE
+	// until EndRestore is called. Until then, changes of the source are not
+	// backed up and the schedule has no effect.
+	// - Objects that differ from the backup are overwritten. Objects missing
+	// from the backup stay on the source. When restoring version history,
+	// Chorus replaces all source versions of an object if the histories differ.
 	// - Version IDs and owners are restored only on Ceph RGW with a system user.
 	// - To run a restore with failures again, call RestartReplication.
 	// Errors:
@@ -469,7 +473,10 @@ type PolicyServer interface {
 	//   MODE_RESTORE, repeat the call with force.
 	EndRestore(context.Context, *EndRestoreRequest) (*emptypb.Empty, error)
 	// Restarts initial replication of given replication: copies source objects
-	// that are missing on the destination or differ in ETag or size. Use it when
+	// that are missing on the destination or differ in ETag or size. Encrypted
+	// migrations recopy all current objects. Encrypted backups and restores
+	// verify stored data and skip unchanged objects.
+	// Wait for pending copies to finish before restarting. Use it when
 	// destination objects are missing or different, e.g. after fixing the cause
 	// of init_obj_failed or init_list_failed. Does not delete destination
 	// objects deleted from the source. In MODE_RESTORE the restore runs again. A
@@ -483,14 +490,13 @@ type PolicyServer interface {
 	RestartReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
 	// Deletes given replication
 	DeleteReplication(context.Context, *ReplicationID) (*emptypb.Empty, error)
-	// Replaces all options of an existing replication, also those not set in
-	// opts. To change only some options, read the current ones with
-	// GetReplication and send them with your changes.
+	// Replaces all editable options, including those omitted from opts.
 	// Errors:
 	//   - NOT_FOUND: the replication does not exist.
 	//   - INVALID_ARGUMENT: the replication is archived, the schedule is not a
 	//   valid cron expression, or a schedule is set for a replication with a
-	//   switch.
+	//   switch. The options must also be compatible with the replication's
+	//   encryption settings.
 	UpdateReplicationOptions(context.Context, *UpdateReplicationOptionsRequest) (*emptypb.Empty, error)
 	// Switches source<->destination replication targets without downtime.
 	// Zero-downtime switch will take effect immediately on chorus proxy:
@@ -506,7 +512,7 @@ type PolicyServer interface {
 	//   - replication must exist
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
-	//   - replication must not have a schedule (see ReplicationOpts)
+	//   - replication must have no schedule or encryption mode
 	//   - replication must be in MODE_MIGRATION
 	//   - no existing switch must exist for given replication. Zero downtime
 	//   switch cannot be updated. Use DeleteBucketSwitch in this case.
@@ -526,7 +532,7 @@ type PolicyServer interface {
 	//   - replication must exist
 	//   - replication must be proxy-based (agent replication is not supported)
 	//   - for bucket-level replication, from/to bucket names must be the same
-	//   - replication must not have a schedule (see ReplicationOpts)
+	//   - replication must have no schedule or encryption mode
 	//   - replication must be in MODE_MIGRATION
 	//   - switch is not started. Use DeleteBucketSwitch in this case.
 	SwitchWithDowntime(context.Context, *SwitchDowntimeRequest) (*emptypb.Empty, error)

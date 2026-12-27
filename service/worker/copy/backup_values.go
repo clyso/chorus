@@ -20,23 +20,21 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/s3"
 )
 
 const (
-	userMetaPrefix = "x-amz-meta-"
 	// sourceMetaHeader holds the values that S3 cannot keep, as base64url of the JSON of backupDocument.
-	sourceMetaHeader = userMetaPrefix + "chorus-source"
+	sourceMetaHeader = s3.MetadataPrefix + "chorus-source"
 	// sidecarMetaHeader marks an object with a sidecar. Its value is "<source ETag>;<source mtime>": a sidecar
 	// with other values belongs to a copy that did not finish.
-	sidecarMetaHeader    = userMetaPrefix + "chorus-sidecar"
+	sidecarMetaHeader    = s3.MetadataPrefix + "chorus-sidecar"
 	sidecarMarkSeparator = ";"
 
 	backupFormatVersion = 1
@@ -45,19 +43,9 @@ const (
 
 	// S3 allows 2 KB for names and values. Some storages also count other headers, so leave room for them.
 	defaultMetadataLimit = 1536
-	// RGW limits all headers of a request to 16 KB, and signing sends the header names twice.
-	cephMetadataLimit = 8 << 10
 
 	nullVersionID = "null"
 )
-
-var grantHeaderNames = map[types.Permission]string{
-	types.PermissionFullControl: "x-amz-grant-full-control",
-	types.PermissionRead:        "x-amz-grant-read",
-	types.PermissionWrite:       "x-amz-grant-write",
-	types.PermissionReadAcp:     "x-amz-grant-read-acp",
-	types.PermissionWriteAcp:    "x-amz-grant-write-acp",
-}
 
 var errSidecarMismatch = errors.New("sidecar belongs to another copy of the object")
 
@@ -75,20 +63,11 @@ type sourceValues struct {
 	MTime time.Time `json:"mtime"`
 	ETag  string    `json:"etag"`
 	// Owner and Grants are empty if ACLOnObject is set, or if the source ACL is unknown.
-	Owner  string        `json:"owner,omitempty"`
-	Grants []backupGrant `json:"acl,omitempty"`
+	dom.ObjectACL
 	// ACLOnObject means that the backup object itself has the owner and ACL of the source.
 	ACLOnObject bool `json:"acl_on_object,omitempty"`
 	// Tags are empty if the backup object itself has the tags of the source.
 	Tags map[string]string `json:"tags,omitempty"`
-}
-
-// backupGrant has one of User, Group and Email.
-type backupGrant struct {
-	User       string `json:"u,omitempty"`
-	Group      string `json:"g,omitempty"`
-	Email      string `json:"m,omitempty"`
-	Permission string `json:"p"`
 }
 
 // backupDocument is the JSON of the metadata header and of the sidecar. Only the sidecar has user metadata.
@@ -99,68 +78,11 @@ type backupDocument struct {
 }
 
 func (v *sourceValues) setACL(acl *types.AccessControlPolicy) {
-	if acl == nil {
-		return
-	}
-	if acl.Owner != nil {
-		v.Owner = aws.ToString(acl.Owner.ID)
-	}
-	v.Grants = make([]backupGrant, 0, len(acl.Grants))
-	for _, grant := range acl.Grants {
-		if grant.Grantee == nil {
-			continue
-		}
-		v.Grants = append(v.Grants, backupGrant{
-			User:       aws.ToString(grant.Grantee.ID),
-			Group:      aws.ToString(grant.Grantee.URI),
-			Email:      aws.ToString(grant.Grantee.EmailAddress),
-			Permission: string(grant.Permission),
-		})
-	}
+	v.ObjectACL = s3.ObjectACL(acl)
 }
 
 func (v *sourceValues) acl() *types.AccessControlPolicy {
-	res := &types.AccessControlPolicy{Grants: make([]types.Grant, 0, len(v.Grants))}
-	if v.Owner != "" {
-		res.Owner = &types.Owner{ID: aws.String(v.Owner)}
-	}
-	for _, grant := range v.Grants {
-		grantee := &types.Grantee{Type: types.TypeCanonicalUser, ID: aws.String(grant.User)}
-		switch {
-		case grant.Group != "":
-			grantee = &types.Grantee{Type: types.TypeGroup, URI: aws.String(grant.Group)}
-		case grant.Email != "":
-			grantee = &types.Grantee{Type: types.TypeAmazonCustomerByEmail, EmailAddress: aws.String(grant.Email)}
-		}
-		res.Grants = append(res.Grants, types.Grant{Grantee: grantee, Permission: types.Permission(grant.Permission)})
-	}
-	return res
-}
-
-// grantHeaders returns the ACL as headers of a write request, or false if they cannot express it.
-func grantHeaders(acl *types.AccessControlPolicy) (map[string]string, bool) {
-	if acl == nil || acl.Owner == nil || aws.ToString(acl.Owner.ID) == "" || len(acl.Grants) == 0 {
-		return nil, false
-	}
-	res := map[string]string{}
-	for _, grant := range acl.Grants {
-		header, ok := grantHeaderNames[grant.Permission]
-		if !ok || grant.Grantee == nil {
-			return nil, false
-		}
-		kind, value := "id", aws.ToString(grant.Grantee.ID)
-		if value == "" {
-			kind, value = "uri", aws.ToString(grant.Grantee.URI)
-		}
-		if value == "" || strings.ContainsAny(value, `",`) {
-			return nil, false
-		}
-		if res[header] != "" {
-			res[header] += ","
-		}
-		res[header] += kind + `="` + value + `"`
-	}
-	return res, true
+	return s3.AccessControlPolicy(v.ObjectACL)
 }
 
 func (v *sourceValues) hasACL() bool {
@@ -168,18 +90,11 @@ func (v *sourceValues) hasACL() bool {
 }
 
 func (v *sourceValues) sameACL(other sourceValues) bool {
-	return v.Owner == other.Owner && hasGrants(v.Grants, other.Grants) && hasGrants(other.Grants, v.Grants)
-}
-
-func hasGrants(all, some []backupGrant) bool {
-	return !slices.ContainsFunc(some, func(grant backupGrant) bool { return !slices.Contains(all, grant) })
+	return v.ObjectACL.Equal(other.ObjectACL)
 }
 
 func isSameACL(a, b *types.AccessControlPolicy) bool {
-	var aValues, bValues sourceValues
-	aValues.setACL(a)
-	bValues.setACL(b)
-	return aValues.sameACL(bValues)
+	return s3.ObjectACL(a).Equal(s3.ObjectACL(b))
 }
 
 // encode returns the metadata of the backup object. If the values do not fit into the limit, it also returns the sidecar content.
@@ -196,7 +111,7 @@ func (v *backupValues) encode(limit int) (metadata map[string]string, sidecar []
 	inline := maps.Clone(metadata)
 	inline[sourceMetaHeader] = base64.RawURLEncoding.EncodeToString(data)
 	maps.Copy(inline, v.UserMetadata)
-	if metadataSize(inline) <= limit {
+	if s3.MetadataSize(inline) <= limit {
 		return inline, nil, nil
 	}
 
@@ -214,7 +129,7 @@ func decodeBackup(metadata map[string]string) (res *backupValues, err error) {
 	res = &backupValues{UserMetadata: userMetadata(metadata)}
 	var source, sidecar string
 	for name, value := range metadata {
-		switch metaHeader(name) {
+		switch s3.MetadataHeader(name) {
 		case CChorusSourceVersionIDMetaHeader:
 			res.VersionID = value
 		case sidecarMetaHeader:
@@ -284,33 +199,16 @@ func sidecarName(prefix, object, versionID string) (string, bool) {
 
 func metadataLimit(provider s3.Provider) int {
 	if provider == s3.ProviderCeph {
-		return cephMetadataLimit
+		return s3.RGWMetadataLimit
 	}
 	return defaultMetadataLimit
-}
-
-func metadataSize(metadata map[string]string) int {
-	size := 0
-	for name, value := range metadata {
-		size += len(metaHeader(name)) + len(value)
-	}
-	return size
-}
-
-// metaHeader returns the header of a metadata name, which can come without the prefix.
-func metaHeader(name string) string {
-	name = strings.ToLower(name)
-	if strings.HasPrefix(name, userMetaPrefix) {
-		return name
-	}
-	return userMetaPrefix + name
 }
 
 // userMetadata drops the values of Chorus, which a source object also has if Chorus migrated it before.
 func userMetadata(metadata map[string]string) map[string]string {
 	res := make(map[string]string, len(metadata))
 	for name, value := range metadata {
-		switch metaHeader(name) {
+		switch s3.MetadataHeader(name) {
 		case CChorusSourceVersionIDMetaHeader, sidecarMetaHeader, sourceMetaHeader:
 		default:
 			res[name] = value
@@ -323,7 +221,7 @@ func sameMetadata(a, b map[string]string) bool {
 	normalize := func(metadata map[string]string) map[string]string {
 		res := make(map[string]string, len(metadata))
 		for name, value := range metadata {
-			res[metaHeader(name)] = strings.TrimSpace(value)
+			res[s3.MetadataHeader(name)] = strings.TrimSpace(value)
 		}
 		return res
 	}

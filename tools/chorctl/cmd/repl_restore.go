@@ -42,6 +42,9 @@ var restoreCmd = &cobra.Command{
 The policy must be a backup. Missing source buckets are created, different
 objects are overwritten, and objects that the backup does not have stay on the
 source. Bucket settings saved in the backup are restored after the objects.
+An encrypted backup uses the key or passphrase configured by "repl add".
+Keep the original bucket arguments. Worker detects each object's format,
+cipher and original name.
 
 The policy stays in restore mode, where changes of the source are not backed up,
 until "chorctl repl end-restore" is called.

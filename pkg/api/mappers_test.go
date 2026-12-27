@@ -89,6 +89,11 @@ func Test_replicationOptsMapping(t *testing.T) {
 			in:   &pb.ReplicationOpts{Tagging: new(true)},
 			want: entity.ReplicationOptions{Tagging: new(true)},
 		},
+		{
+			name: "schedule",
+			in:   &pb.ReplicationOpts{Schedule: new(apiSchedule)},
+			want: entity.ReplicationOptions{Schedule: new(apiSchedule)},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -105,6 +110,85 @@ func Test_replicationOptsMapping(t *testing.T) {
 			r.True(proto.Equal(want, res.Opts), "get returns options set on create: want %v, got %v", want, res.Opts)
 		})
 	}
+}
+
+func TestReplicationEncryptionStatus(t *testing.T) {
+	r := require.New(t)
+	id := entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy("owner", "source", "target"))
+	value := &entity.ReplicationStatus{Tagging: new(false)}
+	status := func() *pb.Replication {
+		return replicationToPb(id, entity.ReplicationStatusExtended{ReplicationStatus: value})
+	}
+	plain := status()
+	r.Nil(plain.EncryptionMode)
+	r.Nil(plain.KeyKind)
+	r.Nil(plain.Format)
+	r.Nil(plain.Cipher)
+	r.Nil(plain.Names)
+
+	value.Encryption = &entity.ReplicationEncryption{
+		Format: entity.FormatChorusV1,
+		Cipher: entity.DefaultCipher,
+	}
+	write := status()
+	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT, write.GetEncryptionMode())
+	r.Equal(pb.KeyKind_KEY_KIND_RAW.Enum(), write.KeyKind)
+	r.Equal("chorus-v1", write.GetFormat())
+	r.Equal("aes-256-gcm-hkdf", write.GetCipher())
+	r.Equal("visible", write.GetNames())
+
+	seed := &entity.ReplicationEncryption{
+		Format:         entity.FormatChorusV1,
+		Cipher:         entity.DefaultCipher,
+		ObfuscateNames: true,
+		WrappedNameKey: "wrapped name key",
+		DeriveKey:      true,
+		SeedSalt:       "archive salt",
+		Salt:           "credential salt",
+		Sealed:         "sealed credential",
+		KeyReference:   apiReference,
+	}
+	value.Encryption = seed
+	hidden := status()
+	r.True(proto.Equal(plain.Opts, hidden.Opts), "mutable options must stay separate")
+	r.Equal(pb.KeyKind_KEY_KIND_SEED, hidden.GetKeyKind())
+	r.Equal("obfuscated", hidden.GetNames())
+	for _, private := range []string{
+		seed.KeyReference,
+		seed.SeedSalt,
+		seed.Salt,
+		seed.Sealed,
+		seed.WrappedNameKey,
+	} {
+		r.NotContains(hidden.String(), private)
+	}
+
+	value.Mode = entity.ModeRestore
+	restored := status()
+	r.Equal(pb.ReplicationMode_MODE_RESTORE, restored.Mode)
+	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT, restored.GetEncryptionMode())
+	r.Equal("auto", restored.GetFormat())
+	r.Equal("auto", restored.GetNames())
+	r.Nil(restored.Cipher)
+	value.Mode = entity.ModeBackup
+	r.Equal(hidden.GetCipher(), status().GetCipher(), "end-restore keeps the writer")
+	value.Mode = entity.ModeMigration
+
+	value.Encryption = &entity.ReplicationEncryption{
+		Decrypt:      true,
+		Format:       entity.FormatAuto,
+		KeyReference: apiReference,
+		Transit:      true,
+		TransitMount: "https://vault.example.org/transit",
+	}
+	reader := status()
+	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT, reader.GetEncryptionMode())
+	r.Equal(pb.KeyKind_KEY_KIND_TRANSIT, reader.GetKeyKind())
+	r.Equal("auto", reader.GetFormat())
+	r.Equal("auto", reader.GetNames())
+	r.Nil(reader.Cipher)
+	r.NotContains(reader.String(), value.Encryption.KeyReference)
+	r.NotContains(reader.String(), value.Encryption.TransitMount)
 }
 
 func TestStorageListingWithoutProviderAccess(t *testing.T) {

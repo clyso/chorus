@@ -35,8 +35,12 @@ type uploadCleanup struct {
 	id     entity.UniversalReplicationID
 }
 
-// prepareUploadCleanup returns nil if the copies of the replication cannot have left uploads.
+// prepareUploadCleanup decides whether deletion should sweep the destination for uploads.
 func prepareUploadCleanup(id entity.UniversalReplicationID, status entity.ReplicationStatusExtended) *uploadCleanup {
+	if status.Encryption != nil {
+		// Each attempt starts a fresh upload and aborts only its own upload ID.
+		return nil
+	}
 	if status.IsArchived {
 		// archived by a switch: clients write to the destination
 		return nil

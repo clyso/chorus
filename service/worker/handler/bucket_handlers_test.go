@@ -32,6 +32,7 @@ import (
 	"github.com/clyso/chorus/pkg/s3"
 	"github.com/clyso/chorus/pkg/s3client"
 	"github.com/clyso/chorus/pkg/tasks"
+	"github.com/clyso/chorus/service/worker/copy"
 )
 
 const (
@@ -134,7 +135,7 @@ func TestCreateBucketFallsBackToStorageRegion(t *testing.T) {
 	})
 
 	handler := &svc{credsSvc: service}
-	r.NoError(handler.createBucketIfNotExists(ctx, client, input))
+	r.NoError(handler.createBucketIfNotExists(ctx, client, input, copy.Options{}))
 	r.Len(locations, 2)
 	r.EqualValues(createBucketSourceRegion, <-locations)
 	r.EqualValues(createBucketDefaultRegion, <-locations)
