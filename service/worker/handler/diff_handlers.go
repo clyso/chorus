@@ -311,6 +311,7 @@ type DiffSvc struct {
 	settingsStore     *store.DiffSettingsStore
 	listStateStore    *store.DiffListStateStore
 	setStore          *store.DiffSetStore
+	matchSetStore     *store.DiffMatchSetStore
 	fixCopySetStore   *store.DiffFixCopySetStore
 	fixRemoveSetStore *store.DiffFixRemoveSetStore
 	fixVersionsStore  *store.DiffFixVersionInfoStore
@@ -328,6 +329,7 @@ func NewDiffSvc(redisClient redis.Cmdable, clients objstore.Clients, queueSvc ta
 		settingsStore:     store.NewDiffSettingsStore(redisClient),
 		listStateStore:    store.NewDiffListStateStore(redisClient),
 		setStore:          store.NewDiffSetStore(redisClient),
+		matchSetStore:     store.NewDiffMatchSetStore(redisClient),
 		fixCopySetStore:   store.NewDiffFixCopySetStore(redisClient),
 		fixRemoveSetStore: store.NewDiffFixRemoveSetStore(redisClient),
 		fixVersionsStore:  store.NewDiffFixVersionInfoStore(redisClient),
@@ -510,6 +512,7 @@ func (r *DiffSvc) DeleteDiff(ctx context.Context, id entity.DiffID) error {
 	}
 
 	exec := r.idStore.GroupExecutor()
+	_ = r.matchSetStore.WithExecutor(exec).DropOp(ctx, id)
 	_ = r.idStore.WithExecutor(exec).RemoveOp(ctx, struct{}{}, id)
 	_ = r.settingsStore.WithExecutor(exec).DropOp(ctx, id)
 	_ = r.setStore.WithExecutor(exec).DropIDsOp(ctx, tokens...)

@@ -102,7 +102,10 @@ func (s *diffStoreSuite) TestDiffSetRemovesMatchingRecords() {
 		}
 	}
 
-	keys, err := s.client.Keys(ctx, "*").Result()
+	tokens, err := DiffIDToTokensConverter(diffID)
+	r.NoError(err)
+	selector := store.MakeWildcardSelector(tokens...)
+	keys, err := s.client.Keys(ctx, selector).Result()
 	r.NoError(err)
 	r.Len(keys, int(keyCount))
 
@@ -110,10 +113,24 @@ func (s *diffStoreSuite) TestDiffSetRemovesMatchingRecords() {
 	for idx, key := range ids {
 		err := store.Add(ctx, key, entity.NewDiffSetEntry(lastLocation, false), uint8(locationCount))
 		r.NoError(err)
-		keys, err := s.client.Keys(ctx, "*").Result()
+		keys, err := s.client.Keys(ctx, selector).Result()
 		r.NoError(err)
 		r.Len(keys, int(keyCount)-idx-1)
 	}
+
+	t.Log("replaying one location after all locations matched")
+	retry := NewDiffSetStore(s.client)
+	r.NoError(retry.Add(ctx, ids[0], entity.NewDiffSetEntry(locations[0], false), uint8(locationCount)))
+	members, err := retry.Get(ctx, ids[0])
+	r.NoError(err)
+	r.Empty(members)
+
+	keys, err = s.client.Keys(ctx, "*").Result()
+	r.NoError(err)
+	r.Equal([]string{"cc:matched:" + url.QueryEscape(tokens[0])}, keys)
+	matches, err := NewDiffMatchSetStore(s.client).Len(ctx, diffID)
+	r.NoError(err)
+	r.Equal(uint64(keyCount), matches)
 }
 
 func (s *diffStoreSuite) TestDiffSetPreservesObjectNamesAndETags() {
@@ -125,18 +142,25 @@ func (s *diffStoreSuite) TestDiffSetPreservesObjectNamesAndETags() {
 	target := entity.NewDiffLocation(diffSecondaryStorage, diffDestinationBucket)
 	diffID := entity.NewDiffID(source, target)
 	sets := NewDiffSetStore(s.client)
+	locationCount := uint8(len(diffID.Locations))
 
+	t.Log("matching one version before comparing neighboring versions and names")
+	matched := entity.NewVersionedEtagDiffSetID(diffID, "sample:1", 1, 3, diffObjectETag)
+	r.NoError(sets.Add(ctx, matched, entity.NewVersionedDiffSetEntry(source, "source-match"), locationCount))
+	r.NoError(sets.Add(ctx, matched, entity.NewVersionedDiffSetEntry(target, "target-match"), locationCount))
+
+	t.Log("saving differences found only on the source")
 	ids := []entity.DiffSetID{
 		entity.NewVersionedEtagDiffSetID(diffID, "sample:1", 2, 3, diffObjectETag),
+		entity.NewVersionedEtagDiffSetID(diffID, "sample%3A1", 1, 3, diffObjectETag),
 		entity.NewVersionedEtagDiffSetID(diffID, "sample%3A1", 2, 3, diffObjectETag),
 		entity.NewVersionedEtagDiffSetID(diffID, "sample", 2, 3, diffObjectETag),
 		entity.NewVersionedNameDiffSetID(diffID, ":photos/λ::", 0),
 	}
 
-	t.Log("saving differences found only on the source")
 	entry := entity.NewVersionedDiffSetEntry(source, "source-version")
 	for _, id := range ids {
-		r.NoError(sets.Add(ctx, id, entry, uint8(len(diffID.Locations))))
+		r.NoError(sets.Add(ctx, id, entry, locationCount))
 	}
 
 	t.Log("looking up the members of each result returned by the report scan")

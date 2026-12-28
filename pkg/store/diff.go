@@ -26,6 +26,8 @@ import (
 	"github.com/clyso/chorus/pkg/entity"
 )
 
+const diffMatchSetPrefix = "cc:matched"
+
 func TokensToEmptyStructConverter(tokens []string) (struct{}, error) {
 	return struct{}{}, nil
 }
@@ -152,10 +154,17 @@ func (r *DiffListStateStore) WithExecutor(exec Executor[redis.Pipeliner]) *DiffL
 }
 
 var (
-	luaAddToDiffSet = redis.NewScript(`redis.call("SADD", KEYS[1], ARGV[1])
-local count = redis.call("SCARD", KEYS[1])
-if count == tonumber(ARGV[2]) then
-	redis.call("UNLINK", KEYS[1])
+	// A retry may find a full row if storing the match or unlinking the row failed.
+	luaAddToDiffSet = redis.NewScript(`local row, matches = KEYS[1], KEYS[2]
+local entry, locations, member = ARGV[1], tonumber(ARGV[2]), ARGV[3]
+local count = redis.call("SCARD", row)
+if count == 0 and redis.call("SISMEMBER", matches, member) == 1 then
+	return 0
+end
+local added = redis.call("SADD", row, entry)
+if count + added == locations then
+	redis.call("SADD", matches, member)
+	redis.call("UNLINK", row)
 end
 return 0`)
 )
@@ -234,9 +243,17 @@ func (r *DiffSetStore) WithExecutor(exec Executor[redis.Pipeliner]) *DiffSetStor
 }
 
 func (r *DiffSetStore) AddOp(ctx context.Context, id entity.DiffSetID, entry entity.DiffSetEntry, storageCount uint8) OperationStatus {
-	key, err := r.MakeKey(id)
+	tokens, err := r.tokenizeID(id)
 	if err != nil {
-		return NewRedisFailedOperationStatus(fmt.Errorf("unable to make key: %w", err))
+		return NewRedisFailedOperationStatus(fmt.Errorf("unable to tokenize diff set id: %w", err))
+	}
+	r.EscapeParts(tokens)
+
+	diffID := tokens[0]
+	member := r.JoinParts(tokens[1:]...)
+	keys := []string{
+		r.JoinParts(r.keyPrefix, diffID, member),
+		r.JoinParts(diffMatchSetPrefix, diffID),
 	}
 
 	serializedEntry, err := r.serializer.ConvertSingle(entry)
@@ -244,7 +261,7 @@ func (r *DiffSetStore) AddOp(ctx context.Context, id entity.DiffSetID, entry ent
 		return NewRedisFailedOperationStatus(fmt.Errorf("unable to serialize entry: %w", err))
 	}
 
-	cmd := luaAddToDiffSet.Eval(ctx, r.client, []string{key}, serializedEntry, storageCount)
+	cmd := luaAddToDiffSet.Eval(ctx, r.client, keys, serializedEntry, storageCount, member)
 
 	collectFunc := func() error {
 		if err := cmd.Err(); err != nil {
@@ -258,6 +275,23 @@ func (r *DiffSetStore) AddOp(ctx context.Context, id entity.DiffSetID, entry ent
 
 func (r *DiffSetStore) Add(ctx context.Context, id entity.DiffSetID, entry entity.DiffSetEntry, storageCount uint8) error {
 	return r.AddOp(ctx, id, entry, storageCount).Get()
+}
+
+// DiffMatchSetStore keeps the escaped object, version index, size and ETag of each completed row per diff.
+type DiffMatchSetStore struct {
+	RedisIDKeySet[entity.DiffID, string]
+}
+
+func NewDiffMatchSetStore(client redis.Cmdable) *DiffMatchSetStore {
+	return &DiffMatchSetStore{
+		*NewRedisIDKeySet(client, diffMatchSetPrefix,
+			DiffIDToTokensConverter, TokensToDiffIDConverter,
+			StringValueConverter, StringValueConverter),
+	}
+}
+
+func (r *DiffMatchSetStore) WithExecutor(exec Executor[redis.Pipeliner]) *DiffMatchSetStore {
+	return NewDiffMatchSetStore(exec.Get())
 }
 
 func TokensToDiffFixIDConverter(tokens []string) (entity.DiffFixID, error) {

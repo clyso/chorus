@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -445,17 +446,20 @@ func NewRedisCommonStore(client redis.Cmdable, keyPrefix string) *RedisCommonSto
 	}
 }
 
+func (r *RedisCommonStore) EscapeParts(parts []string) {
+	// Escape ID fields so delimiters and SCAN wildcards in the data stay literal.
+	for i, part := range parts {
+		parts[i] = url.QueryEscape(part)
+	}
+}
+
 func (r *RedisCommonStore) JoinParts(keyParts ...string) string {
 	return strings.Join(keyParts, CKeyPartsDelimiter)
 }
 
 func (r *RedisCommonStore) MakeKey(keyParts ...string) string {
-	// Escape ID fields so delimiters and SCAN wildcards in the data stay literal.
-	parts := make([]string, len(keyParts)+1)
-	parts[0] = r.keyPrefix
-	for i, part := range keyParts {
-		parts[i+1] = url.QueryEscape(part)
-	}
+	parts := slices.Concat([]string{r.keyPrefix}, keyParts)
+	r.EscapeParts(parts[1:])
 	return r.JoinParts(parts...)
 }
 
