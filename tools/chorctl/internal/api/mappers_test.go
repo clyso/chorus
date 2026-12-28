@@ -73,26 +73,24 @@ func TestReplicationEncryptionOutput(t *testing.T) {
 			ToStorage:   "follower",
 		},
 		EncryptionMode: pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT.Enum(),
-		Format:         new("chorus-v1"),
 		Cipher:         new("aes-256-gcm-hkdf"),
 		KeyKind:        pb.KeyKind_KEY_KIND_RAW.Enum(),
 		Names:          new("visible"),
 	}
-	r.True(strings.HasSuffix(ReplRow(replication), "\tencryption=encrypt,format=chorus-v1,cipher=aes-256-gcm-hkdf,key-kind=raw,names=visible"))
+	r.True(strings.HasSuffix(ReplRow(replication), "\tencryption=encrypt,cipher=aes-256-gcm-hkdf,key-kind=raw,names=visible"))
 	replication.Opts = &pb.ReplicationOpts{Tagging: new(false)}
 	replication.KeyKind = pb.KeyKind_KEY_KIND_TRANSIT.Enum()
 	replication.Names = new("obfuscated")
 	var out bytes.Buffer
 	PrintReplStatus(&out, replication)
-	r.Contains(out.String(), "OPTIONS:\ttagging=false,encryption=encrypt,format=chorus-v1,cipher=aes-256-gcm-hkdf,key-kind=transit,names=obfuscated\n")
+	r.Contains(out.String(), "OPTIONS:\ttagging=false,encryption=encrypt,cipher=aes-256-gcm-hkdf,key-kind=transit,names=obfuscated\n")
 
 	replication.Opts = nil
 	replication.EncryptionMode = pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT.Enum()
-	replication.Format = new("auto")
 	replication.Cipher = nil
 	replication.KeyKind = pb.KeyKind_KEY_KIND_SEED.Enum()
 	replication.Names = new("auto")
-	r.True(strings.HasSuffix(ReplRow(replication), "\tencryption=decrypt,format=auto,key-kind=seed,names=auto"))
+	r.True(strings.HasSuffix(ReplRow(replication), "\tencryption=decrypt,key-kind=seed,names=auto"))
 }
 
 func TestReplRow_HasOptionsColumn(t *testing.T) {

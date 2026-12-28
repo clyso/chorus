@@ -248,9 +248,8 @@ enum EncryptionMode {
   ENCRYPTION_MODE_NONE = 0;
   // Encrypt current objects on the destination.
   ENCRYPTION_MODE_ENCRYPT = 1;
-  // Recover the original objects and names. Detect the format and cipher
-  // from each object. Deleting a source object leaves its restored copy
-  // in place.
+  // Recover the original objects and names. Detect the cipher from each
+  // object. Deleting a source object leaves its restored copy in place.
   ENCRYPTION_MODE_DECRYPT = 2;
 }
 
@@ -318,15 +317,13 @@ message ReplicationOpts {
   optional string key_material = 12;
   // How to interpret key_material. Defaults to KEY_KIND_RAW.
   optional KeyKind key_kind = 13;
-  // Encryption only. The encrypted object format defaults to chorus-v1.
-  optional string format = 14;
   // Encryption only. Defaults to aes-256-gcm-hkdf. Also accepts
   // aes-128-gcm-hkdf, aes-256-ctr-hmac-sha256, aes-128-ctr-hmac-sha256,
   // chacha20-poly1305 and xchacha20-poly1305.
-  optional string cipher = 15;
+  optional string cipher = 14;
   // Encryption only. Replace object names with opaque identifiers. Defaults
   // to false. In MODE_MIGRATION disable lifecycle and bucket policy copying.
-  optional bool obfuscate_names = 16;
+  optional bool obfuscate_names = 15;
 
   // TODO: implement for https://github.com/clyso/chorus/issues/141
   // message OriginToMeta {
@@ -501,13 +498,11 @@ message Replication {
   // during restore. Omitted for replications without encryption.
   optional EncryptionMode encryption_mode = 25;
   optional KeyKind key_kind = 26;
-  // Encrypted object format, or "auto" on decryption.
-  optional string format = 27;
   // Cipher used for encryption. Omitted on decryption.
-  optional string cipher = 28;
+  optional string cipher = 27;
   // Object names are "visible" or "obfuscated" on encryption and "auto"
   // on decryption.
-  optional string names = 29;
+  optional string names = 28;
 }
 
 // Request list of bucket available for replication for given user and from/to

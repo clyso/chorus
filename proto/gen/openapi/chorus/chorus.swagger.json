@@ -1403,7 +1403,7 @@
         "ENCRYPTION_MODE_DECRYPT"
       ],
       "default": "ENCRYPTION_MODE_NONE",
-      "description": " - ENCRYPTION_MODE_NONE: Unspecified. Omit the field instead of sending this value.\n - ENCRYPTION_MODE_ENCRYPT: Encrypt current objects on the destination.\n - ENCRYPTION_MODE_DECRYPT: Recover the original objects and names. Detect the format and cipher\nfrom each object. Deleting a source object leaves its restored copy\nin place."
+      "description": " - ENCRYPTION_MODE_NONE: Unspecified. Omit the field instead of sending this value.\n - ENCRYPTION_MODE_ENCRYPT: Encrypt current objects on the destination.\n - ENCRYPTION_MODE_DECRYPT: Recover the original objects and names. Detect the cipher from each\nobject. Deleting a source object leaves its restored copy in place."
     },
     "chorusEndRestoreRequest": {
       "type": "object",
@@ -1747,10 +1747,6 @@
         "keyKind": {
           "$ref": "#/definitions/chorusKeyKind"
         },
-        "format": {
-          "type": "string",
-          "description": "Encrypted object format, or \"auto\" on decryption."
-        },
         "cipher": {
           "type": "string",
           "description": "Cipher used for encryption. Omitted on decryption."
@@ -1840,10 +1836,6 @@
         "keyKind": {
           "$ref": "#/definitions/chorusKeyKind",
           "description": "How to interpret key_material. Defaults to KEY_KIND_RAW."
-        },
-        "format": {
-          "type": "string",
-          "description": "Encryption only. The encrypted object format defaults to chorus-v1."
         },
         "cipher": {
           "type": "string",

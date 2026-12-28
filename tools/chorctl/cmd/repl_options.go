@@ -36,7 +36,6 @@ const (
 	encryptWithSeedOption = "encrypt-with-seed"
 	decryptWithSeedOption = "decrypt-with-seed"
 	transitOption         = "transit"
-	formatOption          = "format"
 	cipherOption          = "cipher"
 	obfuscateNamesOption  = "obfuscate-names"
 )
@@ -113,7 +112,6 @@ func addEncryptionFlags(cmd *cobra.Command) {
 
 	f.Bool(transitOption, false, "use the referenced Vault Transit key to wrap or unwrap object keys")
 	f.Bool(obfuscateNamesOption, false, "hide object names when encrypting, detected automatically on decryption")
-	f.String(formatOption, entity.FormatChorusV1, "encrypted object format for writes, detected per object on decryption")
 
 	ciphers := []string{
 		string(entity.CipherAES256GCMHKDF),
@@ -139,7 +137,7 @@ func validateEncryptionFlags(cmd *cobra.Command, args []string) error {
 		}
 		switch name {
 		case encryptWithKeyOption, decryptWithKeyOption, encryptWithSeedOption, decryptWithSeedOption,
-			cipherOption, transitOption, formatOption, obfuscateNamesOption:
+			cipherOption, transitOption, obfuscateNamesOption:
 		default:
 			continue
 		}
@@ -179,7 +177,7 @@ func setReplicationEncryption(cmd *cobra.Command, req *pb.AddReplicationRequest)
 
 	encrypt := cmp.Or(changedString(encryptWithKeyOption), changedString(encryptWithSeedOption))
 	decrypt := cmp.Or(changedString(decryptWithKeyOption), changedString(decryptWithSeedOption))
-	writerOptions := flags.Changed(formatOption) || flags.Changed(cipherOption) || flags.Changed(obfuscateNamesOption)
+	writerOptions := flags.Changed(cipherOption) || flags.Changed(obfuscateNamesOption)
 	switch {
 	case encrypt != nil:
 		opts.EncryptionMode = pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT.Enum()
@@ -189,7 +187,7 @@ func setReplicationEncryption(cmd *cobra.Command, req *pb.AddReplicationRequest)
 			return fmt.Errorf("--backup cannot be combined with a decryption flag, use repl restore to decrypt a backup")
 		}
 		if writerOptions {
-			return fmt.Errorf("--format, --cipher and --obfuscate-names apply only to encryption")
+			return fmt.Errorf("--cipher and --obfuscate-names apply only to encryption")
 		}
 		opts.EncryptionMode = pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT.Enum()
 		opts.KeyMaterial = decrypt
@@ -224,16 +222,12 @@ func setReplicationEncryption(cmd *cobra.Command, req *pb.AddReplicationRequest)
 		opts.KeyKind = pb.KeyKind_KEY_KIND_RAW.Enum()
 	}
 
-	opts.Format = changedString(formatOption)
 	opts.Cipher = changedString(cipherOption)
 	if flags.Changed(obfuscateNamesOption) {
 		hide, _ := flags.GetBool(obfuscateNamesOption)
 		opts.ObfuscateNames = &hide
 	}
 
-	if opts.Format != nil && *opts.Format != entity.FormatChorusV1 {
-		return fmt.Errorf("--format must be %s", entity.FormatChorusV1)
-	}
 	if opts.Cipher != nil && *opts.Cipher == "" {
 		return fmt.Errorf("--cipher requires a cipher name")
 	}

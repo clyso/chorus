@@ -78,14 +78,12 @@ func replicationToPb(id entity.UniversalReplicationID, value entity.ReplicationS
 		res.KeyKind = pb.KeyKind_KEY_KIND_RAW.Enum()
 	}
 	if e.Decrypting(value.Mode) {
-		res.Format = new(entity.FormatAuto)
 		res.EncryptionMode = pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT.Enum()
 		res.Names = new("auto")
 		return res
 	}
 
 	res.EncryptionMode = pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT.Enum()
-	res.Format = &e.Format
 	res.Cipher = new(string(e.Cipher))
 	res.Names = new("visible")
 	if e.ObfuscateNames {
@@ -181,10 +179,6 @@ func pbToReplicationEncryption(req *pb.ReplicationOpts) (*entity.ReplicationEncr
 	settings := &entity.ReplicationEncryption{}
 	switch req.GetEncryptionMode() {
 	case pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT:
-		if req.Format != nil && *req.Format != entity.FormatChorusV1 {
-			return nil, fmt.Errorf("%w: unsupported encryption format", dom.ErrInvalidArg)
-		}
-
 		settings.Format = entity.FormatChorusV1
 		settings.Cipher = entity.DefaultCipher
 		if req.Cipher != nil {
@@ -195,8 +189,8 @@ func pbToReplicationEncryption(req *pb.ReplicationOpts) (*entity.ReplicationEncr
 		}
 		settings.ObfuscateNames = req.GetObfuscateNames()
 	case pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT:
-		if req.Format != nil || req.Cipher != nil || req.ObfuscateNames != nil {
-			return nil, fmt.Errorf("%w: decryption detects the format, cipher and object names automatically", dom.ErrInvalidArg)
+		if req.Cipher != nil || req.ObfuscateNames != nil {
+			return nil, fmt.Errorf("%w: decryption detects the cipher and object names automatically", dom.ErrInvalidArg)
 		}
 		settings.Decrypt = true
 		settings.Format = entity.FormatAuto

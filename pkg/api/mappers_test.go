@@ -122,7 +122,6 @@ func TestReplicationEncryptionStatus(t *testing.T) {
 	plain := status()
 	r.Nil(plain.EncryptionMode)
 	r.Nil(plain.KeyKind)
-	r.Nil(plain.Format)
 	r.Nil(plain.Cipher)
 	r.Nil(plain.Names)
 
@@ -133,7 +132,6 @@ func TestReplicationEncryptionStatus(t *testing.T) {
 	write := status()
 	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT, write.GetEncryptionMode())
 	r.Equal(pb.KeyKind_KEY_KIND_RAW.Enum(), write.KeyKind)
-	r.Equal("chorus-v1", write.GetFormat())
 	r.Equal("aes-256-gcm-hkdf", write.GetCipher())
 	r.Equal("visible", write.GetNames())
 
@@ -167,7 +165,6 @@ func TestReplicationEncryptionStatus(t *testing.T) {
 	restored := status()
 	r.Equal(pb.ReplicationMode_MODE_RESTORE, restored.Mode)
 	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT, restored.GetEncryptionMode())
-	r.Equal("auto", restored.GetFormat())
 	r.Equal("auto", restored.GetNames())
 	r.Nil(restored.Cipher)
 	value.Mode = entity.ModeBackup
@@ -184,7 +181,6 @@ func TestReplicationEncryptionStatus(t *testing.T) {
 	reader := status()
 	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT, reader.GetEncryptionMode())
 	r.Equal(pb.KeyKind_KEY_KIND_TRANSIT, reader.GetKeyKind())
-	r.Equal("auto", reader.GetFormat())
 	r.Equal("auto", reader.GetNames())
 	r.Nil(reader.Cipher)
 	r.NotContains(reader.String(), value.Encryption.KeyReference)

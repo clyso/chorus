@@ -146,7 +146,6 @@ func TestReplicationEncryptionOptions(t *testing.T) {
 		"key without mode":          {KeyMaterial: key},
 		"key kind without mode":     {KeyKind: pb.KeyKind_KEY_KIND_RAW.Enum()},
 		"cipher without mode":       {Cipher: new(string(entity.DefaultCipher))},
-		"format without mode":       {Format: new(entity.FormatChorusV1)},
 		"name setting without mode": {ObfuscateNames: new(false)},
 		"mode without key":          {EncryptionMode: encrypt},
 		"empty decryption key": {
@@ -166,25 +165,10 @@ func TestReplicationEncryptionOptions(t *testing.T) {
 			KeyMaterial:    key,
 			KeyKind:        pb.KeyKind(99).Enum(),
 		},
-		"auto format on write": {
-			EncryptionMode: encrypt,
-			KeyMaterial:    key,
-			Format:         new("auto"),
-		},
-		"empty format": {
-			EncryptionMode: encrypt,
-			KeyMaterial:    key,
-			Format:         new(""),
-		},
 		"empty cipher": {
 			EncryptionMode: encrypt,
 			KeyMaterial:    key,
 			Cipher:         new(""),
-		},
-		"explicit format on read": {
-			EncryptionMode: decrypt,
-			KeyMaterial:    key,
-			Format:         new(entity.FormatChorusV1),
 		},
 		"explicit cipher on read": {
 			EncryptionMode: decrypt,
@@ -249,14 +233,12 @@ func TestReplicationEncryptionOptions(t *testing.T) {
 	r.Equal(in.Schedule, write.Schedule)
 
 	in.KeyKind = pb.KeyKind_KEY_KIND_SEED.Enum()
-	in.Format = new("chorus-v1")
 	in.Cipher = new("xchacha20-poly1305")
 	in.ObfuscateNames = new(true)
 	hidden, err := h.prepareReplicationOptions(ctx, id, entity.ModeMigration, in)
 	r.NoError(err)
 	r.True(hidden.Encryption.DeriveKey)
 	r.True(hidden.Encryption.ObfuscateNames)
-	r.Equal(*in.Format, hidden.Encryption.Format)
 	r.Equal(*in.Cipher, string(hidden.Encryption.Cipher))
 
 	read, err := h.prepareReplicationOptions(ctx, id, entity.ModeMigration, &pb.ReplicationOpts{

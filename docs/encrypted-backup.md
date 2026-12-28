@@ -53,7 +53,7 @@ chorctl repl status --from main --to follower --user admin \
   --from-bucket photos --to-bucket photos-archive
 ```
 
-Check that `OPTIONS` shows `encryption=encrypt`, `format=chorus-v1`, `cipher=aes-256-gcm-hkdf`, `key-kind=raw` and `names=visible`. With a passphrase you should see `key-kind=seed`. Status omits the secret and its reference. Wait for the initial replication to finish and check `FAILED` and the Worker log.
+Check that `OPTIONS` shows `encryption=encrypt`, `cipher=aes-256-gcm-hkdf`, `key-kind=raw` and `names=visible`. With a passphrase you should see `key-kind=seed`. Status omits the secret and its reference. Wait for the initial replication to finish and check `FAILED` and the Worker log.
 
 With Proxy disabled and no other event source, this example runs once. To pick up later changes, [repeat the scan](#repeating-a-scan) or configure an event source when adding the replication.
 
@@ -73,7 +73,7 @@ chorctl repl status -u admin -f main -t follower -b photos \
   --to-bucket photos-backup
 ```
 
-Check for `MODE` `backup`, `encryption=encrypt` and `format=chorus-v1`. Wait for `INIT_DONE_AT` and check `FAILED`. A listing of `photos-backup` shows the encrypted objects and `.chorus/bucket-settings`. The settings object is also encrypted. It contains the saved settings and the wrapped naming key, even if `photos` is empty.
+Check for `MODE` `backup` and `encryption=encrypt`. Wait for `INIT_DONE_AT` and check `FAILED`. A listing of `photos-backup` shows the encrypted objects and `.chorus/bucket-settings`. The settings object is also encrypted. It contains the saved settings and the wrapped naming key, even if `photos` is empty.
 
 Chorus saves the original owner and grants with each object when `--acl` is enabled. It also saves tags inside the object if `--tagging` is enabled and the backup storage cannot keep them. Active tags, CORS and object ACLs are visible on the backup storage. A public object can still be public there. Anyone who can read it gets the encrypted bytes.
 
@@ -89,7 +89,7 @@ chorctl repl status -u admin -f main -t follower -b photos \
   --to-bucket photos-backup
 ```
 
-Check for `MODE` `restore`, `encryption=decrypt`, `format=auto` and `names=auto`. Chorus checks the saved settings before entering restore mode. It reads the format, cipher and original name from each object. An object missing from the backup stays on the source.
+Check for `MODE` `restore`, `encryption=decrypt` and `names=auto`. Chorus checks the saved settings before entering restore mode. It reads the format, cipher and original name from each object. An object missing from the backup stays on the source.
 
 Wait for the restore to finish. Check `FAILED`, search the Worker log for `not restored` and compare the restored names, contents, metadata and permissions with your inventory. A damaged object fails its own copy. Other objects may already have been restored. Correct the problem and use `chorctl repl restart` with the same arguments to repeat the restore.
 
@@ -118,9 +118,9 @@ Repeat the [encrypted backup command](#backing-up-and-restoring-a-bucket) with `
 
 ## Checking the backup format
 
-`--format` selects the layout of an encrypted object. `chorus-v1` is the default and the only format you can write. To set it explicitly, add `--format chorus-v1` to the first `repl add` command. Worker saves that choice when you add the replication. Restarts and scheduled scans keep using it, even if a later release changes the default.
+Worker saves the `chorus-v1` format with each new encrypted replication. Restarts and scheduled scans keep using it, even if a later release changes the default.
 
-`chorctl repl status` tells you what the replication writes. To check a particular object, read its first five bytes. You can do this even if you have lost the original Worker and Redis. If you use the [AWS CLI](https://docs.aws.amazon.com/cli/latest/reference/s3api/get-object.html) configured for `follower`, request just those bytes.
+To check the format of an encrypted object, read its first five bytes. You can do this even if you have lost the original Worker and Redis. If you use the [AWS CLI](https://docs.aws.amazon.com/cli/latest/reference/s3api/get-object.html) configured for `follower`, request just those bytes.
 
 ```sh
 (
@@ -191,7 +191,7 @@ When encrypting, Worker knows the source name and can calculate which encrypted 
 
 ## Reading the objects back
 
-For a migration, use the same key or passphrase. Leave out `--format`, `--cipher` and `--obfuscate-names`. Worker detects all three from each object.
+For a migration, use the same key or passphrase. Leave out `--cipher` and `--obfuscate-names`. Worker reads the format, cipher and original name from each object.
 
 **Deleting an object from `photos-archive` leaves the restored copy in `photos-recovered` intact.** Deleting the encrypted bucket also leaves the recovery bucket in place. These rules apply to both visible and hidden names. If you delete an object before Worker reads it, you need another copy to recover it.
 
@@ -215,7 +215,7 @@ chorctl repl status --from follower --to main --user recovery \
   --from-bucket photos-archive --to-bucket photos-recovered
 ```
 
-Check that `OPTIONS` shows `encryption=decrypt`, `format=auto` and `names=auto`. Once the copy finishes, check the failures and pause this replication too.
+Check that `OPTIONS` shows `encryption=decrypt` and `names=auto`. Once the copy finishes, check the failures and pause this replication too.
 
 ```sh
 chorctl repl pause --from follower --to main --user recovery \
@@ -231,7 +231,7 @@ Use a new bucket for recovery until you have checked the result. Writing back to
 Suppose you wrote `trips/lake.jpg` today and need it five years later. In the meantime a fix has required a new object format. The photo still starts with `CHRB` and version `01`. The format version identifies how Worker reads the original name, metadata and contents. An incompatible change to these rules requires a new format version. Chorus keeps a reader for each released format. Use the same reverse replication shown above for a migration or `repl restore` for a backup. A Worker that supports both versions can recover old and new photos in one pass if they use the same key or passphrase and the same naming layout.
 
 1. Before writing a new format, upgrade every Worker that might need to read it, including any you keep for disaster recovery. Recover a sample from the existing encrypted bucket and check it against your inventory.
-2. Start a new replication to use the new format. Use a separate bucket if the naming layout changes. Check the selected format in `repl status` and verify a sample from the new bucket. A Worker that encounters an unknown version fails that object before replacing its destination. Other objects in the same layout can still finish.
+2. Start a new replication to use the new format. Use a separate bucket if the naming layout changes. [Check the format](#checking-the-backup-format) of a sample object in the new bucket and verify its contents. A Worker that encounters an unknown version fails that object before replacing its destination. Other objects in the same layout can still finish.
 3. If you need to replace older copies, encrypt the originals or a verified recovery into a separate bucket. Recover from that bucket and compare the results before retiring the old copies or their keys. Reading an object leaves the encrypted copy unchanged.
 
 Keep access to every wrapping key you used, including earlier Transit key versions. The format version alone cannot recover a lost key or repair damaged data.
@@ -252,7 +252,7 @@ Here are the same two replications with a public test value. Run them separately
 chorctl repl add -f main -t follower -u admin -b photos \
   --to-bucket photos-archive --versioning=false \
   --tagging=false --acl=false --lifecycle=false --policy=false \
-  --format chorus-v1 --encrypt-with-key 'example-only-key-32-bytes-long!!'
+  --encrypt-with-key 'example-only-key-32-bytes-long!!'
 
 chorctl repl add -f follower -t main -u recovery -b photos-archive \
   --to-bucket photos-recovered --versioning=false \
@@ -345,7 +345,7 @@ Use `--versioning=false` to copy current S3 objects. You can use versioned bucke
 
 The [options for tags and ACLs](./migration-scope.md) are enabled by default. These properties remain visible when copied. Worker skips separate tag and ACL updates while the object copy is pending. If a task fails before copying starts, for example because the key file is unavailable, the old copy can still receive metadata updates. Fix the problem and restart the scan before resuming writes. Also restart the scan when enabling these options for existing files.
 
-The format, cipher, name option and key or passphrase are fixed when you add a replication. A migration also has a fixed direction. You cannot switch Proxy traffic to an encrypted replica.
+The cipher, name option and key or passphrase are fixed when you add a replication. A migration also has a fixed direction. You cannot switch Proxy traffic to an encrypted replica.
 
 ### Using the HTTP API
 
@@ -372,9 +372,9 @@ To create the [same bucket replication](#replicating-a-bucket) over HTTP, send t
 }
 ```
 
-For an encrypted backup set `"mode": "MODE_BACKUP"` alongside `id` and `opts`. Choose `ENCRYPTION_MODE_ENCRYPT` in `opts`. A decrypting backup request is rejected. For a replication without encryption omit `encryptionMode`, `keyMaterial`, `keyKind`, `format`, `cipher` and `obfuscateNames`. If a generated client supplies enum defaults, unset them before sending the request.
+For an encrypted backup set `"mode": "MODE_BACKUP"` alongside `id` and `opts`. Choose `ENCRYPTION_MODE_ENCRYPT` in `opts`. A decrypting backup request is rejected. For a replication without encryption omit `encryptionMode`, `keyMaterial`, `keyKind`, `cipher` and `obfuscateNames`. If a generated client supplies enum defaults, unset them before sending the request.
 
-The HTTP API ignores unknown JSON fields. A misspelled field can leave a copy unencrypted. Try the request on a small test bucket first. Send the replication `id` to `POST /replication/get` and check that `encryptionMode` is `ENCRYPTION_MODE_ENCRYPT`, `format` is `chorus-v1` and `names` is `visible` for this example.
+The HTTP API ignores unknown JSON fields. A misspelled field can leave a copy unencrypted. Try the request on a small test bucket first. Send the replication `id` to `POST /replication/get` and check that `encryptionMode` is `ENCRYPTION_MODE_ENCRYPT` and `names` is `visible` for this example.
 
 To change tags or other editable settings, send the replication `id` and the edited `opts` to `PUT /replication/options`. Leave out the encryption settings and the key.
 
