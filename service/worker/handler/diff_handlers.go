@@ -790,6 +790,7 @@ type diffObjectPresence struct {
 	inDest          bool
 	isDir           bool
 	currentReported bool
+	differs         bool
 }
 
 func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.DiffFixID, source entity.DiffLocation, versioned bool) error {
@@ -800,7 +801,7 @@ func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.Diff
 
 	destination := diffFixID.Destination
 	// TODO use redis map to persist presence?
-	objectPresence := map[string]*diffObjectPresence{}
+	objectPresence := map[string]diffObjectPresence{}
 	pager := store.NewPager(0, 1000)
 	for {
 		idPage, err := r.setStore.GetIDs(ctx, pager, tokens...)
@@ -821,32 +822,35 @@ func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.Diff
 		}
 
 		for idx, id := range idPage.Entries {
-			isNew := false
-			isHit := false
 			present := objectPresence[id.Object]
-			if present == nil {
-				isNew = true
-				present = &diffObjectPresence{}
-			}
+			sourceInRow := false
+			destInRow := false
+
 			entrySet, _ := opResults[idx].Get()
 			for _, entry := range entrySet {
 				switch entry.Location {
 				case source:
-					isHit = true
+					sourceInRow = true
 					present.inSource = true
 					present.isDir = entry.IsDir
 				case destination:
-					isHit = true
+					destInRow = true
 					present.inDest = true
 				}
 			}
 
-			if isHit && id.VersionIndex == 0 {
+			if !sourceInRow && !destInRow {
+				continue
+			}
+
+			// A row shared by this pair stays in the report when another location differs.
+			if sourceInRow != destInRow {
+				present.differs = true
+			}
+			if id.VersionIndex == 0 {
 				present.currentReported = true
 			}
-			if isNew && isHit {
-				objectPresence[id.Object] = present
-			}
+			objectPresence[id.Object] = present
 		}
 
 		if idPage.Next == 0 {
@@ -863,6 +867,10 @@ func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.Diff
 	copyObjectSet := []entity.DiffFixCopyObject{}
 	removeObjectSet := []string{}
 	for object, present := range objectPresence {
+		if !present.differs {
+			continue
+		}
+
 		// Matching versions are omitted from the report. If only older versions
 		// differ, the current version must be copied back after removal.
 		if versioned && present.inDest && !present.currentReported {
