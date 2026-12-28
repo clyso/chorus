@@ -43,6 +43,8 @@ const (
 	diffTarget          = "east"
 	diffOrigin          = "origin"
 	diffBackup          = "backup"
+	diffPhotoSize       = 4
+	diffReportPageSize  = 2
 	diffMigrationQueue  = "migr_copy_obj:admin:main:east:origin:backup"
 	expectedVersionCopy = `{
 		"Locations":[{"Storage":"east","Bucket":"backup"},{"Storage":"main","Bucket":"origin"}],
@@ -421,6 +423,59 @@ func TestDiffFixVersionListsOnRestart(t *testing.T) {
 	got, err := w.migration.versionedSvc.objectVersionInfoStore.GetAll(ctx, diffObjectID())
 	r.NoError(err)
 	r.Equal(w.history.source, got)
+}
+
+func TestDiffRejectsMalformedComparisonEntry(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	svc := NewDiffSvc(client, nil, nil, nil, nil, nil)
+
+	pair, _ := diffReports()
+	source := entity.NewDiffLocation(diffSource, diffOrigin)
+	target := entity.NewDiffLocation(diffTarget, diffBackup)
+	locationCount := uint8(len(pair.Locations))
+
+	sourceRow := entity.NewEtagDiffSetID(pair, diffKey, diffPhotoSize, "source-etag")
+	targetRow := entity.NewEtagDiffSetID(pair, diffKey, diffPhotoSize, "target-etag")
+	r.NoError(svc.setStore.Add(ctx, sourceRow, entity.NewDiffSetEntry(source, false), locationCount))
+	r.NoError(svc.setStore.Add(ctx, targetRow, entity.NewDiffSetEntry(target, false), locationCount))
+
+	key, err := svc.setStore.MakeKey(sourceRow)
+	r.NoError(err)
+	r.NoError(client.SAdd(ctx, key, "incomplete").Err())
+
+	t.Run("report", func(t *testing.T) {
+		r := require.New(t)
+		ctx := t.Context()
+
+		page, err := svc.GetDiffReportEntries(ctx, pair, 0, diffReportPageSize)
+		for err == nil && page.Cursor != 0 {
+			page, err = svc.GetDiffReportEntries(ctx, pair, page.Cursor, diffReportPageSize)
+		}
+
+		var syntaxErr *json.SyntaxError
+		r.ErrorAs(err, &syntaxErr)
+		r.Zero(page)
+	})
+
+	t.Run("collection", func(t *testing.T) {
+		r := require.New(t)
+		ctx := t.Context()
+		fix := entity.NewDiffFixID(pair, target)
+
+		err := svc.CollectObjectsToFix(ctx, fix, source, false)
+		var syntaxErr *json.SyntaxError
+		r.ErrorAs(err, &syntaxErr)
+
+		removals, err := svc.fixRemoveSetStore.Get(ctx, fix)
+		r.NoError(err)
+		r.Empty(removals)
+
+		copies, err := svc.fixCopySetStore.Get(ctx, fix)
+		r.NoError(err)
+		r.Empty(copies)
+	})
 }
 
 func TestDiffFixVersionListingRejectsInvalidIndexes(t *testing.T) {
