@@ -701,7 +701,11 @@ func (r *DiffSvc) GetDiffReportEntries(ctx context.Context, id entity.DiffID, cu
 
 	entries := make([]entity.DiffReportEntry, 0, len(idPage.Entries))
 	for idx, op := range ops {
-		storageEntries, _ := op.Get()
+		storageEntries, err := op.Get()
+		if err != nil {
+			return entity.DiffReportEntryPage{}, fmt.Errorf("unable to get diff set: %w", err)
+		}
+
 		id := idPage.Entries[idx]
 		entry := entity.NewDiffReportEntry(id.Object, id.VersionIndex, id.Size, id.Etag, storageEntries)
 		entries = append(entries, entry)
@@ -822,11 +826,14 @@ func (r *DiffSvc) CollectObjectsToFix(ctx context.Context, diffFixID entity.Diff
 		}
 
 		for idx, id := range idPage.Entries {
+			entrySet, err := opResults[idx].Get()
+			if err != nil {
+				return fmt.Errorf("unable to get diff set: %w", err)
+			}
+
 			present := objectPresence[id.Object]
 			sourceInRow := false
 			destInRow := false
-
-			entrySet, _ := opResults[idx].Get()
 			for _, entry := range entrySet {
 				switch entry.Location {
 				case source:
