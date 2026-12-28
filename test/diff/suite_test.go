@@ -2641,6 +2641,76 @@ func (s *diffSuite) TestVersionedExtraDestinationVersion() {
 	r.True(s.recheck(locations).Consistent)
 }
 
+func (s *diffSuite) TestVersionedRepairPreservesMatchingHistory() {
+	t := s.T()
+	r := s.Require()
+	ctx := t.Context()
+
+	s.requireVersionDeletion()
+	if s.backend == CSwiftTestStorageBackend {
+		t.Skip("versioned Swift repair is unsupported")
+	}
+
+	locations := s.testLocations()
+	locations = append(locations, &pb.MigrateLocation{
+		Storage: CStorage3Key,
+		Bucket:  locations[1].Bucket + neighborBucketSuffix,
+	})
+	s.purgeOnCleanup(locations)
+
+	for _, location := range locations {
+		r.NoError(s.storeClient.CreateBucket(ctx, location.Bucket))
+		r.NoError(s.storeClient.EnableBucketVersioning(ctx, location.Bucket))
+	}
+
+	source := locations[0].Bucket
+	backup := locations[1].Bucket
+	mirror := locations[2].Bucket
+	put := func(bucket, key, content string) {
+		t.Helper()
+		r.NoError(s.storeClient.PutObject(ctx, bucket, key, strings.NewReader(content), uint64(len(content))))
+	}
+
+	t.Log("writing matching photos to the source and backup and a different photo to the mirror")
+	put(source, photoKey, currentContents)
+	put(backup, photoKey, currentContents)
+	put(mirror, photoKey, olderContents)
+
+	sourceVersions := s.objectVersionIDs(source, photoKey)
+	r.Len(sourceVersions, 1)
+	r.NotEmpty(sourceVersions[0])
+
+	backupVersions := s.objectVersionIDs(backup, photoKey)
+	r.Len(backupVersions, 1)
+	r.NotEmpty(backupVersions[0])
+	r.NotEqual(sourceVersions[0], backupVersions[0])
+
+	t.Log("writing matching current notes with an extra older version in the backup")
+	put(source, notesKey, notesContents)
+	put(backup, notesKey, olderContents)
+	put(backup, notesKey, notesContents)
+	r.Len(s.objectVersionIDs(backup, notesKey), 2)
+
+	check := s.startCheck(locations, &pb.StartDiffCheckRequest{})
+	r.True(check.Versioned)
+	r.False(check.Consistent)
+
+	t.Log("repairing the mirror and the backup notes while keeping the original backup photo")
+	s.fixFromSource(locations)
+
+	r.Equal(backupVersions, s.objectVersionIDs(backup, photoKey), "backup photo version IDs")
+	s.requireVersionContents(backup, photoKey, backupVersions[0], currentContents)
+	r.Len(s.objectVersionIDs(mirror, photoKey), 1)
+	s.requireObjectContents(mirror, photoKey, currentContents)
+
+	for _, target := range locations[1:] {
+		r.Len(s.objectVersionIDs(target.Bucket, notesKey), 1, "notes versions in %s", target.Bucket)
+		s.requireObjectContents(target.Bucket, notesKey, notesContents)
+	}
+
+	r.True(s.recheck(locations).Consistent)
+}
+
 func (s *diffSuite) TestVersionedDifferentVersionCounts() {
 	t := s.T()
 	r := s.Require()
