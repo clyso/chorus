@@ -197,7 +197,6 @@ func TestReplicationOptions_EncryptedFollower(t *testing.T) {
 		r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT, state.GetEncryptionMode())
 		r.Equal(follower.kind.Enum(), state.KeyKind)
 		r.Equal("auto", state.GetNames())
-		r.Equal("auto", state.GetFormat())
 		r.Nil(state.Cipher)
 		r.NotContains(state.String(), follower.material)
 
@@ -342,7 +341,6 @@ func writeFollowers(t *testing.T, followers []encryptedFollower, want map[string
 	r.Nil(normal.EncryptionMode)
 	r.Nil(normal.KeyKind)
 	r.Nil(normal.Names)
-	r.Nil(normal.Format)
 	r.Nil(normal.Cipher)
 	r.Equal(want[replScannedPhoto], readReplica(t, e.F1Client, replPhotos, replScannedPhoto))
 
@@ -462,7 +460,6 @@ func (f encryptedFollower) checkStatus(t *testing.T, state *pb.Replication) {
 	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT, state.GetEncryptionMode())
 	r.Equal(f.kind.Enum(), state.KeyKind)
 	r.Equal(f.names, state.GetNames())
-	r.Equal("chorus-v1", state.GetFormat())
 	r.Equal("aes-256-gcm-hkdf", state.GetCipher())
 	r.NotContains(state.String(), f.material)
 }

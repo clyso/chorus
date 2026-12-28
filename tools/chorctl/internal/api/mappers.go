@@ -134,9 +134,6 @@ func replOptsToString(in *pb.Replication) string {
 	case pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT:
 		res = append(res, "encryption=decrypt")
 	}
-	if in.Format != nil {
-		res = append(res, "format="+*in.Format)
-	}
 	if in.Cipher != nil {
 		res = append(res, "cipher="+*in.Cipher)
 	}

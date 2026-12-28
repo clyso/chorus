@@ -205,7 +205,6 @@ func TestCLIReplicationEncryption(t *testing.T) {
 	r := require.New(t)
 	saved := &pb.Replication{
 		EncryptionMode: pb.EncryptionMode_ENCRYPTION_MODE_ENCRYPT.Enum(),
-		Format:         new("chorus-v1"),
 		Cipher:         new("chacha20-poly1305"),
 		KeyKind:        pb.KeyKind_KEY_KIND_TRANSIT.Enum(),
 		Names:          new("obfuscated"),
@@ -217,7 +216,6 @@ func TestCLIReplicationEncryption(t *testing.T) {
 	server, backend := newPolicyTestGateway(t, &policyTestServer{repl: saved})
 	out, err := runTestChorctl(t, server.URL, "repl", "add", "--help")
 	r.NoError(err, out)
-	r.Contains(out, `(default "chorus-v1")`)
 	r.Contains(out, "--obfuscate-names")
 	r.Empty(backend.takeRequests())
 
@@ -283,7 +281,6 @@ func TestCLIReplicationEncryption(t *testing.T) {
 		r.Equal(source, request.GetKeyMaterial())
 		r.Equal(pb.KeyKind_KEY_KIND_RAW, request.GetKeyKind())
 		r.Nil(request.ObfuscateNames)
-		r.Nil(request.Format)
 		r.Nil(request.Cipher)
 	}
 
@@ -295,20 +292,18 @@ func TestCLIReplicationEncryption(t *testing.T) {
 		"${files:/encrypted-backup.passphrase}",
 		"${accounts:/backups/east:password}",
 	} {
-		request := add("--encrypt-with-seed", source, "--format=chorus-v1", "--obfuscate-names=false").Opts
+		request := add("--encrypt-with-seed", source, "--obfuscate-names=false").Opts
 		r.Equal(source, request.GetKeyMaterial())
 		r.Equal(pb.KeyKind_KEY_KIND_SEED, request.GetKeyKind())
-		r.Equal("chorus-v1", request.GetFormat())
 		r.Equal(new(false), request.ObfuscateNames)
 	}
 
-	t.Log("Recovery leaves the name mode, format and cipher unset")
+	t.Log("Recovery leaves the name mode and cipher unset")
 	recovery := add("--from-bucket", "photos-archive", "--to-bucket", "photos-recovered", "--decrypt-with-key", replRawKey).Opts
 	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT, recovery.GetEncryptionMode())
 	r.Equal(pb.KeyKind_KEY_KIND_RAW, recovery.GetKeyKind())
 	r.Equal(replRawKey, recovery.GetKeyMaterial())
 	r.Nil(recovery.ObfuscateNames)
-	r.Nil(recovery.Format)
 	r.Nil(recovery.Cipher)
 	recovery = add("--decrypt-with-seed=--private.key").Opts
 	r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT, recovery.GetEncryptionMode())
@@ -348,14 +343,10 @@ func TestCLIRejectsInvalidReplicationKey(t *testing.T) {
 		"--decrypt-with-seed --acl=false",
 		"--transit",
 		"--cipher=chacha20-poly1305",
-		"--format=chorus-v1",
-		"--encrypt-with-seed=private.key --format=chorus-v2",
 		"--encrypt-with-key=private.key --cipher=",
 		"--decrypt-with-key=private.key --cipher=aes-256-gcm-hkdf",
-		"--encrypt-with-key=private.key --format=",
 		"--backup --decrypt-with-key=private.key",
 		"--backup --decrypt-with-seed=private.key",
-		"--decrypt-with-seed=private.key --format=auto",
 		"--decrypt-with-key=private.key --encrypt-with-key=private.key",
 		"--encrypt-with-seed=private.key --encrypt-with-key=private.key",
 		"--encrypt-with-seed=private.key --transit",

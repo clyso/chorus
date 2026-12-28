@@ -99,7 +99,7 @@ Derive a key from a passphrase. Use exactly the same bytes in both directions.
   chorctl repl add -f follower -t main -u recovery -b data --to-bucket recovered --decrypt-with-seed '${accounts:/backups/east:password}'
 
 Use a Vault Transit key to wrap the data key. The worker encrypts each object.
-  chorctl repl add -f main -t follower -u admin -b data --encrypt-with-key '${backupKeys:/keys/encrypted-backup:name}' --transit --format chorus-v1 --cipher xchacha20-poly1305
+  chorctl repl add -f main -t follower -u admin -b data --encrypt-with-key '${backupKeys:/keys/encrypted-backup:name}' --transit --cipher xchacha20-poly1305
   chorctl repl add -f follower -t main -u recovery -b data --to-bucket recovered --decrypt-with-key '${backupKeys:/keys/encrypted-backup:name}' --transit
 
 Literal keys and passphrases can appear in shell history and require

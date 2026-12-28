@@ -86,9 +86,8 @@ const (
 	EncryptionMode_ENCRYPTION_MODE_NONE EncryptionMode = 0
 	// Encrypt current objects on the destination.
 	EncryptionMode_ENCRYPTION_MODE_ENCRYPT EncryptionMode = 1
-	// Recover the original objects and names. Detect the format and cipher
-	// from each object. Deleting a source object leaves its restored copy
-	// in place.
+	// Recover the original objects and names. Detect the cipher from each
+	// object. Deleting a source object leaves its restored copy in place.
 	EncryptionMode_ENCRYPTION_MODE_DECRYPT EncryptionMode = 2
 )
 
@@ -702,15 +701,13 @@ type ReplicationOpts struct {
 	KeyMaterial *string `protobuf:"bytes,12,opt,name=key_material,json=keyMaterial,proto3,oneof" json:"key_material,omitempty"`
 	// How to interpret key_material. Defaults to KEY_KIND_RAW.
 	KeyKind *KeyKind `protobuf:"varint,13,opt,name=key_kind,json=keyKind,proto3,enum=chorus.KeyKind,oneof" json:"key_kind,omitempty"`
-	// Encryption only. The encrypted object format defaults to chorus-v1.
-	Format *string `protobuf:"bytes,14,opt,name=format,proto3,oneof" json:"format,omitempty"`
 	// Encryption only. Defaults to aes-256-gcm-hkdf. Also accepts
 	// aes-128-gcm-hkdf, aes-256-ctr-hmac-sha256, aes-128-ctr-hmac-sha256,
 	// chacha20-poly1305 and xchacha20-poly1305.
-	Cipher *string `protobuf:"bytes,15,opt,name=cipher,proto3,oneof" json:"cipher,omitempty"`
+	Cipher *string `protobuf:"bytes,14,opt,name=cipher,proto3,oneof" json:"cipher,omitempty"`
 	// Encryption only. Replace object names with opaque identifiers. Defaults
 	// to false. In MODE_MIGRATION disable lifecycle and bucket policy copying.
-	ObfuscateNames *bool `protobuf:"varint,16,opt,name=obfuscate_names,json=obfuscateNames,proto3,oneof" json:"obfuscate_names,omitempty"`
+	ObfuscateNames *bool `protobuf:"varint,15,opt,name=obfuscate_names,json=obfuscateNames,proto3,oneof" json:"obfuscate_names,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -813,13 +810,6 @@ func (x *ReplicationOpts) GetKeyKind() KeyKind {
 		return *x.KeyKind
 	}
 	return KeyKind_KEY_KIND_RAW
-}
-
-func (x *ReplicationOpts) GetFormat() string {
-	if x != nil && x.Format != nil {
-		return *x.Format
-	}
-	return ""
 }
 
 func (x *ReplicationOpts) GetCipher() string {
@@ -1046,13 +1036,11 @@ type Replication struct {
 	// during restore. Omitted for replications without encryption.
 	EncryptionMode *EncryptionMode `protobuf:"varint,25,opt,name=encryption_mode,json=encryptionMode,proto3,enum=chorus.EncryptionMode,oneof" json:"encryption_mode,omitempty"`
 	KeyKind        *KeyKind        `protobuf:"varint,26,opt,name=key_kind,json=keyKind,proto3,enum=chorus.KeyKind,oneof" json:"key_kind,omitempty"`
-	// Encrypted object format, or "auto" on decryption.
-	Format *string `protobuf:"bytes,27,opt,name=format,proto3,oneof" json:"format,omitempty"`
 	// Cipher used for encryption. Omitted on decryption.
-	Cipher *string `protobuf:"bytes,28,opt,name=cipher,proto3,oneof" json:"cipher,omitempty"`
+	Cipher *string `protobuf:"bytes,27,opt,name=cipher,proto3,oneof" json:"cipher,omitempty"`
 	// Object names are "visible" or "obfuscated" on encryption and "auto"
 	// on decryption.
-	Names         *string `protobuf:"bytes,29,opt,name=names,proto3,oneof" json:"names,omitempty"`
+	Names         *string `protobuf:"bytes,28,opt,name=names,proto3,oneof" json:"names,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1267,13 +1255,6 @@ func (x *Replication) GetKeyKind() KeyKind {
 		return *x.KeyKind
 	}
 	return KeyKind_KEY_KIND_RAW
-}
-
-func (x *Replication) GetFormat() string {
-	if x != nil && x.Format != nil {
-		return *x.Format
-	}
-	return ""
 }
 
 func (x *Replication) GetCipher() string {
@@ -2627,7 +2608,7 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\x04mode\x18\x04 \x01(\x0e2\x17.chorus.ReplicationModeR\x04mode\"u\n" +
 	"\x1fUpdateReplicationOptionsRequest\x12%\n" +
 	"\x02id\x18\x01 \x01(\v2\x15.chorus.ReplicationIDR\x02id\x12+\n" +
-	"\x04opts\x18\x02 \x01(\v2\x17.chorus.ReplicationOptsR\x04opts\"\xd2\x05\n" +
+	"\x04opts\x18\x02 \x01(\v2\x17.chorus.ReplicationOptsR\x04opts\"\xaa\x05\n" +
 	"\x0fReplicationOpts\x12#\n" +
 	"\n" +
 	"versioning\x18\x03 \x01(\bH\x00R\n" +
@@ -2641,10 +2622,9 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\x0fencryption_mode\x18\v \x01(\x0e2\x16.chorus.EncryptionModeH\aR\x0eencryptionMode\x88\x01\x01\x12&\n" +
 	"\fkey_material\x18\f \x01(\tH\bR\vkeyMaterial\x88\x01\x01\x12/\n" +
 	"\bkey_kind\x18\r \x01(\x0e2\x0f.chorus.KeyKindH\tR\akeyKind\x88\x01\x01\x12\x1b\n" +
-	"\x06format\x18\x0e \x01(\tH\n" +
-	"R\x06format\x88\x01\x01\x12\x1b\n" +
-	"\x06cipher\x18\x0f \x01(\tH\vR\x06cipher\x88\x01\x01\x12,\n" +
-	"\x0fobfuscate_names\x18\x10 \x01(\bH\fR\x0eobfuscateNames\x88\x01\x01B\r\n" +
+	"\x06cipher\x18\x0e \x01(\tH\n" +
+	"R\x06cipher\x88\x01\x01\x12,\n" +
+	"\x0fobfuscate_names\x18\x0f \x01(\bH\vR\x0eobfuscateNames\x88\x01\x01B\r\n" +
 	"\v_versioningB\n" +
 	"\n" +
 	"\b_taggingB\x06\n" +
@@ -2657,7 +2637,6 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\x10_encryption_modeB\x0f\n" +
 	"\r_key_materialB\v\n" +
 	"\t_key_kindB\t\n" +
-	"\a_formatB\t\n" +
 	"\a_cipherB\x12\n" +
 	"\x10_obfuscate_namesJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03\"\xc3\x06\n" +
 	"\x17ListReplicationsRequest\x124\n" +
@@ -2696,7 +2675,7 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\r_event_sourceJ\x04\b\n" +
 	"\x10\v\"S\n" +
 	"\x18ListReplicationsResponse\x127\n" +
-	"\freplications\x18\x01 \x03(\v2\x13.chorus.ReplicationR\freplications\"\xd0\n" +
+	"\freplications\x18\x01 \x03(\v2\x13.chorus.ReplicationR\freplications\"\xa8\n" +
 	"\n" +
 	"\vReplication\x12%\n" +
 	"\x02id\x18\x01 \x01(\v2\x15.chorus.ReplicationIDR\x02id\x12+\n" +
@@ -2735,14 +2714,12 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\x04mode\x18\x18 \x01(\x0e2\x17.chorus.ReplicationModeR\x04mode\x12D\n" +
 	"\x0fencryption_mode\x18\x19 \x01(\x0e2\x16.chorus.EncryptionModeH\x02R\x0eencryptionMode\x88\x01\x01\x12/\n" +
 	"\bkey_kind\x18\x1a \x01(\x0e2\x0f.chorus.KeyKindH\x03R\akeyKind\x88\x01\x01\x12\x1b\n" +
-	"\x06format\x18\x1b \x01(\tH\x04R\x06format\x88\x01\x01\x12\x1b\n" +
-	"\x06cipher\x18\x1c \x01(\tH\x05R\x06cipher\x88\x01\x01\x12\x19\n" +
-	"\x05names\x18\x1d \x01(\tH\x06R\x05names\x88\x01\x01B\x0e\n" +
+	"\x06cipher\x18\x1b \x01(\tH\x04R\x06cipher\x88\x01\x01\x12\x19\n" +
+	"\x05names\x18\x1c \x01(\tH\x05R\x05names\x88\x01\x01B\x0e\n" +
 	"\f_switch_infoB\x0f\n" +
 	"\r_init_done_atB\x12\n" +
 	"\x10_encryption_modeB\v\n" +
 	"\t_key_kindB\t\n" +
-	"\a_formatB\t\n" +
 	"\a_cipherB\b\n" +
 	"\x06_names\"\x98\x01\n" +
 	"\x17AvailableBucketsRequest\x12\x12\n" +

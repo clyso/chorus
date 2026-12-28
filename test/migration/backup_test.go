@@ -606,7 +606,6 @@ func TestBackup_Encrypted(t *testing.T) {
 			r.NoError(err)
 			r.Equal(tag.ToMap(), got.ToMap())
 			r.Equal(pb.EncryptionMode_ENCRYPTION_MODE_DECRYPT, repl.GetEncryptionMode())
-			r.Equal("auto", repl.GetFormat())
 			r.Contains(sourceAPI.written()[before:], "lifecycle")
 			r.Contains(sourceAPI.written()[before:], "policy")
 
