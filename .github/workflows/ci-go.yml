@@ -13,6 +13,7 @@ on:
       - "**/go.sum"
       - "**/config.yaml"
       - "**/proto/**"
+      - "operator/**"
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -31,10 +32,11 @@ jobs:
           if [[ -n "$(git status --porcelain)" ]]; then
             # Capture the list of uncommitted files
             UNCOMMITTED_FILES=$(git status --porcelain)
-            echo "::error::Proto generation step has uncommitted changes: $UNCOMMITTED_FILES"
-            echo "Please run the following command locally and commit the results:"
-            echo "- \`./proto/gen_proto.sh\`"
+            echo "::error::Generated or formatted files are not up to date: $UNCOMMITTED_FILES"
+            echo "Please run the following commands locally and commit the results:"
+            echo "- \`make pretty\`"
+            echo "- \`make proto-gen\`"
             exit 1
           else
-            echo "Proto generation check passed. No uncommitted changes."
+            echo "Generated files check passed. No uncommitted changes."
           fi

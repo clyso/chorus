@@ -1,0 +1,65 @@
+# Backup of one bucket, with all optional fields and recommended options.
+# See also: kubectl explain replication.spec
+apiVersion: v1
+kind: Secret
+metadata:
+  name: account-a-source
+  namespace: backups
+stringData:
+  access-key: <key>
+  secret-key: <secret>
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: account-a-backup
+  namespace: backups
+stringData:
+  access-key: <key>
+  secret-key: <secret>
+---
+apiVersion: chorus.clyso.com/v1alpha1
+kind: Replication
+metadata:
+  name: account-a
+  namespace: backups
+  # annotations:
+  #   chorus.clyso.com/restart: "1"  # each new value starts a run now
+spec:
+  mode: Backup  # or Migration, to move the data
+  from:
+    storage: main-rgw  # a name from storage.storages in the Helm values
+    bucket: photos  # if omitted: all buckets, also those created later
+    credentials:
+      accessKeyID:
+        # or fromVault: {provider: accounts, key: backups/account-a, selector: access-key}
+        fromSecret: {name: account-a-source, key: access-key}
+      secretAccessKey:
+        fromSecret: {name: account-a-source, key: secret-key}
+  to:
+    storage: backup-s3
+    bucket: photos  # default: the same name as the source
+    credentials:
+      accessKeyID:
+        fromSecret: {name: account-a-backup, key: access-key}
+      secretAccessKey:
+        fromSecret: {name: account-a-backup, key: secret-key}
+  schedule: "0 1 * * *"  # in UTC. If omitted: runs once
+  paused: false  # default
+  # Uncomment to copy the backup back to the source. Read docs/operator.md first.
+  # restore:
+  #   active: true  # false ends the restore and starts a new backup run
+  #   force: false  # default. Use true for example if the source is lost
+  # What to copy besides the data, in a backup and in a restore. To change the
+  # defaults for all resources, set `features` in the Helm values.
+  options:
+    versioning: true  # all object versions, not only the latest. Default: false
+    tagging: true  # default
+    acl: true  # default
+    # Lifecycle and policy are only saved in the backup bucket, not active there.
+    # A restore applies them to the source.
+    lifecycle: true  # default: false
+    policy: true  # default: false
+    # The original owner keeps access to the copy through the ACL, if the same user
+    # exists on the backup storage. Default: false
+    preserveACLGrants: true

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Wrap `go tool govulncheck` and apply .govulncheck-ignore.yaml.
-# See that file for the allowlist schema.
+# See that file for the allowlist schema. Scans the module in the current
+# directory and uses the allowlist there, if there is one.
 #
 # Exit codes:
 #   0 — clean scan, or every reported vuln has a matching (id+module)
@@ -9,7 +10,8 @@
 #       (Distinct from govulncheck's own non-zero — these are maintenance
 #       issues, not vulnerability findings.)
 #   non-zero (govulncheck's) — a vuln was reported that the allowlist does
-#       not cover.
+#       not cover, or govulncheck failed without reporting one, e.g. because
+#       the code does not compile.
 
 set -uo pipefail
 
@@ -20,7 +22,8 @@ found_pairs=$(mktemp)
 allowed_pairs=$(mktemp)
 trap 'rm -f "$scan_out" "$found_pairs" "$allowed_pairs"' EXIT
 
-go tool govulncheck ./... >"$scan_out" 2>&1
+# other modules in this repository also use the govulncheck version of the root go.mod
+go tool -modfile="$(dirname "$0")/../go.mod" govulncheck ./... >"$scan_out" 2>&1
 code=$?
 cat "$scan_out"
 
@@ -38,6 +41,11 @@ awk '
         if (id != "") print id "\t" m
     }
 ' "$scan_out" | sort -u >"$found_pairs"
+
+if [ ! -s "$found_pairs" ]; then
+    printf '\n>>> govulncheck failed without reporting a vulnerability\n' >&2
+    exit "$code"
+fi
 
 # Parse the YAML allowlist into id<TAB>module pairs. The parser:
 #   - accepts free key order within an entry (id/module/reason in any sequence)

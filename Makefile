@@ -5,26 +5,34 @@ BUILD_DATE=$(shell date -Is -u)
 TEST_WAIT_SHORT=5s
 TEST_WAIT_LONG=20s
 
+# version of the Kubernetes API server used by the operator tests
+ENVTEST_K8S_VERSION=1.37.0
+
 .PHONY: all
-all: chorus proxy worker chorctl bench
+all: chorus proxy worker chorctl bench operator
 
 .PHONY: tidy
 tidy:
 	go mod tidy
 	cd tools/chorctl; go mod tidy
 	cd tools/bench; go mod tidy
+	cd operator; go mod tidy
 
 .PHONY: gen
 gen:
 	go generate ./...
+	cd operator && go generate ./...
+	cp operator/config/crd/bases/chorus.clyso.com_replications.yaml deploy/chorus/files/
 
 .PHONY: vet
 vet:
 	go vet ./...
+	cd operator && go vet ./...
 
 .PHONY: fmt
 fmt:
 	go fmt ./...
+	cd operator && go fmt ./...
 
 .PHONY: imports
 imports:
@@ -32,6 +40,7 @@ imports:
 	go tool goimports -local github.com/clyso/chorus -w ./pkg
 	go tool goimports -local github.com/clyso/chorus -w ./service
 	go tool goimports -local github.com/clyso/chorus -w ./tools
+	cd operator && go tool -modfile=../go.mod goimports -local github.com/clyso/chorus -w .
 
 .PHONY: fieldalignment
 fieldalignment:
@@ -42,10 +51,12 @@ fieldalignment:
 .PHONY: lint
 lint:
 	go tool golangci-lint run
+	cd operator && go tool -modfile=../go.mod golangci-lint run
 
 .PHONY: vuln
 vuln:
 	./scripts/vuln-check.sh
+	cd operator && ../scripts/vuln-check.sh
 
 .PHONY: license-check
 license-check:
@@ -89,13 +100,21 @@ chorctl: chorctl-bin
 bench: bench-bin
 	cd tools/bench; go build -ldflags="-X 'main.date=$(BUILD_DATE)' -X 'main.version=$(GIT_TAG)' -X 'main.commit=$(GIT_COMMIT)'" -o ../../build/bench main.go
 
+.PHONY: operator
+operator: operator-bin
+	cd operator && go build -ldflags="-X 'main.date=$(BUILD_DATE)' -X 'main.version=$(GIT_TAG)' -X 'main.commit=$(GIT_COMMIT)'" -o ../build/operator ./cmd
+
 .PHONY: test
-test: pretty test-chorctl
+test: pretty test-chorctl test-operator
 	TEST_WAIT_SHORT=$(TEST_WAIT_SHORT) TEST_WAIT_LONG=$(TEST_WAIT_LONG) go test ./...
 
 .PHONY: test-chorctl
 test-chorctl:
 	cd tools/chorctl && go test ./...
+
+.PHONY: test-operator
+test-operator:
+	cd operator && assets="$$(go tool setup-envtest use $(ENVTEST_K8S_VERSION) -p path)" && KUBEBUILDER_ASSETS="$$assets" go test ./...
 
 .PHONY: proto-gen
 proto-gen:
