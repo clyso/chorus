@@ -1,0 +1,100 @@
+{{- if include "chorus.operatorEnabled" . }}
+{{- range $namespace := include "chorus.operatorNamespaces" . | fromJsonArray }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "chorus.fullname" $ }}-operator
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "chorus.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: operator
+  {{- with (include "chorus.annotations" (list dict $)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups: ["chorus.clyso.com"]
+    resources: ["replications"]
+    verbs: ["list", "watch", "patch"]
+  - apiGroups: ["chorus.clyso.com"]
+    resources: ["replications/status"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "chorus.fullname" $ }}-operator
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "chorus.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: operator
+  {{- with (include "chorus.annotations" (list dict $)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "chorus.fullname" $ }}-operator
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "chorus.operatorServiceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "chorus.fullname" . }}-operator-own
+  labels:
+    {{- include "chorus.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+  {{- with (include "chorus.annotations" (list dict .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+rules:
+  {{- /* RBAC cannot restrict create by name. */}}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ include "chorus.operatorCredentialsSecretName" . | quote }}]
+    verbs: ["patch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["operator.chorus.clyso.com"]
+    verbs: ["get", "update"]
+  {{- /* Leader election */}}
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "chorus.fullname" . }}-operator-own
+  labels:
+    {{- include "chorus.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+  {{- with (include "chorus.annotations" (list dict .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "chorus.fullname" . }}-operator-own
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "chorus.operatorServiceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

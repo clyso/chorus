@@ -23,3 +23,9 @@ jobs:
       - name: Lint chart with all components enabled
         run: |
           helm lint ./deploy/chorus --strict --set agent.enabled=true,worker.config.metrics.enabled=true,proxy.config.metrics.enabled=true,agent.config.metrics.enabled=true
+      - name: Lint chart with the operator enabled
+        run: |
+          helm lint ./deploy/chorus --strict -f ./deploy/chorus/examples/values-operator.yaml --set proxy.enabled=true,ui.enabled=true,metrics.enabled=true,metrics.serviceMonitor.enabled=true
+      - name: Check that the CRD is up to date
+        run: |
+          diff ./operator/config/crd/bases/chorus.clyso.com_replications.yaml ./deploy/chorus/files/chorus.clyso.com_replications.yaml || (echo "::error::Run make gen and commit the result"; exit 1)

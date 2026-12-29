@@ -25,6 +25,7 @@ See the [examples/](./examples/) directory for ready-to-use configurations:
 | [values-webhook.yaml](./examples/values-webhook.yaml) | Webhook-based replication (without proxy) |
 | [values-worker-only.yaml](./examples/values-worker-only.yaml) | Replication without proxy and main storage |
 | [values-dynamic-credentials.yaml](./examples/values-dynamic-credentials.yaml) | Manage credentials via API |
+| [values-operator.yaml](./examples/values-operator.yaml) | Backups and migrations as Kubernetes resources |
 | [values-external-redis.yaml](./examples/values-external-redis.yaml) | External Redis configuration |
 | [values-ingress-nginx.yaml](./examples/values-ingress-nginx.yaml) | Ingress overlay for ingress-nginx |
 | [values-ingress-traefik.yaml](./examples/values-ingress-traefik.yaml) | Ingress overlay for Traefik |
@@ -81,6 +82,78 @@ dynamicCredentials:
   masterPassword: "..."  # or use existingSecret
 ```
 
+### Operator
+
+The operator runs backups and migrations defined as `Replication` resources. It
+requires `dynamicCredentials.enabled`. See [Kubernetes operator](../../docs/operator.md)
+for how to create, check and restore backups.
+
+```yaml
+operator:
+  enabled: true
+  watchNamespaces: [backups]  # must exist; the release namespace is always included
+dynamicCredentials:
+  enabled: true
+  existingSecret: "chorus-master-password"
+```
+
+Use images of the operator, worker and proxy from the same release. All tags
+default to the chart's `appVersion`.
+
+**Permissions.** The chart creates a Role in each watched namespace, which lets
+the operator read all Secrets there. There is no ClusterRole. Worker and proxy
+get no Kubernetes permissions. In the release namespace the operator can also
+create Secrets, and so get tokens of other service accounts there: do not run
+privileged workloads in that namespace.
+
+**Credentials.** The operator collects the storage credentials in the Secret
+`<fullname>-operator-credentials`, see [Ingress](#ingress) for `<fullname>`. Worker and proxy mount the
+Secret and read it with the [credential provider](../../docs/credential-providers.md) `chorus-operator`. This
+name is reserved: do not use it for your own provider.
+
+**Access to the management API.** The chart creates a NetworkPolicy that lets
+only the operator and the web UI connect to the gRPC and REST ports of the
+worker. Your cluster needs a network plugin that enforces it.
+
+The web UI forwards `/api` to the REST API. So with `ui.enabled`, whoever can
+reach the UI, also from inside the cluster, can use the whole REST API.
+
+| To allow | Set |
+|----------|-----|
+| More API clients | `operator.networkPolicy.apiFrom` |
+| Only your ingress controller for `ingress.api` | `operator.networkPolicy.apiIngressFrom` |
+| Only known webhook senders | `operator.networkPolicy.webhookFrom` |
+| Everything | `operator.networkPolicy.enabled: false` |
+
+The REST port is open to any source in two cases, unless you limit them as above:
+
+- `ingress.api` is enabled.
+- Webhooks are enabled without [separate ports](#ingress). Then every allowed
+  webhook sender can use the whole REST API.
+
+**More than one operator.** Install at most one operator per release namespace,
+and let only one operator watch a namespace. Otherwise the second operator in
+the same namespace never becomes active, or two operators manage the same
+resources.
+
+**CRD.** The chart installs and upgrades the CRD and keeps it on uninstall. It
+belongs to one release:
+
+- If you install the operator more than once in a cluster, set
+  `operator.crd.create: false` in all releases but one, and upgrade that one first.
+- To install the chart again with another release name or namespace, take over
+  the CRD with `helm install --take-ownership` (Helm 3.17 or later).
+
+**Uninstall.** Delete all `Replication` resources first. Without the operator
+their deletion hangs. The same applies before you set `operator.enabled: false`
+or remove a namespace from `watchNamespaces`.
+
+The Secret with the collected credentials stays after the uninstall. Delete it:
+
+```shell
+kubectl delete secret -n <namespace> <fullname>-operator-credentials
+```
+
 ### External Redis
 
 ```yaml
@@ -94,7 +167,7 @@ externalRedis:
 
 ### Metrics
 
-`metrics.enabled` exposes a Prometheus `/metrics` endpoint on proxy and worker
+`metrics.enabled` exposes a Prometheus `/metrics` endpoint on proxy, worker and operator
 (port 9090) and creates a `ClusterIP` metrics Service for each.
 
 To scrape via the Prometheus Operator, also enable `serviceMonitor` and set the
@@ -140,6 +213,12 @@ Worker:
 | `copy_in_progress_obj_bytes` | gauge | `flow`, `user`, `bucket` | Total size of objects currently being copied |
 | `grpc_server_started_total`, `grpc_server_handled_total`, `grpc_server_msg_received_total`, `grpc_server_msg_sent_total` | counter | `grpc_service`, `grpc_method`, `grpc_type`, `grpc_code` | Management gRPC API, from [go-grpc-prometheus](https://github.com/grpc-ecosystem/go-grpc-prometheus) |
 
+Operator:
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `chorus_replication_last_successful_backup_timestamp_seconds` | gauge | `namespace`, `name` | When the last finished backup run without failures started, 0 if there is none. See [how to alert on it](../../docs/operator.md#alert-on-the-backup-age) |
+
 Proxy and worker (S3/Swift client calls):
 
 | Metric | Type | Labels | Description |
@@ -161,10 +240,13 @@ The chart can create four Ingresses, all disabled by default. Enable one with
 
 | Values key | Backend Service | Port (default) | Backend exists only when |
 |------------|-----------------|----------------|--------------------------|
-| `ingress.proxy` | `<release>-proxy` | 9669 | `proxy.enabled: true` |
-| `ingress.api` | `<release>-rest` | 9671 | `worker.config.api.enabled: true` |
-| `ingress.webhook` | `<release>-webhook` on separate webhook ports, else `<release>-rest` | `webhook.httpPort` / 9671 | `worker.config.api.webhook.enabled: true` |
-| `ingress.ui` | `<release>-ui` | 9672 | `ui.enabled: true` |
+| `ingress.proxy` | `<fullname>-proxy` | 9669 | `proxy.enabled: true` |
+| `ingress.api` | `<fullname>-rest` | 9671 | `worker.config.api.enabled: true` |
+| `ingress.webhook` | `<fullname>-webhook` on separate webhook ports, else `<fullname>-rest` | `webhook.httpPort` / 9671 | `worker.config.api.webhook.enabled: true` |
+| `ingress.ui` | `<fullname>-ui` | 9672 | `ui.enabled: true` |
+
+`<fullname>` is `<release>-chorus`, or only `<release>` if the release name
+contains `chorus`.
 
 Before enabling an ingress, make sure its component is enabled — see the last
 column above.
@@ -183,7 +265,7 @@ controller-specific tuning under `annotations`. See
 
 Set `worker.config.api.webhook.grpcPort` / `httpPort` to run the webhook on its
 own ports and Service. Do that when exposing the webhook publicly: on the shared
-ports its ingress backend is `<release>-rest`, which also serves the management
+ports its ingress backend is `<fullname>-rest`, which also serves the management
 API described above. Set `worker.config.api.webhook.baseUrl` to the externally
 reachable URL when the storage pushes events from outside the cluster.
 
@@ -202,13 +284,14 @@ cached image.
 | **proxy** | S3 proxy for request routing and change capture. Optional | enabled |
 | **worker** | Processes replication tasks | enabled |
 | **ui** | Web dashboard | disabled |
+| **operator** | Manages backups and migrations defined as `Replication` resources | disabled |
 
 ## CLI access
 
 [chorctl](https://github.com/clyso/chorus/tree/main/tools/chorctl) talks to the worker REST API. Either port-forward it:
 
 ```shell
-kubectl port-forward svc/<release>-chorus-rest 9671
+kubectl port-forward svc/<fullname>-rest 9671
 chorctl storage
 ```
 

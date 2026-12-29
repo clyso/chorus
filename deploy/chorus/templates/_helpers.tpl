@@ -218,6 +218,84 @@ true
 {{- end }}
 {{- end }}
 
+{{- define "chorus.operatorEnabled" -}}
+{{- if (.Values.operator | default dict).enabled }}
+true
+{{- end }}
+{{- end }}
+
+{{/*
+Name of the operator's service account. It can read Secrets, so it is never
+shared with the other components or replaced by the namespace default.
+*/}}
+{{- define "chorus.operatorServiceAccountName" -}}
+{{- if .Values.operator.serviceAccount.create }}
+{{- default (printf "%s-operator" (include "chorus.fullname" .)) .Values.operator.serviceAccount.name }}
+{{- else }}
+{{- required "operator.serviceAccount.name is required with operator.serviceAccount.create: false" .Values.operator.serviceAccount.name }}
+{{- end }}
+{{- end }}
+
+{{/*
+JSON list of the namespaces the operator watches, starting with its own
+*/}}
+{{- define "chorus.operatorNamespaces" -}}
+{{- prepend (.Values.operator.watchNamespaces | default list | compact) .Release.Namespace | uniq | toJson }}
+{{- end }}
+
+{{/*
+Secret with the storage credentials collected by the operator. The operator
+creates it; worker and proxy mount it and read it with a filesystem provider.
+*/}}
+{{- define "chorus.operatorCredentialsSecretName" -}}
+{{- printf "%s-operator-credentials" (include "chorus.fullname" .) }}
+{{- end }}
+
+{{- define "chorus.operatorCredentialsProvider" -}}
+chorus-operator
+{{- end }}
+
+{{- define "chorus.operatorCredentialsPath" -}}
+/run/chorus/operator-credentials
+{{- end }}
+
+{{- define "chorus.operatorCredentialsVolume" -}}
+- name: operator-credentials
+  secret:
+    secretName: {{ include "chorus.operatorCredentialsSecretName" . }}
+    optional: true
+{{- end }}
+
+{{/* A subPath mount would not receive Secret updates. */}}
+{{- define "chorus.operatorCredentialsVolumeMount" -}}
+- name: operator-credentials
+  mountPath: {{ include "chorus.operatorCredentialsPath" . }}
+  readOnly: true
+{{- end }}
+
+{{/*
+Worker or proxy config, with the credential provider of the operator if enabled.
+Usage: {{ include "chorus.componentConfig" (list "worker" .) }}
+*/}}
+{{- define "chorus.componentConfig" -}}
+{{- $component := index . 0 -}}
+{{- $root := index . 1 -}}
+{{- $config := (index $root.Values $component).config -}}
+{{- if include "chorus.operatorEnabled" $root -}}
+{{- $provider := include "chorus.operatorCredentialsProvider" $root -}}
+{{- $providers := deepCopy ($config.credentialProviders | default dict) -}}
+{{- range $name, $_ := $providers -}}
+{{- /* Chorus rejects provider names that differ only in case. */ -}}
+{{- if eq (lower $name) $provider -}}
+{{- fail (printf "%s.config.credentialProviders.%s: the name %q is reserved for the operator. Rename the provider." $component $name $provider) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $providers $provider (dict "type" "filesystem" "directory" (include "chorus.operatorCredentialsPath" $root)) -}}
+{{- $config = set (deepCopy $config) "credentialProviders" $providers -}}
+{{- end -}}
+{{- toYaml $config -}}
+{{- end }}
+
 {{/*
 Build storage config for worker (full config including authURL for Swift)
 */}}

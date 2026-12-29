@@ -130,11 +130,12 @@ existingProxyCredentialsSecret: ""
 features:
   tagging: true
   acl: true
+  # Off by default: versioning, lifecycle, policy, preserveACLGrants
 
 # =============================================================================
 # METRICS & MONITORING
 # =============================================================================
-# When enabled, exposes /metrics on proxy and worker and creates a metrics
+# When enabled, exposes /metrics on proxy, worker and operator and creates a metrics
 # Service for each. Applies to all enabled components.
 metrics:
   enabled: false
@@ -196,6 +197,8 @@ externalRedis:
 # PROXY
 # =============================================================================
 proxy:
+  # Replications created with false prevent worker and proxy from starting with
+  # true: delete them before the change.
   enabled: true
 
   replicas: 2
@@ -373,6 +376,86 @@ ui:
     type: ClusterIP
     port: 9672
     annotations: {}
+
+# =============================================================================
+# OPERATOR
+# =============================================================================
+# Kubernetes operator for backups and migrations defined as Replication
+# resources. Requires dynamicCredentials.enabled.
+operator:
+  enabled: false
+
+  replicas: 1
+
+  image:
+    repository: harbor.clyso.com/chorus/operator
+    tag: "" # Defaults to Chart.appVersion
+    pullPolicy: IfNotPresent
+
+  # Namespaces with Replication resources and the Secrets they refer to. The
+  # release namespace is always included. The namespaces must exist: the chart
+  # creates a Role in each, which lets the operator read all Secrets there.
+  watchNamespaces: []
+    # - backups
+
+  crd:
+    # Install and upgrade the Replication CRD. It is kept on uninstall, because
+    # deleting it deletes all Replication resources in the cluster. A CRD exists
+    # once per cluster and belongs to one release: set to false in every other
+    # release with the operator.
+    create: true
+
+  # Separate account, because the operator can read Secrets
+  serviceAccount:
+    create: true
+    annotations: {}
+    name: "" # Required with create: false
+
+  # The management API has no authentication. This NetworkPolicy lets only the
+  # operator and the web UI connect to the gRPC and REST ports of the worker,
+  # plus the sources below. The metrics port stays open. It needs a network
+  # plugin that enforces NetworkPolicy. kubectl port-forward and kubelet probes
+  # keep working.
+  # The web UI forwards /api to the REST API: with ui.enabled, whoever can reach
+  # the UI can use the whole REST API.
+  networkPolicy:
+    enabled: true
+    # More clients of the gRPC and REST API, as a list of NetworkPolicyPeer
+    apiFrom: []
+      # - namespaceSelector:
+      #     matchLabels:
+      #       kubernetes.io/metadata.name: chorus-admin
+    # Ingress controller of ingress.api, as a list of NetworkPolicyPeer.
+    # With ingress.api enabled, empty opens the REST port to any source.
+    apiIngressFrom: []
+      # - namespaceSelector:
+      #     matchLabels:
+      #       kubernetes.io/metadata.name: ingress-nginx
+    # Senders of webhooks: the storage, or the ingress controller of
+    # ingress.webhook, as a list of NetworkPolicyPeer. Empty allows any source.
+    # Without separate webhook ports, webhooks use the REST port, and these
+    # sources can use the whole REST API. Set worker.config.api.webhook.grpcPort
+    # and httpPort to avoid that.
+    webhookFrom: []
+
+  resources: {}
+
+  podLabels: {}
+  podAnnotations: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532 # nonroot user of the image
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 # =============================================================================
 # INGRESS

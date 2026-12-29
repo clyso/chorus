@@ -1,0 +1,10 @@
+{{- if and (include "chorus.operatorEnabled" .) .Values.operator.crd.create }}
+{{- /* The file is a copy made by "make gen". */}}
+{{- $crd := .Files.Get "files/chorus.clyso.com_replications.yaml" | fromYaml }}
+{{- $keep := dict "helm.sh/resource-policy" "keep" }}
+{{- $annotations := include "chorus.annotations" (list (merge $keep $crd.metadata.annotations) .) | fromYaml }}
+{{- $labels := include "chorus.labels" . | fromYaml }}
+{{- $_ := set $labels "app.kubernetes.io/component" "operator" }}
+{{- $_ := set $crd "metadata" (dict "name" $crd.metadata.name "labels" $labels "annotations" $annotations) }}
+{{- toYaml $crd }}
+{{- end }}
