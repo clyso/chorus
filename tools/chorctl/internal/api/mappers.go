@@ -282,14 +282,18 @@ func DiffHeader() string {
 }
 
 func DiffRow(in *pb.DiffCheck) string {
-	storageLocations := make([]string, 0, len(in.Locations))
-	for _, location := range in.Locations {
-		storageLocations = append(storageLocations, fmt.Sprintf("%s:%s", location.Storage, location.Bucket))
-	}
-
+	locations := diffLocationNames(in.Locations)
 	status, stats := diffStatusAndStats(in)
 
-	return fmt.Sprintf("%s\t%s\t%s", strings.Join(storageLocations, ", "), status, stats)
+	return fmt.Sprintf("%s\t%s\t%s", strings.Join(locations, ", "), status, stats)
+}
+
+func diffLocationNames(locations []*pb.MigrateLocation) []string {
+	names := make([]string, len(locations))
+	for i, location := range locations {
+		names[i] = fmt.Sprintf("%s:%s", location.Storage, location.Bucket)
+	}
+	return names
 }
 
 func diffStatusAndStats(in *pb.DiffCheck) (string, string) {
@@ -347,7 +351,7 @@ COMPLETED: %d`
 	return fmt.Sprintf(briefTable, in.Ready, in.Queued, in.Completed, in.Consistent, in.Versioned, in.IgnoreSizes, in.IgnoreEtags, in.FixReady, in.FixQueued, in.FixCompleted)
 }
 
-func DiffReportHeader(storages []string, versioned bool, withSize bool, withEtag bool) string {
+func DiffReportHeader(locations []*pb.MigrateLocation, versioned bool, withSize bool, withEtag bool) string {
 	columns := []string{"PATH"}
 	if versioned {
 		columns = append(columns, "VERSION IDX")
@@ -358,11 +362,11 @@ func DiffReportHeader(storages []string, versioned bool, withSize bool, withEtag
 	if withEtag {
 		columns = append(columns, "ETAG")
 	}
-	columns = append(columns, storages...)
+	columns = append(columns, diffLocationNames(locations)...)
 	return strings.Join(columns, "\t")
 }
 
-func DiffReportRow(storages []string, entry *pb.DiffCheckReportEntry, versioned bool, withSize bool, withEtag bool) string {
+func DiffReportRow(locations []*pb.MigrateLocation, entry *pb.DiffCheckReportEntry, versioned bool, withSize bool, withEtag bool) string {
 	columns := []string{entry.Object}
 	if versioned {
 		columns = append(columns, strconv.FormatUint(entry.VersionIdx, 10))
@@ -373,9 +377,9 @@ func DiffReportRow(storages []string, entry *pb.DiffCheckReportEntry, versioned 
 	if withEtag {
 		columns = append(columns, entry.Etag)
 	}
-	for _, storage := range storages {
+	for _, location := range locations {
 		if slices.ContainsFunc(entry.StorageEntries, func(e *pb.DiffCheckStorageEntry) bool {
-			return e.Storage == storage
+			return e.Storage == location.Storage && e.Bucket == location.Bucket
 		}) {
 			columns = append(columns, "✓")
 		} else {
