@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/test/app"
@@ -69,6 +70,17 @@ func TestApiErrors_Diff(t *testing.T) {
 	r.NoError(e.MainClient.MakeBucket(ctx, bucket, mclient.MakeBucketOptions{}))
 	r.NoError(e.F1Client.MakeBucket(ctx, bucket, mclient.MakeBucketOptions{}))
 	locations := []*pb.MigrateLocation{{Storage: "main", Bucket: bucket}, {Storage: "f1", Bucket: bucket}}
+
+	_, err = e.DiffClient.Start(ctx, &pb.StartDiffCheckRequest{
+		User:      user,
+		Locations: append(locations, locations[0]),
+	})
+	requireStatus(t, err, codes.InvalidArgument, "unable to validate storage locations: InvalidArg: location 2 duplicates location 0")
+
+	list, err := e.DiffClient.List(ctx, &emptypb.Empty{})
+	r.NoError(err)
+	r.Empty(list.Checks)
+
 	_, err = e.DiffClient.Start(ctx, &pb.StartDiffCheckRequest{User: user, Locations: locations})
 	r.NoError(err)
 	r.Eventually(func() bool {
