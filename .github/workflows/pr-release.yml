@@ -17,6 +17,9 @@ jobs:
           - context: .
             dockerfile: Dockerfile
             name: proxy
+          - context: .
+            dockerfile: operator/Dockerfile
+            name: operator
           - context: ./ui
             dockerfile: ./ui/Dockerfile
             name: web-ui

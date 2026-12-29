@@ -1,0 +1,735 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: replications.chorus.clyso.com
+spec:
+  group: chorus.clyso.com
+  names:
+    kind: Replication
+    listKind: ReplicationList
+    plural: replications
+    singular: replication
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.from.bucket
+      name: Bucket
+      type: string
+    - jsonPath: .status.currentRun.mode
+      name: Mode
+      type: string
+    - jsonPath: .status.currentRun.state
+      name: Run
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].reason
+      name: Reason
+      type: string
+    - jsonPath: .status.lastSuccessfulBackup
+      name: Last Backup
+      type: date
+    - jsonPath: .spec.from.storage
+      name: From
+      priority: 1
+      type: string
+    - jsonPath: .spec.to.storage
+      name: To
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Replication copies one bucket, or all buckets of an S3 account, to another
+          storage with Chorus. Do not change its replication or credentials with the
+          Chorus API or CLI.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: ReplicationSpec is immutable, except schedule, paused, options
+              and restore.
+            properties:
+              from:
+                description: From is the source of the replication and the target
+                  of a restore.
+                properties:
+                  bucket:
+                    description: |-
+                      Bucket to replicate. If omitted, all buckets that the source credentials
+                      can list are replicated, including buckets created later.
+                    maxLength: 63
+                    minLength: 3
+                    pattern: ^[A-Za-z0-9][A-Za-z0-9._:-]*[A-Za-z0-9]$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: bucket name must not contain '..', '.-' or '-.'
+                      rule: '!self.contains(''..'') && !self.contains(''.-'') && !self.contains(''-.'')'
+                    - message: bucket name must not be an IP address
+                      rule: '!self.matches(''^([0-9]+[.]){3}[0-9]+$'')'
+                  credentials:
+                    description: Credentials are references to an S3 key pair, never
+                      the values.
+                    properties:
+                      accessKeyID:
+                        description: CredentialSource is where to read a value from.
+                        properties:
+                          fromSecret:
+                            description: |-
+                              FromSecret reads the value from a Secret in the namespace of the
+                              Replication.
+                            properties:
+                              key:
+                                description: Key in the data of the Secret.
+                                maxLength: 253
+                                minLength: 1
+                                pattern: ^[-._a-zA-Z0-9]+$
+                                type: string
+                              name:
+                                description: Name of the Secret.
+                                maxLength: 253
+                                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                type: string
+                            required:
+                            - key
+                            - name
+                            type: object
+                          fromVault:
+                            description: FromVault reads the value from Vault or OpenBao.
+                            properties:
+                              key:
+                                description: |-
+                                  Key is the path of the secret in the mount of the provider, e.g.
+                                  "backups/account-a".
+                                maxLength: 1024
+                                minLength: 1
+                                pattern: ^/?([^\\:{}/]|\\[\\:.{}])+(/([^\\:{}/]|\\[\\:.{}])+)*$
+                                type: string
+                                x-kubernetes-validations:
+                                - message: key must not contain the path segments
+                                    '.' and '..'
+                                  rule: '!self.split(''/'').exists(s, s.replace(''\\.'',
+                                    ''.'') in [''.'', ''..''])'
+                              provider:
+                                description: Provider is a name from credentialProviders
+                                  in the Chorus worker config.
+                                maxLength: 253
+                                minLength: 1
+                                pattern: ^[^:{}\s]([^:{}]*[^:{}\s])?$
+                                type: string
+                              selector:
+                                description: |-
+                                  Selector is the field of the secret, e.g. "secret-key". A dot selects a
+                                  nested field.
+                                maxLength: 1024
+                                minLength: 1
+                                pattern: ^([^\\:.{}]|\\[\\:.{}])+(\.([^\\:.{}]|\\[\\:.{}])+)*$
+                                type: string
+                            required:
+                            - key
+                            - provider
+                            - selector
+                            type: object
+                        type: object
+                        x-kubernetes-validations:
+                        - message: exactly one of the fields in [fromSecret fromVault]
+                            must be set
+                          rule: (has(self.fromSecret)?1:0)+(has(self.fromVault)?1:0)
+                            == 1
+                      secretAccessKey:
+                        description: CredentialSource is where to read a value from.
+                        properties:
+                          fromSecret:
+                            description: |-
+                              FromSecret reads the value from a Secret in the namespace of the
+                              Replication.
+                            properties:
+                              key:
+                                description: Key in the data of the Secret.
+                                maxLength: 253
+                                minLength: 1
+                                pattern: ^[-._a-zA-Z0-9]+$
+                                type: string
+                              name:
+                                description: Name of the Secret.
+                                maxLength: 253
+                                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                type: string
+                            required:
+                            - key
+                            - name
+                            type: object
+                          fromVault:
+                            description: FromVault reads the value from Vault or OpenBao.
+                            properties:
+                              key:
+                                description: |-
+                                  Key is the path of the secret in the mount of the provider, e.g.
+                                  "backups/account-a".
+                                maxLength: 1024
+                                minLength: 1
+                                pattern: ^/?([^\\:{}/]|\\[\\:.{}])+(/([^\\:{}/]|\\[\\:.{}])+)*$
+                                type: string
+                                x-kubernetes-validations:
+                                - message: key must not contain the path segments
+                                    '.' and '..'
+                                  rule: '!self.split(''/'').exists(s, s.replace(''\\.'',
+                                    ''.'') in [''.'', ''..''])'
+                              provider:
+                                description: Provider is a name from credentialProviders
+                                  in the Chorus worker config.
+                                maxLength: 253
+                                minLength: 1
+                                pattern: ^[^:{}\s]([^:{}]*[^:{}\s])?$
+                                type: string
+                              selector:
+                                description: |-
+                                  Selector is the field of the secret, e.g. "secret-key". A dot selects a
+                                  nested field.
+                                maxLength: 1024
+                                minLength: 1
+                                pattern: ^([^\\:.{}]|\\[\\:.{}])+(\.([^\\:.{}]|\\[\\:.{}])+)*$
+                                type: string
+                            required:
+                            - key
+                            - provider
+                            - selector
+                            type: object
+                        type: object
+                        x-kubernetes-validations:
+                        - message: exactly one of the fields in [fromSecret fromVault]
+                            must be set
+                          rule: (has(self.fromSecret)?1:0)+(has(self.fromVault)?1:0)
+                            == 1
+                    required:
+                    - accessKeyID
+                    - secretAccessKey
+                    type: object
+                  storage:
+                    description: Storage is the name of an S3 storage in the Chorus
+                      config.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[^:]+$
+                    type: string
+                required:
+                - credentials
+                - storage
+                type: object
+                x-kubernetes-validations:
+                - message: 'from is immutable: delete the resource and create it again,
+                    but not during a restore. The copied data stays'
+                  rule: self == oldSelf
+              mode:
+                description: |-
+                  Mode is Backup to be able to restore the data later, or Migration to move
+                  it.
+                enum:
+                - Backup
+                - Migration
+                type: string
+                x-kubernetes-validations:
+                - message: 'mode is immutable: delete the resource and create it again,
+                    but not during a restore. The copied data stays'
+                  rule: self == oldSelf
+              options:
+                description: |-
+                  Options choose what is copied besides object data. An omitted option uses
+                  the value from `features` in the Chorus worker config, which is `features`
+                  in the Helm values. The defaults below apply if it is not set there either.
+                properties:
+                  acl:
+                    description: 'ACL copies object and bucket ACLs. Default: true.'
+                    type: boolean
+                  lifecycle:
+                    description: |-
+                      Lifecycle copies the bucket lifecycle configuration. A change affects only
+                      buckets replicated afterwards. Default: false.
+                    type: boolean
+                  policy:
+                    description: |-
+                      Policy copies the bucket policy. A change affects only buckets replicated
+                      afterwards. Default: false.
+                    type: boolean
+                  preserveACLGrants:
+                    description: |-
+                      PreserveACLGrants copies ACL grants unchanged. If false, grants to the
+                      source owner become grants to the destination owner. Used only when ACLs
+                      are copied. Default: false.
+                    type: boolean
+                  tagging:
+                    description: 'Tagging copies object and bucket tags. Default:
+                      true.'
+                    type: boolean
+                  versioning:
+                    description: |-
+                      Versioning copies the versioning setting of the buckets and all object
+                      versions. If false, only the latest version of each object is copied. A
+                      change affects only buckets replicated afterwards. Default: false.
+                    type: boolean
+                type: object
+              paused:
+                description: |-
+                  Paused stops the replication until it is set to false. A restore, its end
+                  and a restart also wait for it.
+                type: boolean
+              restore:
+                description: Restore copies the backup back to the source. Only possible
+                  in mode Backup.
+                properties:
+                  active:
+                    description: |-
+                      Active copies the backup back to the source as long as it is true. Setting
+                      it to false ends the restore and starts a new backup run: check the restored
+                      data before. Do not keep it true afterwards: if Chorus loses its Redis data,
+                      a restore with force runs again and overwrites newer data, and without force
+                      there are no backups until active is false. False is the same as no restore.
+                    type: boolean
+                  force:
+                    description: |-
+                      Force deletes unfinished backup tasks, which otherwise block the start of
+                      the restore, e.g. if the source is lost. It is also needed if Chorus does
+                      not have the replication, e.g. for a new resource or after a loss of its
+                      Redis data. Chorus then first starts a backup, which can overwrite the
+                      existing one: delete or empty the source buckets before.
+                      Used only when the restore starts. Default: false.
+                    type: boolean
+                required:
+                - active
+                type: object
+              schedule:
+                description: |-
+                  Schedule is a cron expression, e.g. "0 1 * * *". The replication is
+                  restarted on this schedule. If omitted, it runs once and is restarted only
+                  by the annotation chorus.clyso.com/restart. Times are in the time zone of
+                  the Chorus worker. A schedule added to an old replication can restart it
+                  right away. Scheduled times missed while the replication is paused or the
+                  source is still being listed result in one restart.
+                maxLength: 100
+                type: string
+                x-kubernetes-validations:
+                - message: schedule must be a cron expression with 5 to 7 fields separated
+                    by single spaces, e.g. '0 1 * * *', or a known tag, e.g. '@daily'
+                  rule: self.matches('^((?i)@(yearly|annually|monthly|weekly|daily|hourly|always|(5|10|15|30)minutes|everysecond|everyother(second|minute|hour|day|month|year))|[^\\s@][^\\s]*(
+                    [^\\s]+){4,6})$')
+                - message: the 1st field of schedule must be a minute, 0-59
+                  rule: '!self.matches(''^[^ ]+( [^ ]+){4}$'') || self.split('' '')[0].split('','').all(v,
+                    v.matches(''^([?]|([*]|[0-5]?[0-9](-[0-5]?[0-9])?)(/0*[1-9][0-9]*)?)$''))'
+                - message: the 2nd field of schedule must be an hour, 0-23
+                  rule: '!self.matches(''^[^ ]+( [^ ]+){4}$'') || self.split('' '')[1].split('','').all(v,
+                    v.matches(''^([?]|([*]|([01]?[0-9]|2[0-3])(-([01]?[0-9]|2[0-3]))?)(/0*[1-9][0-9]*)?)$''))'
+                - message: the 3rd field of schedule must be a day of the month, 1-31
+                  rule: '!self.matches(''^[^ ]+( [^ ]+){4}$'') || self.split('' '')[2].split('','').all(v,
+                    v.matches(''(?i)^([?]|L|(0?[1-9]|[12][0-9]|3[01])W|([*]|(0?[1-9]|[12][0-9]|3[01])(-(0?[1-9]|[12][0-9]|3[01]))?)(/0*[1-9][0-9]*)?)$''))'
+                - message: the 4th field of schedule must be a month, 1-12 or JAN-DEC
+                  rule: '!self.matches(''^[^ ]+( [^ ]+){4}$'') || self.split('' '')[3].split('','').all(v,
+                    v.matches(''(?i)^([?]|([*]|(0?[1-9]|1[0-2]|JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(-(0?[1-9]|1[0-2]|JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC))?)(/0*[1-9][0-9]*)?)$''))'
+                - message: the 5th field of schedule must be a day of the week, 0-7
+                    or SUN-SAT
+                  rule: '!self.matches(''^[^ ]+( [^ ]+){4}$'') || self.split('' '')[4].split('','').all(v,
+                    v.matches(''(?i)^([?]|(0?[0-7]|SUN|MON|TUE|WED|THU|FRI|SAT)(L|#0?[1-5])|([*]|(0?[0-7]|SUN|MON|TUE|WED|THU|FRI|SAT)(-(0?[0-7]|SUN|MON|TUE|WED|THU|FRI|SAT))?)(/0*[1-9][0-9]*)?)$''))'
+              to:
+                description: To is the destination of the replication.
+                properties:
+                  bucket:
+                    description: |-
+                      Bucket is the name of the bucket on the destination. Only possible together
+                      with from.bucket. Default: the same name. Replications with other storages or
+                      credentials must not use the same bucket: this is not checked, and they would
+                      overwrite each other.
+                    maxLength: 63
+                    minLength: 3
+                    pattern: ^[A-Za-z0-9][A-Za-z0-9._:-]*[A-Za-z0-9]$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: bucket name must not contain '..', '.-' or '-.'
+                      rule: '!self.contains(''..'') && !self.contains(''.-'') && !self.contains(''-.'')'
+                    - message: bucket name must not be an IP address
+                      rule: '!self.matches(''^([0-9]+[.]){3}[0-9]+$'')'
+                  credentials:
+                    description: Credentials are references to an S3 key pair, never
+                      the values.
+                    properties:
+                      accessKeyID:
+                        description: CredentialSource is where to read a value from.
+                        properties:
+                          fromSecret:
+                            description: |-
+                              FromSecret reads the value from a Secret in the namespace of the
+                              Replication.
+                            properties:
+                              key:
+                                description: Key in the data of the Secret.
+                                maxLength: 253
+                                minLength: 1
+                                pattern: ^[-._a-zA-Z0-9]+$
+                                type: string
+                              name:
+                                description: Name of the Secret.
+                                maxLength: 253
+                                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                type: string
+                            required:
+                            - key
+                            - name
+                            type: object
+                          fromVault:
+                            description: FromVault reads the value from Vault or OpenBao.
+                            properties:
+                              key:
+                                description: |-
+                                  Key is the path of the secret in the mount of the provider, e.g.
+                                  "backups/account-a".
+                                maxLength: 1024
+                                minLength: 1
+                                pattern: ^/?([^\\:{}/]|\\[\\:.{}])+(/([^\\:{}/]|\\[\\:.{}])+)*$
+                                type: string
+                                x-kubernetes-validations:
+                                - message: key must not contain the path segments
+                                    '.' and '..'
+                                  rule: '!self.split(''/'').exists(s, s.replace(''\\.'',
+                                    ''.'') in [''.'', ''..''])'
+                              provider:
+                                description: Provider is a name from credentialProviders
+                                  in the Chorus worker config.
+                                maxLength: 253
+                                minLength: 1
+                                pattern: ^[^:{}\s]([^:{}]*[^:{}\s])?$
+                                type: string
+                              selector:
+                                description: |-
+                                  Selector is the field of the secret, e.g. "secret-key". A dot selects a
+                                  nested field.
+                                maxLength: 1024
+                                minLength: 1
+                                pattern: ^([^\\:.{}]|\\[\\:.{}])+(\.([^\\:.{}]|\\[\\:.{}])+)*$
+                                type: string
+                            required:
+                            - key
+                            - provider
+                            - selector
+                            type: object
+                        type: object
+                        x-kubernetes-validations:
+                        - message: exactly one of the fields in [fromSecret fromVault]
+                            must be set
+                          rule: (has(self.fromSecret)?1:0)+(has(self.fromVault)?1:0)
+                            == 1
+                      secretAccessKey:
+                        description: CredentialSource is where to read a value from.
+                        properties:
+                          fromSecret:
+                            description: |-
+                              FromSecret reads the value from a Secret in the namespace of the
+                              Replication.
+                            properties:
+                              key:
+                                description: Key in the data of the Secret.
+                                maxLength: 253
+                                minLength: 1
+                                pattern: ^[-._a-zA-Z0-9]+$
+                                type: string
+                              name:
+                                description: Name of the Secret.
+                                maxLength: 253
+                                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                type: string
+                            required:
+                            - key
+                            - name
+                            type: object
+                          fromVault:
+                            description: FromVault reads the value from Vault or OpenBao.
+                            properties:
+                              key:
+                                description: |-
+                                  Key is the path of the secret in the mount of the provider, e.g.
+                                  "backups/account-a".
+                                maxLength: 1024
+                                minLength: 1
+                                pattern: ^/?([^\\:{}/]|\\[\\:.{}])+(/([^\\:{}/]|\\[\\:.{}])+)*$
+                                type: string
+                                x-kubernetes-validations:
+                                - message: key must not contain the path segments
+                                    '.' and '..'
+                                  rule: '!self.split(''/'').exists(s, s.replace(''\\.'',
+                                    ''.'') in [''.'', ''..''])'
+                              provider:
+                                description: Provider is a name from credentialProviders
+                                  in the Chorus worker config.
+                                maxLength: 253
+                                minLength: 1
+                                pattern: ^[^:{}\s]([^:{}]*[^:{}\s])?$
+                                type: string
+                              selector:
+                                description: |-
+                                  Selector is the field of the secret, e.g. "secret-key". A dot selects a
+                                  nested field.
+                                maxLength: 1024
+                                minLength: 1
+                                pattern: ^([^\\:.{}]|\\[\\:.{}])+(\.([^\\:.{}]|\\[\\:.{}])+)*$
+                                type: string
+                            required:
+                            - key
+                            - provider
+                            - selector
+                            type: object
+                        type: object
+                        x-kubernetes-validations:
+                        - message: exactly one of the fields in [fromSecret fromVault]
+                            must be set
+                          rule: (has(self.fromSecret)?1:0)+(has(self.fromVault)?1:0)
+                            == 1
+                    required:
+                    - accessKeyID
+                    - secretAccessKey
+                    type: object
+                  storage:
+                    description: Storage is the name of an S3 storage in the Chorus
+                      config.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[^:]+$
+                    type: string
+                required:
+                - credentials
+                - storage
+                type: object
+                x-kubernetes-validations:
+                - message: 'to is immutable: delete the resource and create it again,
+                    but not during a restore. The copied data stays'
+                  rule: self == oldSelf
+            required:
+            - from
+            - mode
+            - to
+            type: object
+            x-kubernetes-validations:
+            - message: from and to must be different storages
+              rule: self.from.storage != self.to.storage
+            - message: restore is only possible in mode Backup
+              rule: '!has(self.restore) || self.mode == ''Backup'''
+            - message: to.bucket is only possible together with from.bucket
+              rule: '!has(self.to.bucket) || has(self.from.bucket)'
+          status:
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              currentRun:
+                description: CurrentRun is the last started run, also after it is
+                  done.
+                properties:
+                  doneAt:
+                    description: |-
+                      DoneAt is when the run was found done. It is not set if the run is not done
+                      or was interrupted.
+                    format: date-time
+                    type: string
+                  listingsFailed:
+                    description: |-
+                      ListingsFailed is the number of buckets that could not be created and of
+                      object listings that could not be completed. In mode Restore, also of
+                      buckets whose settings could not be restored. The errors are in the Chorus
+                      worker log.
+                    format: int64
+                    type: integer
+                  mode:
+                    description: Mode is Restore for a run that copies a backup back
+                      to the source.
+                    enum:
+                    - Backup
+                    - Migration
+                    - Restore
+                    type: string
+                  objectsFailed:
+                    description: |-
+                      ObjectsFailed is the number of objects that could not be copied. The
+                      errors are in the Chorus worker log.
+                    format: int64
+                    type: integer
+                  objectsPending:
+                    description: |-
+                      ObjectsPending is the approximate number of objects that are found but not
+                      processed yet. It can grow while the source is still being listed.
+                    format: int64
+                    type: integer
+                  startedAt:
+                    format: date-time
+                    type: string
+                  state:
+                    description: |-
+                      State is Running until doneAt is set, also while the replication is paused.
+                      Then it is Succeeded if objectsFailed and listingsFailed are 0, otherwise
+                      Failed.
+                    enum:
+                    - Running
+                    - Succeeded
+                    - Failed
+                    type: string
+                required:
+                - listingsFailed
+                - mode
+                - objectsFailed
+                - objectsPending
+                - startedAt
+                - state
+                type: object
+              lastHandledRestart:
+                description: |-
+                  LastHandledRestart is the last value of the annotation
+                  chorus.clyso.com/restart that is handled: a run was started after it was set.
+                type: string
+              lastSuccessfulBackup:
+                description: |-
+                  LastSuccessfulBackup is when the last finished backup run without failures
+                  started. Later changes may be missing in the backup. It is calculated from
+                  the runs that Chorus knows, so it is not set after the Redis data of Chorus
+                  is lost, until the next successful run.
+                format: date-time
+                type: string
+              observedGeneration:
+                description: |-
+                  ObservedGeneration is the generation of the spec that the status is based
+                  on.
+                format: int64
+                type: integer
+              pastRuns:
+                description: PastRuns are the runs before the current one, the latest
+                  first.
+                items:
+                  description: Run copies all data that exists when it starts.
+                  properties:
+                    doneAt:
+                      description: |-
+                        DoneAt is when the run was found done. It is not set if the run is not done
+                        or was interrupted.
+                      format: date-time
+                      type: string
+                    listingsFailed:
+                      description: |-
+                        ListingsFailed is the number of buckets that could not be created and of
+                        object listings that could not be completed. In mode Restore, also of
+                        buckets whose settings could not be restored. The errors are in the Chorus
+                        worker log.
+                      format: int64
+                      type: integer
+                    mode:
+                      description: Mode is Restore for a run that copies a backup
+                        back to the source.
+                      enum:
+                      - Backup
+                      - Migration
+                      - Restore
+                      type: string
+                    objectsFailed:
+                      description: |-
+                        ObjectsFailed is the number of objects that could not be copied. The
+                        errors are in the Chorus worker log.
+                      format: int64
+                      type: integer
+                    startedAt:
+                      format: date-time
+                      type: string
+                  required:
+                  - listingsFailed
+                  - mode
+                  - objectsFailed
+                  - startedAt
+                  type: object
+                maxItems: 10
+                type: array
+                x-kubernetes-list-type: atomic
+              user:
+                description: |-
+                  User is the Chorus user of the replication, for example in logs and in the
+                  web UI. Replications of a namespace with the same storages and credential
+                  references have the same user.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

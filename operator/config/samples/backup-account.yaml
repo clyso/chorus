@@ -1,0 +1,47 @@
+# Backs up all buckets that the source credentials can list, also those created later.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: account-b-source
+  namespace: backups
+stringData:
+  access-key: <key>
+  secret-key: <secret>
+---
+# Use separate backup credentials for each account: a restore copies back all
+# buckets that they can list.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: account-b-backup
+  namespace: backups
+stringData:
+  access-key: <key>
+  secret-key: <secret>
+---
+apiVersion: chorus.clyso.com/v1alpha1
+kind: Replication
+metadata:
+  name: account-b
+  namespace: backups
+spec:
+  mode: Backup
+  from:
+    storage: main-rgw  # a name from storage.storages in the Helm values
+    credentials:
+      accessKeyID:
+        fromSecret: {name: account-b-source, key: access-key}
+      secretAccessKey:
+        fromSecret: {name: account-b-source, key: secret-key}
+  to:
+    storage: backup-s3
+    credentials:
+      accessKeyID:
+        fromSecret: {name: account-b-backup, key: access-key}
+      secretAccessKey:
+        fromSecret: {name: account-b-backup, key: secret-key}
+  schedule: "0 1 * * *"  # in UTC
+  options:
+    versioning: true  # default: only the latest version
+    lifecycle: true  # default: false
+    policy: true  # default: false
