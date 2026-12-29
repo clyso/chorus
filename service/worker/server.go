@@ -141,6 +141,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	lockRedis := util.NewRedis(conf.Redis, conf.Redis.LockDB)
 	defer lockRedis.Close()
 	replicationStatusLocker := store.NewReplicationStatusLocker(lockRedis, conf.Lock.Overlap)
+	diffLocker := store.NewDiffLocker(lockRedis, conf.Lock.Overlap)
 	userLocker := store.NewUserLocker(lockRedis, conf.Lock.Overlap)
 	objectLocker := store.NewObjectLocker(lockRedis, conf.Lock.Overlap)
 	bucketLocker := store.NewBucketLocker(lockRedis, conf.Lock.Overlap)
@@ -153,7 +154,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	}
 	versionedMigrationSvc := handler.NewVersionedMigrationSvc(copySvc, objectVersionInfoStore, objectLocker)
 
-	checkSvc := handler.NewDiffSvc(confRedis, clientRegistry, queueSvc, copySvc, objectLocker, limiter)
+	checkSvc := handler.NewDiffSvc(confRedis, clientRegistry, queueSvc, copySvc, objectLocker, diffLocker, limiter)
 
 	notificationSvc := notifications.NewService(clientRegistry)
 	workerSvc := handler.New(conf.Worker, credsSvc, clientRegistry, versionSvc, copySvc, queueSvc, limiter, objectListStateStore, objectLocker, bucketLocker, replicationStatusLocker, versionedMigrationSvc,

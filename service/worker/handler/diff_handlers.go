@@ -20,8 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"runtime/debug"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/v9"
@@ -307,6 +309,7 @@ type DiffSvc struct {
 	copySvc           copy.CopySvc
 	limit             ratelimit.RPM
 	objectLocker      *store.ObjectLocker
+	diffLocker        *store.DiffLocker
 	idStore           *store.DiffIDStore
 	settingsStore     *store.DiffSettingsStore
 	listStateStore    *store.DiffListStateStore
@@ -320,10 +323,11 @@ type DiffSvc struct {
 }
 
 func NewDiffSvc(redisClient redis.Cmdable, clients objstore.Clients, queueSvc tasks.QueueService,
-	copySvc copy.CopySvc, objectLocker *store.ObjectLocker, limit ratelimit.RPM) *DiffSvc {
+	copySvc copy.CopySvc, objectLocker *store.ObjectLocker, diffLocker *store.DiffLocker, limit ratelimit.RPM) *DiffSvc {
 	return &DiffSvc{
 		copySvc:           copySvc,
 		objectLocker:      objectLocker,
+		diffLocker:        diffLocker,
 		limit:             limit,
 		idStore:           store.NewDiffIDStore(redisClient),
 		settingsStore:     store.NewDiffSettingsStore(redisClient),
@@ -497,7 +501,31 @@ func (r *DiffSvc) AccountObjectVersions(ctx context.Context, diffID entity.DiffI
 	return nil
 }
 
+func (r *DiffSvc) withDiffLock(ctx context.Context, id entity.DiffID, work func() error) error {
+	lock, err := r.diffLocker.Lock(ctx, id)
+	if err != nil {
+		return fmt.Errorf("unable to acquire diff lock: %w", err)
+	}
+	defer lock.Release(ctx)
+
+	return lock.Do(ctx, time.Second, func() (err error) {
+		// Lock.Do runs the callback in a separate goroutine, outside gRPC's panic recovery.
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("%w: panic: %v\n%s", dom.ErrInternal, p, debug.Stack())
+			}
+		}()
+		return work()
+	})
+}
+
 func (r *DiffSvc) DeleteDiff(ctx context.Context, id entity.DiffID) error {
+	return r.withDiffLock(ctx, id, func() error {
+		return r.deleteDiff(ctx, id)
+	})
+}
+
+func (r *DiffSvc) deleteDiff(ctx context.Context, id entity.DiffID) error {
 	tokens, err := store.DiffIDToTokensConverter(id)
 	if err != nil {
 		return fmt.Errorf("unable to make tokens out of diff id: %w", err)
@@ -528,7 +556,7 @@ func (r *DiffSvc) DeleteDiff(ctx context.Context, id entity.DiffID) error {
 	return nil
 }
 
-func (r *DiffSvc) RegisterDiff(ctx context.Context, id entity.DiffID, settings entity.DiffSettings) error {
+func (r *DiffSvc) registerDiff(ctx context.Context, id entity.DiffID, settings entity.DiffSettings) error {
 	_, settingsErr := r.settingsStore.Get(ctx, id)
 	if settingsErr != nil && !errors.Is(settingsErr, dom.ErrNotFound) {
 		return fmt.Errorf("unable to get diff settings: %w", settingsErr)
@@ -718,7 +746,14 @@ func (r *DiffSvc) GetDiffReportEntries(ctx context.Context, id entity.DiffID, cu
 }
 
 func (r *DiffSvc) StartDiff(ctx context.Context, id entity.DiffID, settings entity.DiffSettings) error {
-	if err := r.RegisterDiff(ctx, id, settings); err != nil {
+	// Purge must not remove the registration while the first task is being submitted.
+	return r.withDiffLock(ctx, id, func() error {
+		return r.startDiff(ctx, id, settings)
+	})
+}
+
+func (r *DiffSvc) startDiff(ctx context.Context, id entity.DiffID, settings entity.DiffSettings) error {
+	if err := r.registerDiff(ctx, id, settings); err != nil {
 		return fmt.Errorf("unable to register diff: %w", err)
 	}
 
@@ -737,20 +772,22 @@ func (r *DiffSvc) StartDiff(ctx context.Context, id entity.DiffID, settings enti
 }
 
 func (r *DiffSvc) RestartDiff(ctx context.Context, id entity.DiffID) error {
-	status, err := r.GetDiffStatus(ctx, id)
-	if err != nil {
-		return fmt.Errorf("unable to get diff status: %w", err)
-	}
+	return r.withDiffLock(ctx, id, func() error {
+		status, err := r.GetDiffStatus(ctx, id)
+		if err != nil {
+			return fmt.Errorf("unable to get diff status: %w", err)
+		}
 
-	if err := r.DeleteDiff(ctx, id); err != nil {
-		return fmt.Errorf("unable to delete diff: %w", err)
-	}
+		if err := r.deleteDiff(ctx, id); err != nil {
+			return fmt.Errorf("unable to delete diff: %w", err)
+		}
 
-	if err := r.StartDiff(ctx, id, status.Check.Settings); err != nil {
-		return fmt.Errorf("unable to start diff: %w", err)
-	}
+		if err := r.startDiff(ctx, id, status.Check.Settings); err != nil {
+			return fmt.Errorf("unable to start diff: %w", err)
+		}
 
-	return nil
+		return nil
+	})
 }
 
 func (r *DiffSvc) FixDiff(ctx context.Context, id entity.DiffID, source entity.DiffLocation, storageType dom.StorageType) error {
