@@ -31,6 +31,7 @@ For more details, see:
 - [Worker](./service/worker)
 - [Management CLI](./tools/chorctl)
 - [Web UI](./ui)
+- [Kubernetes operator](./docs/operator.md)
 - [Standalone](./service/standalone) - all-in-one binary. Local playground with zero dependencies.
 
 ## Documentation
@@ -40,6 +41,7 @@ For more details, see:
 - Before a migration: [what is copied, and what is not](./docs/migration-scope.md).
 - [Backup and restore](./docs/backup-restore.md).
 - [Encrypting objects during replication](./docs/encrypted-backup.md).
+- [Kubernetes operator](./docs/operator.md): backups and migrations as Kubernetes resources.
 
 ## Quick start
 
@@ -90,13 +92,14 @@ Multi-platform images are available at:
 - `harbor.clyso.com/chorus/proxy`
 - `harbor.clyso.com/chorus/worker`
 - `harbor.clyso.com/chorus/web-ui`
+- `harbor.clyso.com/chorus/operator`
 
 Example:
 ```shell
 docker run -v /path/to/worker.yaml:/bin/config/config.yaml harbor.clyso.com/chorus/worker
 ```
 
-Built from [Dockerfile](./Dockerfile) and [ui/Dockerfile](./ui/Dockerfile).
+Built from [Dockerfile](./Dockerfile), [ui/Dockerfile](./ui/Dockerfile) and [operator/Dockerfile](./operator/Dockerfile).
 
 See also [docker-compose](./docker-compose) example.
 
@@ -109,7 +112,7 @@ The chart source is located in [deploy/chorus](./deploy/chorus).
 
 See Helm example values in [deploy/chorus/examples/](./deploy/chorus/examples/).
 
-Proxy and worker expose Prometheus metrics - see [exposed metrics](./deploy/chorus/README.md#exposed-metrics).
+Proxy, worker and operator expose Prometheus metrics - see [exposed metrics](./deploy/chorus/README.md#exposed-metrics).
 
 ## Develop
 
