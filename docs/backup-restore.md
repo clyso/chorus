@@ -80,7 +80,7 @@ S3 has no way to set the owner or the version ID of an object. Ceph RGW allows i
 
 Otherwise Chorus owns the objects it writes. The restored ACL gives the original owner access, and versions are restored in the same order with new IDs.
 
-A system user can read and write all data of the storage. It lists only its own buckets, so a user-level backup with a system user on the source does not include the buckets of other users. Use bucket-level backups for them.
+A system user can read and write all data of the storage. It lists only its own buckets, so a user-level backup with a system user on the source does not include the buckets of other users. Use bucket-level backups for them. The exception is an RGW account: a system user created inside it (`--account-id`) lists all buckets of the account.
 
 ## Check the progress
 
