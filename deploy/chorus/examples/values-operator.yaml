@@ -1,0 +1,41 @@
+# Example: Kubernetes operator
+# Define backups and migrations as Replication resources, e.g. in git.
+#
+# Create the namespace of the resources before the installation:
+#   kubectl create namespace backups
+
+operator:
+  enabled: true
+  # The release namespace is always watched
+  watchNamespaces:
+    - backups
+
+# Required by the operator
+dynamicCredentials:
+  enabled: true
+  # Secret with the key master-password, used to encrypt credentials in Redis
+  existingSecret: "chorus-master-password"
+
+# Storages stay in the values. Their credentials come from the resources.
+storage:
+  storages:
+    main-rgw:
+      type: S3
+      address: s3.example.com
+      provider: Ceph  # Ceph, Minio, or Other
+      isSecure: true
+
+    backup-s3:
+      type: S3
+      address: s3-backup.example.com
+      provider: Other
+      isSecure: true
+      # defaultRegion: garage  # if the storage accepts only its own region
+
+# Backups do not need the proxy. To turn it on later, all resources must be
+# created again, see docs/operator.md.
+proxy:
+  enabled: false
+
+# After the installation, create a backup. Samples:
+# https://github.com/clyso/chorus/tree/main/operator/config/samples

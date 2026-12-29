@@ -1,0 +1,113 @@
+{{- if include "chorus.operatorEnabled" . }}
+{{- if not .Values.dynamicCredentials.enabled }}
+{{- fail "operator.enabled requires dynamicCredentials.enabled: true" }}
+{{- end }}
+{{- if not .Values.worker.config.api.enabled }}
+{{- fail "operator.enabled requires worker.config.api.enabled: true" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "chorus.fullname" . }}-operator
+  labels:
+    {{- include "chorus.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+  {{- with (include "chorus.annotations" (list dict .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.operator.replicas }}
+  selector:
+    matchLabels:
+      {{- include "chorus.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: operator
+  template:
+    metadata:
+      labels:
+        {{- include "chorus.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: operator
+        {{- with (include "chorus.podLabels" (list .Values.operator.podLabels .)) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      {{- $podAnnotations := include "chorus.annotations" (list .Values.operator.podAnnotations .) }}
+      {{- if or .Values.metrics.enabled $podAnnotations }}
+      annotations:
+        {{- if .Values.metrics.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: {{ include "chorus.metricsPort" . | quote }}
+        {{- end }}
+        {{- with $podAnnotations }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "chorus.operatorServiceAccountName" . }}
+      {{- with .Values.operator.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: operator
+          image: "{{ .Values.operator.image.repository }}:{{ .Values.operator.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.operator.image.pullPolicy }}
+          {{- with .Values.operator.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args:
+            - --chorus-address={{ include "chorus.fullname" . }}-grpc:{{ .Values.worker.grpcService.port }}
+            - --namespace={{ .Release.Namespace }}
+            - --watch-namespaces={{ include "chorus.operatorNamespaces" . | fromJsonArray | join "," }}
+            - --credentials-secret={{ include "chorus.operatorCredentialsSecretName" . }}
+            - --credentials-provider={{ include "chorus.operatorCredentialsProvider" . }}
+            - --metrics-bind-address={{ if .Values.metrics.enabled }}:{{ include "chorus.metricsPort" . }}{{ else }}0{{ end }}
+            - --health-probe-bind-address=:8081
+            - --leader-elect
+          ports:
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ include "chorus.metricsPort" . }}
+              protocol: TCP
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          {{- with .Values.operator.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- $nodeSelector := include "chorus.nodeSelector" (list .Values.operator.nodeSelector .Values.global.nodeSelector) }}
+      {{- if $nodeSelector }}
+      nodeSelector:
+        {{- $nodeSelector | nindent 8 }}
+      {{- end }}
+      {{- $tolerations := include "chorus.tolerations" (list .Values.operator.tolerations .Values.global.tolerations) }}
+      {{- if $tolerations }}
+      tolerations:
+        {{- $tolerations | nindent 8 }}
+      {{- end }}
+      {{- $affinity := include "chorus.affinity" (list .Values.operator.affinity .Values.global.affinity) }}
+      {{- if $affinity }}
+      affinity:
+        {{- $affinity | nindent 8 }}
+      {{- end }}
+{{- end }}

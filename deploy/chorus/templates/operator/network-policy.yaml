@@ -1,0 +1,79 @@
+{{- if and (include "chorus.operatorEnabled" .) .Values.operator.networkPolicy.enabled }}
+{{- $policy := .Values.operator.networkPolicy }}
+{{- $api := .Values.worker.config.api }}
+{{- $webhook := $api.webhook | default dict }}
+{{- $metrics := .Values.worker.config.metrics | default dict }}
+{{- $restPort := $api.httpPort | default 9671 }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "chorus.fullname" . }}-worker
+  labels:
+    {{- include "chorus.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+  {{- with (include "chorus.annotations" (list dict .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "chorus.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  policyTypes:
+    - Ingress
+  ingress:
+    # Management API
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "chorus.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: operator
+        {{- if .Values.ui.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "chorus.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: ui
+        {{- end }}
+        {{- with $policy.apiFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - port: {{ $api.grpcPort | default 9670 }}
+          protocol: TCP
+        - port: {{ $restPort }}
+          protocol: TCP
+    {{- if .Values.ingress.api.enabled }}
+    # API ingress
+    - ports:
+        - port: {{ $restPort }}
+          protocol: TCP
+      {{- with $policy.apiIngressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if $webhook.enabled }}
+    # Webhooks
+    - ports:
+        {{- if gt (int ($webhook.grpcPort | default 0)) 0 }}
+        - port: {{ $webhook.httpPort }}
+          protocol: TCP
+        - port: {{ $webhook.grpcPort }}
+          protocol: TCP
+        {{- else }}
+        - port: {{ $restPort }}
+          protocol: TCP
+        {{- end }}
+      {{- with $policy.webhookFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if or .Values.metrics.enabled $metrics.enabled }}
+    # Metrics
+    - ports:
+        - port: {{ .Values.metrics.enabled | ternary (include "chorus.metricsPort" .) ($metrics.port | default (include "chorus.metricsPort" .)) }}
+          protocol: TCP
+    {{- end }}
+{{- end }}

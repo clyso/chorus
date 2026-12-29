@@ -12,7 +12,7 @@ metadata:
 data:
   config.yaml: |
     {{- /* Worker-specific config */}}
-    {{- .Values.worker.config | toYaml | nindent 4 }}
+    {{- include "chorus.componentConfig" (list "worker" .) | nindent 4 }}
 
     {{- /* Features */}}
     features:

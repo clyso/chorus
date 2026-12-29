@@ -15,7 +15,7 @@ metadata:
 {{ ternary "stringData" "data" $hasCredentials }}:
   config.yaml: |
     {{- /* Proxy-specific config */}}
-    {{- .Values.proxy.config | toYaml | nindent 4 }}
+    {{- include "chorus.componentConfig" (list "proxy" .) | nindent 4 }}
 
     {{- /* Features */}}
     features:
