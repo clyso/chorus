@@ -213,11 +213,18 @@ func (h *diffHandlers) validateStorageLocations(locations []*pb.MigrateLocation,
 		return fmt.Errorf("%w: at least 2 migration locations should be provided", dom.ErrInvalidArg)
 	}
 
+	seen := make(map[entity.DiffLocation]int, len(locations))
 	var prevStorageType dom.StorageType
 	for idx, location := range locations {
 		if err := validateDiffLocation(idx, location); err != nil {
 			return fmt.Errorf("%w: %w", dom.ErrInvalidArg, err)
 		}
+		loc := entity.NewDiffLocation(location.Storage, location.Bucket)
+		if first, ok := seen[loc]; ok {
+			return fmt.Errorf("%w: location %d duplicates location %d", dom.ErrInvalidArg, idx, first)
+		}
+		seen[loc] = idx
+
 		storType, ok := h.credsSvc.Storages()[location.Storage]
 		if !ok {
 			return fmt.Errorf("%w: storage %q not found in config", dom.ErrNotFound, location.Storage)
