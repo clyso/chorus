@@ -106,6 +106,19 @@ func NewReplicationStatusLocker(client redis.Cmdable, overlap time.Duration) *Re
 	}
 }
 
+type DiffLocker struct {
+	RedisIDKeyLocker[entity.DiffID]
+}
+
+func NewDiffLocker(client redis.Cmdable, overlap time.Duration) *DiffLocker {
+	return &DiffLocker{
+		*NewRedisIDKeyLocker[entity.DiffID](
+			client, "lk:diff",
+			DiffIDToTokensConverter, TokensToDiffIDConverter,
+			overlap),
+	}
+}
+
 type UserLocker struct {
 	RedisIDKeyLocker[string]
 }

@@ -129,6 +129,69 @@ func diffReports() (entity.DiffID, entity.DiffID) {
 	return entity.NewDiffID(main, east), entity.NewDiffID(main, east, entity.NewDiffLocation("west", "archive"))
 }
 
+type diffQueueHook struct {
+	tasks.QueueService
+	beforeEnqueue func()
+}
+
+func (q diffQueueHook) EnqueueTask(ctx context.Context, task any) error {
+	q.beforeEnqueue()
+	return q.QueueService.EnqueueTask(ctx, task)
+}
+
+func TestStartDiffExcludesPurgeUntilEnqueued(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	inspector := asynq.NewInspectorFromRedisClient(client)
+	queue := tasks.NewQueueService(asynq.NewClientFromRedisClient(client), inspector)
+	other := NewDiffSvc(client, nil, queue, nil, nil, store.NewDiffLocker(client, 0), nil)
+
+	pair, triple := diffReports()
+	original := entity.NewDiffSettings(diffUser, false, false, false)
+	replacement := entity.NewDiffSettings(diffUser, false, true, true)
+
+	var (
+		purgeErr    error
+		restartErr  error
+		startErr    error
+		neighborErr error
+	)
+	hook := diffQueueHook{
+		QueueService: queue,
+		beforeEnqueue: func() {
+			purgeErr = other.DeleteDiff(ctx, pair)
+			restartErr = other.RestartDiff(ctx, pair)
+			startErr = other.StartDiff(ctx, pair, replacement)
+			neighborErr = other.StartDiff(ctx, triple, original)
+		},
+	}
+	first := NewDiffSvc(client, nil, hook, nil, nil, store.NewDiffLocker(client, 0), nil)
+
+	t.Log("issuing competing commands between registration and the first enqueue")
+	r.NoError(first.StartDiff(ctx, pair, original))
+	var contention *dom.ErrRateLimitExceeded
+	r.ErrorAs(purgeErr, &contention, "purge")
+	r.ErrorAs(restartErr, &contention, "recheck")
+	r.ErrorAs(startErr, &contention, "duplicate start")
+	status, err := other.GetDiffStatus(ctx, pair)
+	r.NoError(err)
+	r.Equal(original, status.Check.Settings)
+
+	r.NoError(neighborErr)
+	status, err = other.GetDiffStatus(ctx, triple)
+	r.NoError(err)
+	r.Equal(original, status.Check.Settings)
+
+	t.Log("purging the submitted check and rechecking its replacement")
+	r.NoError(other.DeleteDiff(ctx, pair))
+	r.NoError(other.StartDiff(ctx, pair, replacement))
+	r.NoError(other.RestartDiff(ctx, pair))
+	status, err = other.GetDiffStatus(ctx, pair)
+	r.NoError(err)
+	r.Equal(replacement, status.Check.Settings)
+}
+
 type versionCopyWorkers struct {
 	diff      *DiffCtrl
 	migration *svc
@@ -150,7 +213,7 @@ func newVersionCopyWorkers(t *testing.T) *versionCopyWorkers {
 		versionedSvc: NewVersionedMigrationSvc(history, store.NewObjectVersionInfoStore(client), locker),
 		limit:        limit,
 	}
-	diff := NewDiffSvc(client, nil, queue, history, locker, limit)
+	diff := NewDiffSvc(client, nil, queue, history, locker, store.NewDiffLocker(client, 0), limit)
 
 	return &versionCopyWorkers{
 		diff:      NewDiffCtrl(diff, nil, nil),
@@ -429,7 +492,7 @@ func TestDiffRejectsMalformedComparisonEntry(t *testing.T) {
 	r := require.New(t)
 	ctx := t.Context()
 	client := testutil.SetupRedis(t)
-	svc := NewDiffSvc(client, nil, nil, nil, nil, nil)
+	svc := NewDiffSvc(client, nil, nil, nil, nil, nil, nil)
 
 	pair, _ := diffReports()
 	source := entity.NewDiffLocation(diffSource, diffOrigin)
