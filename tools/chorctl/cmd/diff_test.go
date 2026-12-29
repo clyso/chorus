@@ -219,6 +219,70 @@ src:two, dst:two, archive:two     unavailable     -
 	}
 }
 
+func TestDiffCLIReport(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+
+	backend := &diffTestServer{
+		report: &pb.DiffCheck{
+			Ready: true,
+			Locations: []*pb.MigrateLocation{
+				{
+					Storage: diffTestTargetStorage,
+					Bucket:  diffTestBucket,
+				},
+				{
+					Storage: diffTestSourceStorage,
+					Bucket:  diffTestBucket,
+				},
+				{
+					Storage: diffTestSourceStorage,
+					Bucket:  "two",
+				},
+			},
+		},
+		entries: []*pb.DiffCheckReportEntry{
+			{
+				Object: "notes.txt",
+				Size:   21,
+				Etag:   "abc",
+				StorageEntries: []*pb.DiffCheckStorageEntry{
+					{
+						Storage: diffTestSourceStorage,
+						Bucket:  diffTestBucket,
+					},
+				},
+			},
+			{
+				Object: "shared.txt",
+				Size:   6,
+				Etag:   "def",
+				StorageEntries: []*pb.DiffCheckStorageEntry{
+					{
+						Storage: diffTestSourceStorage,
+						Bucket:  "two",
+					},
+					{
+						Storage: diffTestTargetStorage,
+						Bucket:  diffTestBucket,
+					},
+				},
+			},
+		},
+	}
+	server, err := newDiffTestGateway(ctx, backend)
+	r.NoError(err)
+	t.Cleanup(server.Close)
+
+	out, err := runTestChorctl(t, server.URL, "diff", "report", diffTestSource, "src:two", diffTestTarget)
+	r.NoError(err, out)
+	_, table, _ := strings.Cut(out, "\n\n")
+	r.Equal(`PATH           SIZE      ETAG      dst:one     src:one     src:two
+notes.txt      21        abc       X           ✓           X
+shared.txt     6         def       ✓           X           ✓
+`, table)
+}
+
 func TestDiffCLIErrors(t *testing.T) {
 	r := require.New(t)
 	ctx := t.Context()
@@ -312,6 +376,7 @@ type diffTestServer struct {
 
 	checks     []*pb.DiffCheck
 	report     *pb.DiffCheck
+	entries    []*pb.DiffCheckReportEntry
 	startErr   error
 	fixErr     error
 	entriesErr error
@@ -338,7 +403,9 @@ func (s *diffTestServer) GetReport(_ context.Context, req *pb.DiffCheckRequest) 
 
 func (s *diffTestServer) GetReportEntries(_ context.Context, req *pb.GetDiffCheckReportEntriesRequest) (*pb.GetDiffCheckReportEntriesResponse, error) {
 	s.recordRequest(req)
-	return &pb.GetDiffCheckReportEntriesResponse{}, s.entriesErr
+	return &pb.GetDiffCheckReportEntriesResponse{
+		Entries: s.entries,
+	}, s.entriesErr
 }
 
 func (s *diffTestServer) DeleteReport(_ context.Context, req *pb.DiffCheckRequest) (*emptypb.Empty, error) {

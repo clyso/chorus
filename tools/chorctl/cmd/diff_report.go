@@ -59,11 +59,6 @@ chorctl diff report oldstorage:bucket newstorage:altbucket`,
 			api.PrintGrpcError(fmt.Errorf("unable to get saved diff report for %s: %w", strings.Join(args, " "), err))
 		}
 
-		storages := make([]string, 0, len(res.Check.Locations))
-		for _, location := range res.Check.Locations {
-			storages = append(storages, location.Storage)
-		}
-
 		// io.Writer, minwidth, tabwidth, padding int, padchar byte, flags uint
 		w := tabwriter.NewWriter(os.Stdout, 10, 1, 1, ' ', 0)
 		fmt.Fprintln(w, api.DiffReportBrief(res.Check))
@@ -80,7 +75,7 @@ chorctl diff report oldstorage:bucket newstorage:altbucket`,
 		withEtags := !res.Check.IgnoreEtags && !res.Check.IgnoreSizes
 
 		w = tabwriter.NewWriter(os.Stdout, 10, 1, 5, ' ', 0)
-		fmt.Fprintln(w, api.DiffReportHeader(storages, res.Check.Versioned, withSizes, withEtags))
+		fmt.Fprintln(w, api.DiffReportHeader(res.Check.Locations, res.Check.Versioned, withSizes, withEtags))
 
 		pageSize := uint64(10)
 		cursor := uint64(0)
@@ -96,7 +91,7 @@ chorctl diff report oldstorage:bucket newstorage:altbucket`,
 			}
 
 			for _, entry := range page.Entries {
-				fmt.Fprintln(w, api.DiffReportRow(storages, entry, res.Check.Versioned, withSizes, withEtags))
+				fmt.Fprintln(w, api.DiffReportRow(res.Check.Locations, entry, res.Check.Versioned, withSizes, withEtags))
 			}
 
 			if page.Cursor == 0 {
