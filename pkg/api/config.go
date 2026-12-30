@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/clyso/chorus/pkg/notifications"
 )
 
 type Config struct {
@@ -67,7 +69,7 @@ func (c *WebhookConfig) S3NotificationURL(storage string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return base + "/webhook/" + storage + "/s3-notifications", nil
+	return base + notifications.WebhookPath(storage), nil
 }
 
 func (c *WebhookConfig) SwiftWebhookURL(storage string) (string, error) {
