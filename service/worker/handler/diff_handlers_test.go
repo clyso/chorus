@@ -96,7 +96,7 @@ func (h *diffVersionHistory) GetLastMigratedVersionInfo(_ context.Context, user 
 	return entity.ObjectVersionInfo{Version: h.target[len(h.target)-1]}, nil
 }
 
-func (h *diffVersionHistory) PrepareVersion(_ context.Context, id entity.UniversalReplicationID, from, to copy.File, replace bool) (func() error, error) {
+func (h *diffVersionHistory) PrepareVersion(_ context.Context, id entity.UniversalReplicationID, from, to copy.File, replace bool) (*copy.PreparedVersion, error) {
 	if h.beforeCopy != nil {
 		before := h.beforeCopy
 		h.beforeCopy = nil
@@ -105,22 +105,28 @@ func (h *diffVersionHistory) PrepareVersion(_ context.Context, id entity.Univers
 		}
 	}
 
-	if from.Version == h.failVersion {
-		return nil, dom.ErrInternal
-	}
 	if id != diffObjectID().ReplicationID ||
 		from != copy.NewVersionedFile(diffSource, diffOrigin, diffKey, from.Version) ||
 		to != copy.NewVersionedFile(diffTarget, diffBackup, diffKey, from.Version) {
 		return nil, dom.ErrInvalidArg
 	}
-	return func() error {
-		if replace {
+
+	version := &copy.PreparedVersion{}
+	if replace {
+		version.ClearDestination = func() error {
 			h.clears++
 			h.target = nil
+			return nil
+		}
+	}
+	version.Write = func() error {
+		if from.Version == h.failVersion {
+			return dom.ErrInternal
 		}
 		h.target = append(h.target, from.Version)
 		return nil
-	}, nil
+	}
+	return version, nil
 }
 
 func diffObjectID() entity.VersionedObjectID {
@@ -563,9 +569,18 @@ func TestDiffFixVersionCopyRetry(t *testing.T) {
 	r.ErrorIs(w.diff.HandleDiffFixS3ListVersions(ctx, listing), dom.ErrInternal)
 	task := w.pending(t, tasks.DiffFixQueue(pair))
 
-	t.Log("retrying from the first version of the second page")
-	w.history.failVersion = want[CMaxBufferedMoveObjectVersions]
+	t.Log("the first write fails after clearing a different history")
+	w.history.target = []string{"obsolete"}
+	w.history.failVersion = want[0]
 	err := w.diff.HandleDiffFixS3CopyVersions(ctx, task)
+	r.ErrorIs(err, dom.ErrInternal)
+	r.NotErrorIs(err, asynq.SkipRetry)
+	r.Empty(w.history.target)
+	r.Equal(1, w.history.clears)
+
+	t.Log("the retry copies the first page before the next write fails")
+	w.history.failVersion = want[CMaxBufferedMoveObjectVersions]
+	err = w.diff.HandleDiffFixS3CopyVersions(ctx, task)
 	r.ErrorIs(err, dom.ErrInternal)
 	r.NotErrorIs(err, asynq.SkipRetry)
 	r.Equal(want[:CMaxBufferedMoveObjectVersions], w.history.target)
@@ -580,7 +595,7 @@ func TestDiffFixVersionCopyRetry(t *testing.T) {
 	r.Empty(ids)
 	r.NoError(w.diff.HandleDiffFixS3CopyVersions(ctx, task))
 	r.Equal(want, w.history.target)
-	r.Zero(w.history.clears)
+	r.Equal(1, w.history.clears)
 }
 
 type versionRemovalClient struct {
@@ -624,43 +639,18 @@ func (c *versionRemovalClient) RemoveVersionedObjects(_ context.Context, _ strin
 }
 
 func TestVersionRemovalRequiresCompleteListing(t *testing.T) {
-	photo := []objstore.NameAndVersion{
-		{
-			Name:    diffKey,
-			Version: "photo-v2",
-		},
-		{
-			Name:    diffKey,
-			Version: "photo-v1",
-		},
-	}
-	t.Run("migration", func(t *testing.T) {
-		r := require.New(t)
-		ctx := t.Context()
-		client := &versionRemovalClient{
-			versions:      photo,
-			failOnListing: 1,
-		}
-		to := copy.NewFile(diffTarget, diffBackup, diffKey)
-
-		remove, err := copy.PrepareVersionRemoval(ctx, client, to)
-		r.ErrorIs(err, io.ErrUnexpectedEOF)
-		r.Nil(remove)
-		r.Empty(client.removals)
-
-		remove, err = copy.PrepareVersionRemoval(ctx, client, to)
-		r.NoError(err)
-		r.NotNil(remove)
-		r.Empty(client.removals)
-		r.NoError(remove())
-		r.Len(client.removals, 1)
-		r.ElementsMatch(photo, client.removals[0])
-	})
-
-	t.Run("repair", func(t *testing.T) {
-		r := require.New(t)
-		ctx := t.Context()
-		notes := []objstore.NameAndVersion{
+	r := require.New(t)
+	ctx := t.Context()
+	client := &versionRemovalClient{
+		versions: []objstore.NameAndVersion{
+			{
+				Name:    diffKey,
+				Version: "photo-v2",
+			},
+			{
+				Name:    diffKey,
+				Version: "photo-v1",
+			},
 			{
 				Name:    diffNotesKey,
 				Version: "notes-v2",
@@ -669,24 +659,21 @@ func TestVersionRemovalRequiresCompleteListing(t *testing.T) {
 				Name:    diffNotesKey,
 				Version: "notes-v1",
 			},
-		}
-		client := &versionRemovalClient{
-			versions:      slices.Concat(photo, notes),
-			failOnListing: 2,
-		}
-		svc := NewDiffSvc(testutil.SetupRedis(t), client, nil, nil, nil, nil, nil)
-		pair, _ := diffReports()
-		fix := entity.NewDiffFixID(pair, entity.NewDiffLocation(diffTarget, diffBackup))
-		_, err := svc.fixRemoveSetStore.Add(ctx, fix, diffKey, diffNotesKey)
-		r.NoError(err)
+		},
+		failOnListing: 2,
+	}
+	svc := NewDiffSvc(testutil.SetupRedis(t), client, nil, nil, nil, nil, nil)
+	pair, _ := diffReports()
+	fix := entity.NewDiffFixID(pair, entity.NewDiffLocation(diffTarget, diffBackup))
+	_, err := svc.fixRemoveSetStore.Add(ctx, fix, diffKey, diffNotesKey)
+	r.NoError(err)
 
-		r.ErrorIs(svc.RemoveDiffObjects(ctx, fix, diffUser, true), io.ErrUnexpectedEOF)
-		r.Empty(client.removals)
+	r.ErrorIs(svc.RemoveDiffObjects(ctx, fix, diffUser, true), io.ErrUnexpectedEOF)
+	r.Empty(client.removals)
 
-		r.NoError(svc.RemoveDiffObjects(ctx, fix, diffUser, true))
-		r.Len(client.removals, 1)
-		r.ElementsMatch(client.versions, client.removals[0])
-	})
+	r.NoError(svc.RemoveDiffObjects(ctx, fix, diffUser, true))
+	r.Len(client.removals, 1)
+	r.ElementsMatch(client.versions, client.removals[0])
 }
 
 func TestDiffFixVersionListsOnRestart(t *testing.T) {

@@ -160,22 +160,25 @@ func copyVersionsFrom[ID any](ctx context.Context, copier copy.CopySvc, lock *st
 			fromFile := copy.NewVersionedFile(replicationID.FromStorage, replicationID.FromBucket, objectID.Name, info.Version)
 			toFile := copy.NewVersionedFile(replicationID.ToStorage, replicationID.ToBucket, objectID.Name, info.Version)
 
-			var replace func() error
+			var replacement *copy.PreparedVersion
 			err = lock.Do(ctx, objectLockRefreshInterval, func() error {
-				write, err := copier.PrepareVersion(ctx, objectID.ReplicationID, fromFile, toFile, resume.replace)
-				if err != nil || write == nil {
+				version, err := copier.PrepareVersion(ctx, objectID.ReplicationID, fromFile, toFile, resume.replace)
+				if err != nil || version == nil {
 					return err
 				}
-				if resume.replace {
-					replace = write
-					return nil
+				if version.ClearDestination == nil {
+					return version.Write()
 				}
-				return write()
+				replacement = version
+				return nil
 			})
-			if err == nil && replace != nil {
-				// Recheck ownership after the source stat and destination listing, before deleting any versions.
-				err = lock.Do(ctx, objectLockRefreshInterval, replace)
+			if err == nil && replacement != nil {
+				// The lock can expire while listing the history or waiting for the delete response.
+				if err := lock.Do(ctx, objectLockRefreshInterval, replacement.ClearDestination); err != nil {
+					return fmt.Errorf("unable to delete destination object: %w", err)
+				}
 				resume.replace = false
+				err = lock.Do(ctx, objectLockRefreshInterval, replacement.Write)
 			}
 			if err != nil {
 				return fmt.Errorf("unable to copy object: %w", err)

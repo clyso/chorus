@@ -218,7 +218,7 @@ func TestVersionedMigrationPreservesDestinationOnSourceLookupFailure(t *testing.
 	source := s3mem.New()
 	objects := gofakes3.New(source).Server()
 	var nextHead atomic.Int32
-	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	sourceHandler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		version := req.URL.Query().Get("versionId")
 		if req.Method == http.MethodHead && version != "" {
 			switch nextHead.Swap(0) {
@@ -236,9 +236,41 @@ func TestVersionedMigrationPreservesDestinationOnSourceLookupFailure(t *testing.
 		}
 		objects.ServeHTTP(w, req)
 	})
+
+	registry := &recordingS3Clients{
+		t:     t,
+		alias: policy.User,
+	}
+	destination := gofakes3.New(s3mem.New()).Server()
+	var denySecondPage atomic.Bool
+	var expireOnDelete atomic.Bool
+	var puts atomic.Int32
+	destinationHandler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		query := req.URL.Query()
+		switch {
+		case query.Has("versions") && denySecondPage.Load():
+			if query.Get("version-id-marker") != "" {
+				denySecondPage.Store(false)
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			query.Set("max-keys", "1")
+			req.URL.RawQuery = query.Encode()
+		case query.Has("delete"):
+			if expireOnDelete.Swap(false) {
+				clock.FastForward(time.Minute)
+			} else {
+				registry.offline.Store(true)
+				nextHead.Store(denySourceHead)
+			}
+		case req.Method == http.MethodPut:
+			puts.Add(1)
+		}
+		destination.ServeHTTP(w, req)
+	})
 	transfer := aclTransfer{
-		source:      newACLEndpoint(t, "", handler),
-		destination: newACLEndpoint(t, "", gofakes3.New(s3mem.New()).Server()),
+		source:      newACLEndpoint(t, "", sourceHandler),
+		destination: newACLEndpoint(t, "", destinationHandler),
 	}
 	transfer.connect(t, aclSigningKey, nil)
 	from, err := transfer.registry.AsS3(ctx, policy.FromStorage, policy.User)
@@ -254,23 +286,22 @@ func TestVersionedMigrationPreservesDestinationOnSourceLookupFailure(t *testing.
 		r.NoError(client.S3().MakeBucket(ctx, bucket, minio.MakeBucketOptions{}))
 		r.NoError(client.S3().EnableVersioning(ctx, bucket))
 	}
-	put := func(client s3client.Client, bucket, body string) minio.UploadInfo {
+	put := func(client s3client.Client, bucket, body string) entity.ObjectVersionInfo {
 		t.Helper()
 		data := strings.NewReader(body)
 		info, err := client.S3().PutObject(ctx, bucket, object.Name, data, data.Size(), minio.PutObjectOptions{})
 		r.NoError(err)
 		r.NotEmpty(info.VersionID)
 		r.NotEmpty(info.ETag)
-		return info
+		return entity.ObjectVersionInfo{
+			Version: info.VersionID,
+			Size:    uint64(len(body)),
+		}
 	}
 	first := put(from, policy.FromBucket, "first")
 	second := put(from, policy.FromBucket, "second")
 
-	registry := &recordingS3Clients{
-		Clients: transfer.registry,
-		t:       t,
-		alias:   policy.User,
-	}
+	registry.Clients = transfer.registry
 	copier := copy.NewS3CopySvc(1, transfer.creds, registry, metrics.NewS3Service(false), nil, "")
 	client := redis.NewClient(&redis.Options{Addr: clock.Addr()})
 	t.Cleanup(func() { r.NoError(client.Close()) })
@@ -278,44 +309,51 @@ func TestVersionedMigrationPreservesDestinationOnSourceLookupFailure(t *testing.
 	migration := NewVersionedMigrationSvc(copier, versions, store.NewObjectLocker(client, 0))
 	r.NoError(migration.ListVersions(ctx, object, policy))
 
+	pendingVersions := func() []entity.ObjectVersionInfo {
+		t.Helper()
+		pending, err := versions.GetAll(ctx, object)
+		r.NoError(err)
+		return pending
+	}
+	pending := pendingVersions()
+	r.ElementsMatch([]entity.ObjectVersionInfo{
+		first,
+		second,
+	}, pending)
+
 	t.Log("The source account is missing when the copy starts")
 	registry.failsAt = policy.FromStorage
 	registry.err = dom.ErrNotFound
 	r.ErrorIs(migration.MigrateVersions(ctx, policy, object), dom.ErrNotFound)
+	r.Equal(pending, pendingVersions())
 
-	original := put(to, policy.ToBucket, "original")
-	onlyVersion := func(client s3client.Client, bucket string) minio.ObjectInfo {
+	history := func(client s3client.Client, bucket string) []minio.ObjectInfo {
 		t.Helper()
 		list := minio.ListObjectsOptions{
 			Recursive:    true,
 			WithVersions: true,
 		}
 		rows := slices.Collect(client.S3().ListObjectsIter(ctx, bucket, list))
-		r.Len(rows, 1)
-		r.NoError(rows[0].Err)
-		r.NotEmpty(rows[0].ETag)
-		return rows[0]
+		for _, row := range rows {
+			r.NoError(row.Err)
+			r.NotEmpty(row.ETag)
+		}
+		return rows
 	}
-	requirePending := func() {
+	put(to, policy.ToBucket, "previous")
+	put(to, policy.ToBucket, "original")
+	original := history(to, policy.ToBucket)
+	r.Len(original, 2)
+	requireUnchanged := func() {
 		t.Helper()
-		r.Equal(original.VersionID, onlyVersion(to, policy.ToBucket).VersionID)
-		pending, err := versions.GetAll(ctx, object)
-		r.NoError(err)
-		r.Len(pending, 2)
-		r.ElementsMatch([]string{
-			first.VersionID,
-			second.VersionID,
-		}, []string{
-			pending[0].Version,
-			pending[1].Version,
-		})
+		r.Equal(original, history(to, policy.ToBucket))
+		r.Equal(pending, pendingVersions())
 	}
-	requirePending()
 
 	t.Log("The source credentials are unavailable when relisting before replacement")
 	registry.err = dom.ErrCredentialsUnavailable
 	r.ErrorIs(migration.MigrateVersions(ctx, policy, object), dom.ErrCredentialsUnavailable)
-	requirePending()
+	requireUnchanged()
 	registry.failsAt = ""
 
 	t.Log("Reject HEAD for the requested source version")
@@ -323,21 +361,41 @@ func TestVersionedMigrationPreservesDestinationOnSourceLookupFailure(t *testing.
 	var denied minio.ErrorResponse
 	r.ErrorAs(migration.MigrateVersions(ctx, policy, object), &denied)
 	r.Equal(http.StatusForbidden, denied.StatusCode)
-	requirePending()
+	requireUnchanged()
+
+	t.Log("Reject the second page of destination versions after listing one version")
+	denySecondPage.Store(true)
+	r.ErrorAs(migration.MigrateVersions(ctx, policy, object), &denied)
+	r.Equal(http.StatusForbidden, denied.StatusCode)
+	r.False(denySecondPage.Load())
+	requireUnchanged()
 
 	t.Log("Expire the destination lock during the source HEAD")
 	nextHead.Store(expireDestinationLock)
 	var busy *dom.ErrRateLimitExceeded
 	r.ErrorAs(migration.MigrateVersions(ctx, policy, object), &busy)
-	requirePending()
+	requireUnchanged()
 
-	t.Log("Remove the first requested version during the retry and copy the survivor")
+	t.Log("Expire the lock during removal and stop before writing the first version")
+	expireOnDelete.Store(true)
+	puts.Store(0)
+	r.ErrorAs(migration.MigrateVersions(ctx, policy, object), &busy)
+	r.Zero(puts.Load())
+	r.Empty(history(to, policy.ToBucket))
+	r.Equal(pending, pendingVersions())
+
+	t.Log("Retry with a missing first version and lose credentials during removal")
+	put(to, policy.ToBucket, "new destination")
 	nextHead.Store(removeSourceVersion)
 	r.NoError(migration.MigrateVersions(ctx, policy, object))
-	r.Equal(onlyVersion(from, policy.FromBucket).ETag, onlyVersion(to, policy.ToBucket).ETag)
-	pending, err := versions.GetAll(ctx, object)
-	r.NoError(err)
-	r.Empty(pending)
+	r.True(registry.offline.Load())
+	r.Equal(denySourceHead, nextHead.Load())
+	remaining := history(from, policy.FromBucket)
+	copied := history(to, policy.ToBucket)
+	r.Len(remaining, 1)
+	r.Len(copied, 1)
+	r.Equal(remaining[0].ETag, copied[0].ETag)
+	r.Empty(pendingVersions())
 }
 
 type recordingS3Clients struct {
@@ -348,6 +406,7 @@ type recordingS3Clients struct {
 	err        error
 	calls      []string
 	commonOnly bool
+	offline    atomic.Bool
 }
 
 func (registry *recordingS3Clients) AsS3(ctx context.Context, storage, user string) (s3client.Client, error) {
@@ -371,6 +430,9 @@ func (registry *recordingS3Clients) AsCommon(ctx context.Context, storage, user 
 
 func (registry *recordingS3Clients) record(storage, user string) error {
 	registry.t.Helper()
+	if registry.offline.Load() {
+		return dom.ErrCredentialsUnavailable
+	}
 	if user != registry.alias {
 		registry.t.Errorf("unexpected S3 user for storage %q", storage)
 	}

@@ -105,14 +105,22 @@ type CopySvc interface {
 	IsBucketVersioned(ctx context.Context, user string, bucket Bucket) (bool, error)
 	GetLastMigratedVersionInfo(ctx context.Context, user string, to File) (entity.ObjectVersionInfo, error)
 	MatchVersions(ctx context.Context, user string, from File, to File) (entity.ObjectVersionInfo, error)
-	// PrepareVersion returns the work to run under the destination lock, or nil if the source version is gone.
-	PrepareVersion(ctx context.Context, id entity.UniversalReplicationID, from, to File, replace bool) (func() error, error)
+	// PrepareVersion returns nil if the source version is gone.
+	PrepareVersion(ctx context.Context, id entity.UniversalReplicationID, from, to File, replace bool) (*PreparedVersion, error)
 	CopyACLs(ctx context.Context, id entity.UniversalReplicationID, from File, to File) error
 	// BackupTags saves changed tags of a backed up object if the backup storage does not support tags. Otherwise, it returns false.
 	BackupTags(ctx context.Context, id entity.UniversalReplicationID, from File, to File) (bool, error)
 }
 
 var _ CopySvc = (*S3CopySvc)(nil)
+
+// PreparedVersion reuses the clients and source metadata checked before removal.
+// When ClearDestination is set, the caller must confirm lock ownership before
+// clearing the history and again before Write.
+type PreparedVersion struct {
+	ClearDestination func() error
+	Write            func() error
+}
 
 // Options belong to one copy attempt. The caller owns Target and keeps it
 // open for the duration of the destination lock.
@@ -272,9 +280,7 @@ func (r *S3CopySvc) GetLastMigratedVersionInfo(ctx context.Context, user string,
 	}, nil
 }
 
-// PrepareVersionRemoval lists the entire history before the caller confirms
-// it still owns the destination lock. Only the listed versions are removed.
-func PrepareVersionRemoval(ctx context.Context, toClient objstore.Common, to File) (func() error, error) {
+func prepareVersionRemoval(ctx context.Context, toClient objstore.Common, to File) (func() error, error) {
 	objectIter := toClient.ObjectVersions(ctx, to.Bucket, to.Name)
 	namesAndVersions := []objstore.NameAndVersion{}
 	for object, err := range objectIter {
@@ -288,6 +294,7 @@ func PrepareVersionRemoval(ctx context.Context, toClient objstore.Common, to Fil
 	}
 
 	return func() error {
+		zerolog.Ctx(ctx).Info().Msg("copying all object versions again: the destination has a different history")
 		var removeErrs []error
 		if xctx.GetReplicationMode(ctx) == entity.ModeRestore {
 			// RGW applies the privileges of a system user to single deletes only
@@ -425,33 +432,28 @@ func missingSourceVersion(ctx context.Context, from File, err error) bool {
 	return true
 }
 
-func (r *S3CopySvc) PrepareVersion(ctx context.Context, id entity.UniversalReplicationID, from, to File, replace bool) (func() error, error) {
+func (r *S3CopySvc) PrepareVersion(ctx context.Context, id entity.UniversalReplicationID, from, to File, replace bool) (*PreparedVersion, error) {
 	c, err := r.prepareCopy(ctx, id.User(), from, to, true)
 	if err != nil || c == nil {
 		return nil, err
 	}
 
-	var remove func() error
+	version := &PreparedVersion{}
 	if replace {
-		remove, err = PrepareVersionRemoval(ctx, objstore.WrapS3common(c.toClient), to)
+		version.ClearDestination, err = prepareVersionRemoval(ctx, objstore.WrapS3common(c.toClient), to)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	return func() error {
-		if remove != nil {
-			zerolog.Ctx(ctx).Info().Msg("copying all object versions again: the destination has a different history")
-			if err := remove(); err != nil {
-				return fmt.Errorf("unable to delete destination object: %w", err)
-			}
-		}
+	version.Write = func() error {
 		err := r.copyObject(ctx, id, from, to, c, ResumeVerified)
 		if missingSourceVersion(ctx, from, err) {
 			return nil
 		}
 		return err
-	}, nil
+	}
+	return version, nil
 }
 
 func (r *S3CopySvc) CopyObject(ctx context.Context, id entity.UniversalReplicationID, from, to File, resume Resume) error {
