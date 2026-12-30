@@ -196,6 +196,8 @@ func NewDiffReportEntryPage(entries []DiffReportEntry, cursor uint64) DiffReport
 type DiffQueueStatus struct {
 	Queued    uint64
 	Completed uint64
+	Failed    uint64
+	Attempted uint64
 	Ready     bool
 }
 

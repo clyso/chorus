@@ -53,9 +53,30 @@ const (
 	diffTestCompletedTasks    = 3
 	diffTestPendingTasks      = 1
 
+	diffTestAttemptsPerFailedTask = 26
+
 	diffTestReportMissing   = "no saved diff report"
 	diffTestStorageMissing  = "storage missing from config"
 	diffTestInternalMessage = "InternalError"
+
+	diffTestReportSummary = `CHECK
+READY:        true
+QUEUED:       4
+COMPLETED:    4
+ATTEMPTED:    1
+FAILED:       0
+CONSISTENT:   false
+VERSIONED:    false
+IGNORE SIZES: false
+IGNORE ETAGS: false
+
+FIX
+READY:     false
+QUEUED:    5
+COMPLETED: 3
+ATTEMPTED: 52
+FAILED:    2
+`
 )
 
 // Each invocation needs fresh Cobra state and may exit via os.Exit.
@@ -178,24 +199,95 @@ func TestDiffCLIList(t *testing.T) {
 		{
 			name:   "ready check with zero tasks",
 			checks: []*pb.DiffCheck{readyWithoutTasks},
-			output: `STORAGES             STATUS         STATS
-src:one, dst:one     consistent     0/0
+			output: `STORAGES             STATUS         QUEUED     COMPLETED     ATTEMPTED     FAILED
+src:one, dst:one     consistent     0          0             0             0
 `,
 		},
 		{
 			name:   "mixed check statuses",
 			checks: []*pb.DiffCheck{completed, pending, unavailable},
-			output: `STORAGES                          STATUS                STATS
-src:one, dst:one                  consistent            3/3
-src:three, dst:three              check in progress     0/1
-src:two, dst:two, archive:two     unavailable           -
+			output: `STORAGES                          STATUS                QUEUED     COMPLETED     ATTEMPTED     FAILED
+src:one, dst:one                  consistent            3          3             0             0
+src:three, dst:three              check in progress     1          0             0             0
+src:two, dst:two, archive:two     unavailable           -          -             -             -
+`,
+		},
+		{
+			name: "failed attempts during checks and repairs",
+			checks: []*pb.DiffCheck{
+				{
+					Locations: diffTestLocations("first"),
+					Queued:    3,
+					Completed: 2,
+					Attempted: 1,
+				},
+				{
+					Locations: diffTestLocations("again"),
+					Queued:    3,
+					Completed: 2,
+					Attempted: 2,
+				},
+				{
+					Locations: diffTestLocations("ended"),
+					Queued:    3,
+					Completed: 2,
+					Attempted: diffTestAttemptsPerFailedTask,
+					Failed:    1,
+				},
+				{
+					Locations:  diffTestLocations("clean"),
+					Queued:     3,
+					Completed:  3,
+					Attempted:  2,
+					Ready:      true,
+					Consistent: true,
+				},
+				{
+					Locations:    diffTestLocations("mixed"),
+					Queued:       3,
+					Completed:    3,
+					Ready:        true,
+					FixQueued:    6,
+					FixCompleted: 3,
+					FixAttempted: 2 * diffTestAttemptsPerFailedTask,
+					FixFailed:    2,
+				},
+				{
+					Locations:    diffTestLocations("stuck"),
+					Queued:       3,
+					Completed:    3,
+					Ready:        true,
+					FixQueued:    5,
+					FixCompleted: 3,
+					FixAttempted: 2 * diffTestAttemptsPerFailedTask,
+					FixFailed:    2,
+				},
+				{
+					Locations:    diffTestLocations("fixed"),
+					Queued:       3,
+					Completed:    3,
+					Ready:        true,
+					FixQueued:    4,
+					FixCompleted: 4,
+					FixAttempted: 1,
+					FixReady:     true,
+				},
+			},
+			output: `STORAGES                 STATUS                QUEUED     COMPLETED     ATTEMPTED     FAILED
+src:first, dst:first     check in progress     3          2             1             0
+src:again, dst:again     check in progress     3          2             2             0
+src:ended, dst:ended     check failed          3          2             26            1
+src:clean, dst:clean     consistent            3          3             2             0
+src:mixed, dst:mixed     fix in progress       6          3             52            2
+src:stuck, dst:stuck     fix failed            5          3             52            2
+src:fixed, dst:fixed     fixed                 4          4             1             0
 `,
 		},
 		{
 			name:   "only unavailable checks",
 			checks: []*pb.DiffCheck{unavailable},
-			output: `STORAGES                          STATUS          STATS
-src:two, dst:two, archive:two     unavailable     -
+			output: `STORAGES                          STATUS          QUEUED     COMPLETED     ATTEMPTED     FAILED
+src:two, dst:two, archive:two     unavailable     -          -             -             -
 `,
 		},
 	}
@@ -225,7 +317,14 @@ func TestDiffCLIReport(t *testing.T) {
 
 	backend := &diffTestServer{
 		report: &pb.DiffCheck{
-			Ready: true,
+			Queued:       4,
+			Completed:    4,
+			Attempted:    1,
+			Ready:        true,
+			FixQueued:    5,
+			FixCompleted: 3,
+			FixAttempted: 2 * diffTestAttemptsPerFailedTask,
+			FixFailed:    2,
 			Locations: []*pb.MigrateLocation{
 				{
 					Storage: diffTestTargetStorage,
@@ -276,11 +375,15 @@ func TestDiffCLIReport(t *testing.T) {
 
 	out, err := runTestChorctl(t, server.URL, "diff", "report", diffTestSource, "src:two", diffTestTarget)
 	r.NoError(err, out)
-	_, table, _ := strings.Cut(out, "\n\n")
-	r.Equal(`PATH           SIZE      ETAG      dst:one     src:one     src:two
+	r.Equal(diffTestReportSummary+`
+PATH           SIZE      ETAG      dst:one     src:one     src:two
 notes.txt      21        abc       X           ✓           X
 shared.txt     6         def       ✓           X           ✓
-`, table)
+`, out)
+
+	brief, err := runTestChorctl(t, server.URL, "diff", "report", "--brief", diffTestSource, "src:two", diffTestTarget)
+	r.NoError(err, brief)
+	r.Equal(diffTestReportSummary, brief)
 }
 
 func TestDiffCLIErrors(t *testing.T) {
