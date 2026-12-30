@@ -42,15 +42,11 @@ import (
 const RGWOwnerQueryParam = s3.RGWOwnerQueryParam
 
 // backupObject with force also copies an object that the backup already has.
-func (r *S3CopySvc) backupObject(ctx context.Context, id entity.UniversalReplicationID, from, to File, resume Resume, force bool) error {
-	fromClient, toClient, err := r.s3Clients(ctx, id.User(), from, to)
-	if err != nil {
-		return err
-	}
-	source, err := statSource(ctx, fromClient, from)
-	if err != nil {
-		return err
-	}
+func (r *S3CopySvc) backupObject(ctx context.Context, id entity.UniversalReplicationID, from, to File, c *objectCopy, resume Resume, force bool) error {
+	fromClient := c.fromClient
+	toClient := c.toClient
+	source := c.source
+
 	backup, isBackedUp, err := statDestination(ctx, toClient, to)
 	if err != nil {
 		return err
@@ -512,7 +508,11 @@ func (r *S3CopySvc) backupChanged(ctx context.Context, id entity.UniversalReplic
 		zerolog.Ctx(ctx).Warn().Msg(versionNotUpdated)
 		return nil
 	}
-	return r.backupObject(ctx, id, from, to, ResumeVerified, true)
+	c, err := r.prepareCopy(ctx, id.User(), from, to, false)
+	if err != nil {
+		return err
+	}
+	return r.backupObject(ctx, id, from, to, c, ResumeVerified, true)
 }
 
 func setOwner(opts *minio.PutObjectOptions, owner string) {

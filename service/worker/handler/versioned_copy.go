@@ -22,7 +22,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/rs/zerolog"
 
@@ -77,13 +76,20 @@ func listVersions[ID any](ctx context.Context, copier copy.CopySvc, replicationI
 	return nil
 }
 
-// resumePoint returns the index of the version after the last copied one, and whether the destination has another history.
+type versionResume struct {
+	first   uint64
+	replace bool
+}
+
+// resumePoint starts at zero for both an empty destination and a different history.
+// Only a different history needs replacement.
 // The last copied version is the one that is recorded at the destination or, with byContent, the last one with the same content on both sides.
 func resumePoint[ID any](ctx context.Context, copier copy.CopySvc, replicationID entity.BucketReplicationPolicy, objectName string,
-	versions *store.RedisIDKeyList[ID, entity.ObjectVersionInfo], key ID, byContent bool) (first uint64, isDifferent bool, err error) {
+	versions *store.RedisIDKeyList[ID, entity.ObjectVersionInfo], key ID, byContent bool) (versionResume, error) {
 	fromFile := copy.NewFile(replicationID.FromStorage, replicationID.FromBucket, objectName)
 	toFile := copy.NewFile(replicationID.ToStorage, replicationID.ToBucket, objectName)
 	var lastCopied entity.ObjectVersionInfo
+	var err error
 	if byContent {
 		lastCopied, err = copier.MatchVersions(ctx, replicationID.User, fromFile, toFile)
 	} else {
@@ -91,43 +97,23 @@ func resumePoint[ID any](ctx context.Context, copier copy.CopySvc, replicationID
 	}
 	switch {
 	case errors.Is(err, dom.ErrNotFound):
-		return 0, false, nil
+		return versionResume{}, nil
 	case errors.Is(err, dom.ErrInvalidArg):
-		return 0, true, nil
+		return versionResume{replace: true}, nil
 	case err != nil:
-		return 0, false, fmt.Errorf("unable to get migrated object version info: %w", err)
+		return versionResume{}, fmt.Errorf("unable to get migrated object version info: %w", err)
 	}
 	if lastCopied.Version == "" {
-		return 0, true, nil
+		return versionResume{replace: true}, nil
 	}
 	versionIdx, err := versions.Find(ctx, key, lastCopied)
 	if errors.Is(err, dom.ErrNotFound) {
-		return 0, true, nil
+		return versionResume{replace: true}, nil
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("unable to get object version index: %w", err)
+		return versionResume{}, fmt.Errorf("unable to get object version index: %w", err)
 	}
-	return uint64(versionIdx) + 1, false, nil
-}
-
-// prepareDestination returns the index of the first version to copy after it cleared a destination with another history.
-// The caller must hold the object lock. See resumePoint for byContent.
-func prepareDestination[ID any](ctx context.Context, copier copy.CopySvc, replicationID entity.BucketReplicationPolicy, objectName string,
-	versions *store.RedisIDKeyList[ID, entity.ObjectVersionInfo], key ID, byContent bool) (uint64, error) {
-	first, isDifferent, err := resumePoint(ctx, copier, replicationID, objectName, versions, key, byContent)
-	if err != nil || !isDifferent {
-		return first, err
-	}
-	return 0, clearDestination(ctx, copier, replicationID, objectName)
-}
-
-func clearDestination(ctx context.Context, copier copy.CopySvc, replicationID entity.BucketReplicationPolicy, objectName string) error {
-	zerolog.Ctx(ctx).Info().Msg("copying all object versions again: the destination has a different history")
-	toFile := copy.NewFile(replicationID.ToStorage, replicationID.ToBucket, objectName)
-	if err := copier.ClearDestination(ctx, replicationID.User, toFile, true); err != nil {
-		return fmt.Errorf("unable to delete destination object: %w", err)
-	}
-	return nil
+	return versionResume{first: uint64(versionIdx) + 1}, nil
 }
 
 func lockVersions(ctx context.Context, locker *store.ObjectLocker, replicationID entity.BucketReplicationPolicy, objectName string) (*store.Lock, error) {
@@ -149,20 +135,21 @@ func copyVersions[ID any](ctx context.Context, copier copy.CopySvc, locker *stor
 	defer lock.Release(ctx)
 
 	byContent := xctx.GetReplicationMode(ctx) == entity.ModeRestore
-	var first uint64
-	err = lock.Do(ctx, time.Second*2, func() (err error) {
-		first, err = prepareDestination(ctx, copier, replicationID, objectID.Name, versions, key, byContent)
+	var resume versionResume
+	err = lock.Do(ctx, objectLockRefreshInterval, func() error {
+		var err error
+		resume, err = resumePoint(ctx, copier, replicationID, objectID.Name, versions, key, byContent)
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	return copyVersionsFrom(ctx, copier, lock, replicationID, objectID, versions, key, first)
+	return copyVersionsFrom(ctx, copier, lock, replicationID, objectID, versions, key, resume)
 }
 
 func copyVersionsFrom[ID any](ctx context.Context, copier copy.CopySvc, lock *store.Lock, replicationID entity.BucketReplicationPolicy,
-	objectID entity.VersionedObjectID, versions *store.RedisIDKeyList[ID, entity.ObjectVersionInfo], key ID, first uint64) error {
-	pager := store.NewPager(first, CMaxBufferedMoveObjectVersions)
+	objectID entity.VersionedObjectID, versions *store.RedisIDKeyList[ID, entity.ObjectVersionInfo], key ID, resume versionResume) error {
+	pager := store.NewPager(resume.first, CMaxBufferedMoveObjectVersions)
 	for {
 		objectVersionInfoList, err := versions.GetPage(ctx, key, pager)
 		if err != nil {
@@ -173,13 +160,24 @@ func copyVersionsFrom[ID any](ctx context.Context, copier copy.CopySvc, lock *st
 			fromFile := copy.NewVersionedFile(replicationID.FromStorage, replicationID.FromBucket, objectID.Name, info.Version)
 			toFile := copy.NewVersionedFile(replicationID.ToStorage, replicationID.ToBucket, objectID.Name, info.Version)
 
-			if err = lock.Do(ctx, time.Second*2, func() error {
-				return copier.CopyObject(ctx, objectID.ReplicationID, fromFile, toFile, copy.ResumeVerified)
-			}); err != nil {
-				if errors.Is(err, dom.ErrNotFound) {
-					zerolog.Ctx(ctx).Info().Str(log.ObjectVer, info.Version).Msg("skip object version copy: version missing in source")
-					continue
+			var replace func() error
+			err = lock.Do(ctx, objectLockRefreshInterval, func() error {
+				write, err := copier.PrepareVersion(ctx, objectID.ReplicationID, fromFile, toFile, resume.replace)
+				if err != nil || write == nil {
+					return err
 				}
+				if resume.replace {
+					replace = write
+					return nil
+				}
+				return write()
+			})
+			if err == nil && replace != nil {
+				// Recheck ownership after the source stat and destination listing, before deleting any versions.
+				err = lock.Do(ctx, objectLockRefreshInterval, replace)
+				resume.replace = false
+			}
+			if err != nil {
 				return fmt.Errorf("unable to copy object: %w", err)
 			}
 		}

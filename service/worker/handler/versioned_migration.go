@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/hibiken/asynq"
 
@@ -115,9 +114,9 @@ func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replication
 	defer lock.Release(ctx)
 
 	versions := &r.objectVersionInfoStore.RedisIDKeyList
-	var first uint64
+	var resume versionResume
 	var pending bool
-	err = lock.Do(ctx, time.Second*2, func() error {
+	err = lock.Do(ctx, objectLockRefreshInterval, func() error {
 		// A completed copy can be redelivered after its version list has been removed.
 		var err error
 		pending, err = r.hasPendingVersions(ctx, objectID)
@@ -126,18 +125,16 @@ func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replication
 		}
 
 		mode := xctx.GetReplicationMode(ctx)
-		if mode != entity.ModeBackup {
-			first, err = prepareDestination(ctx, r.copySvc, replicationID, objectID.Name, versions, objectID, mode == entity.ModeRestore)
+		if mode == entity.ModeBackup {
+			resume, err = r.backupResumePoint(ctx, replicationID, objectID, false)
+		} else {
+			resume, err = resumePoint(ctx, r.copySvc, replicationID, objectID.Name, versions, objectID, mode == entity.ModeRestore)
+		}
+		if err != nil || mode == entity.ModeRestore {
 			return err
 		}
-
-		var isDifferent bool
-		first, isDifferent, err = r.backupResumePoint(ctx, replicationID, objectID, false)
-		if err != nil {
-			return err
-		}
-		if isDifferent {
-			// events can copy versions that were written after the listing
+		if resume.replace {
+			// An event can copy a newer version between the listing and this attempt.
 			if err := r.ListVersions(ctx, objectID, replicationID); err != nil {
 				return err
 			}
@@ -145,18 +142,16 @@ func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replication
 			if err != nil || !pending {
 				return err
 			}
-			first, isDifferent, err = r.backupResumePoint(ctx, replicationID, objectID, false)
-			if err != nil {
-				return err
-			}
 		}
-		first, err = r.prepareBackup(ctx, replicationID, objectID, first, isDifferent)
+		if mode == entity.ModeBackup {
+			resume, err = r.prepareBackup(ctx, replicationID, objectID, resume)
+		}
 		return err
 	})
 	if err != nil || !pending {
 		return err
 	}
-	return copyVersionsFrom(ctx, r.copySvc, lock, replicationID, objectID, versions, objectID, first)
+	return copyVersionsFrom(ctx, r.copySvc, lock, replicationID, objectID, versions, objectID, resume)
 }
 
 func (r *VersionedMigrationSvc) hasPendingVersions(ctx context.Context, objectID entity.VersionedObjectID) (bool, error) {
@@ -170,57 +165,62 @@ func (r *VersionedMigrationSvc) hasPendingVersions(ctx context.Context, objectID
 	return true, nil
 }
 
-// prepareBackup is prepareDestination for a backup, which can have versions copied by events or before a restore.
+// A backup can have versions copied by events or before a restore.
 func (r *VersionedMigrationSvc) prepareBackup(ctx context.Context, replicationID entity.BucketReplicationPolicy,
-	objectID entity.VersionedObjectID, first uint64, isDifferent bool) (uint64, error) {
-	if !isDifferent {
-		if first == 0 {
-			return 0, nil
+	objectID entity.VersionedObjectID, resume versionResume) (versionResume, error) {
+	if resume.replace {
+		var err error
+		resume, err = r.backupResumePoint(ctx, replicationID, objectID, false)
+		if err != nil {
+			return versionResume{}, err
 		}
-		_, err := r.objectVersionInfoStore.GetOne(ctx, objectID, first)
+	}
+	if !resume.replace {
+		if resume.first == 0 {
+			return resume, nil
+		}
+		_, err := r.objectVersionInfoStore.GetOne(ctx, objectID, resume.first)
 		if errors.Is(err, dom.ErrNotFound) {
-			return first, nil
+			return resume, nil
 		}
 		if err != nil {
-			return 0, fmt.Errorf("unable to get next object version: %w", err)
+			return versionResume{}, fmt.Errorf("unable to get next object version: %w", err)
 		}
 	}
 	versioned, err := r.copySvc.IsBucketVersioned(ctx, replicationID.User, copy.NewBucket(replicationID.ToStorage, replicationID.ToBucket))
 	if err != nil {
-		return 0, fmt.Errorf("unable to get backup bucket versioning: %w", err)
+		return versionResume{}, fmt.Errorf("unable to get backup bucket versioning: %w", err)
 	}
-	if !isDifferent && versioned {
-		return first, nil
+	if !resume.replace && versioned {
+		return resume, nil
 	}
 	// a restore can create the same versions with new IDs
-	firstNew, isDifferent, err := r.backupResumePoint(ctx, replicationID, objectID, true)
+	byContent, err := r.backupResumePoint(ctx, replicationID, objectID, true)
 	if err != nil {
-		return 0, err
+		return versionResume{}, err
 	}
-	if !isDifferent {
-		return firstNew, nil
+	if !byContent.replace {
+		return byContent, nil
 	}
-	if !versioned {
-		// the copy overwrites the only version
-		return first, nil
-	}
-	return first, clearDestination(ctx, r.copySvc, replicationID, objectID.Name)
+	// Without versioning, the copy overwrites the only version.
+	resume.replace = versioned
+	return resume, nil
 }
 
 // backupResumePoint also reports a different history if the backup misses older versions.
 func (r *VersionedMigrationSvc) backupResumePoint(ctx context.Context, replicationID entity.BucketReplicationPolicy, objectID entity.VersionedObjectID,
-	byContent bool) (first uint64, isDifferent bool, err error) {
-	first, isDifferent, err = resumePoint(ctx, r.copySvc, replicationID, objectID.Name, &r.objectVersionInfoStore.RedisIDKeyList, objectID, byContent)
+	byContent bool) (versionResume, error) {
+	resume, err := resumePoint(ctx, r.copySvc, replicationID, objectID.Name, &r.objectVersionInfoStore.RedisIDKeyList, objectID, byContent)
 	// nothing is older than the first version
-	if err != nil || isDifferent || first <= 1 {
-		return first, isDifferent, err
+	if err != nil || resume.replace || resume.first <= 1 {
+		return resume, err
 	}
 	backup := copy.NewFile(replicationID.ToStorage, replicationID.ToBucket, objectID.Name)
-	incomplete, err := missesOlderVersions(ctx, r.copySvc, replicationID.User, backup, first)
+	incomplete, err := missesOlderVersions(ctx, r.copySvc, replicationID.User, backup, resume.first)
 	if err != nil || incomplete {
-		return 0, incomplete, err
+		return versionResume{replace: incomplete}, err
 	}
-	return first, false, nil
+	return resume, nil
 }
 
 // Events copy only the current version, so a backup can miss older ones.

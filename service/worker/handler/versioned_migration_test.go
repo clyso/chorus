@@ -48,9 +48,11 @@ func (s *versionInfoCopySvc) GetLastMigratedVersionInfo(context.Context, string,
 	return entity.ObjectVersionInfo{}, dom.ErrNotFound
 }
 
-func (s *versionInfoCopySvc) CopyObject(_ context.Context, _ entity.UniversalReplicationID, from, to copy.File, _ copy.Resume) error {
-	s.copied[to.Storage] = append(s.copied[to.Storage], from.Version)
-	return nil
+func (s *versionInfoCopySvc) PrepareVersion(_ context.Context, _ entity.UniversalReplicationID, from, to copy.File, _ bool) (func() error, error) {
+	return func() error {
+		s.copied[to.Storage] = append(s.copied[to.Storage], from.Version)
+		return nil
+	}, nil
 }
 
 func TestVersionedMigrationKeepsPendingVersionsForOtherDestination(t *testing.T) {
@@ -181,6 +183,9 @@ func (s *backupVersionsCopySvc) GetVersionInfo(_ context.Context, _ string, file
 }
 
 func (s *backupVersionsCopySvc) GetLastMigratedVersionInfo(context.Context, string, copy.File) (entity.ObjectVersionInfo, error) {
+	if s.last.Version == "" {
+		return entity.ObjectVersionInfo{}, dom.ErrInvalidArg
+	}
 	return s.last, nil
 }
 
@@ -191,14 +196,15 @@ func (s *backupVersionsCopySvc) MatchVersions(context.Context, string, copy.File
 	return entity.ObjectVersionInfo{Version: s.common}, nil
 }
 
-func (s *backupVersionsCopySvc) ClearDestination(context.Context, string, copy.File, bool) error {
-	s.cleared = true
-	return nil
-}
-
-func (s *backupVersionsCopySvc) CopyObject(_ context.Context, _ entity.UniversalReplicationID, from, _ copy.File, _ copy.Resume) error {
-	s.copied = append(s.copied, from.Version)
-	return nil
+func (s *backupVersionsCopySvc) PrepareVersion(_ context.Context, _ entity.UniversalReplicationID, from, _ copy.File, replace bool) (func() error, error) {
+	return func() error {
+		if replace {
+			s.cleared = true
+			s.copied = nil
+		}
+		s.copied = append(s.copied, from.Version)
+		return nil
+	}, nil
 }
 
 func TestVersionedMigrationSvc_ResumesVersions(t *testing.T) {
@@ -236,6 +242,18 @@ func TestVersionedMigrationSvc_ResumesVersions(t *testing.T) {
 			emptyRelist: true,
 			mode:        entity.ModeBackup,
 		},
+		{
+			name:    "an event copied a newer version before migration",
+			written: versions("v4"),
+			wantCopied: []string{
+				"v1",
+				"v2",
+				"v3",
+				"v4",
+			},
+			wantCleared: true,
+			mode:        entity.ModeMigration,
+		},
 		{name: "last migrated version is deleted from the source", last: "v0", destination: versions("a"), wantCopied: []string{"v1", "v2", "v3"}, wantCleared: true, mode: entity.ModeMigration},
 		{name: "a restore changed the version IDs of the source", last: "old", common: "v2", destination: versions("b", "a"), wantCopied: []string{"v3"}, mode: entity.ModeBackup},
 		{name: "a backup without versioning is overwritten, not cleared", last: "old", destination: versions("null"), wantCopied: []string{"v1", "v2", "v3"}, suspended: true, mode: entity.ModeBackup},
@@ -262,6 +280,20 @@ func TestVersionedMigrationSvc_ResumesVersions(t *testing.T) {
 			copySvc.versions["src"] = append(tt.written, copySvc.versions["src"]...)
 			if tt.emptyRelist {
 				delete(copySvc.versions, "src")
+			}
+
+			if tt.mode == entity.ModeMigration && tt.wantCleared {
+				t.Log("another worker holds the destination lock")
+				key := entity.NewObjectLockID(replicationID.ToStorage, replicationID.ToBucket, objectID.Name)
+				lock, err := svc.objectLocker.Lock(ctx, key)
+				r.NoError(err)
+				err = svc.MigrateVersions(ctx, replicationID, objectID)
+				lock.Release(ctx)
+
+				var busy *dom.ErrRateLimitExceeded
+				r.ErrorAs(err, &busy)
+				r.False(copySvc.cleared)
+				r.Empty(copySvc.copied)
 			}
 
 			r.NoError(svc.MigrateVersions(ctx, replicationID, objectID))

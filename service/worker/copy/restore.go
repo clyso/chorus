@@ -37,21 +37,18 @@ import (
 )
 
 // restoreObject does not resume uploads: an existing one can belong to a client.
-func (r *S3CopySvc) restoreObject(ctx context.Context, id entity.UniversalReplicationID, from, to File) error {
+func (r *S3CopySvc) restoreObject(ctx context.Context, id entity.UniversalReplicationID, from, to File, c *objectCopy) error {
+	fromClient := c.fromClient
+	toClient := c.toClient
+	backup := c.source
+
 	// the original version ID is stored in the backup object
 	to.Version = ""
-	fromClient, toClient, err := r.s3Clients(ctx, id.User(), from, to)
-	if err != nil {
-		return err
-	}
-	backup, err := statSource(ctx, fromClient, from)
-	if err != nil {
-		return err
-	}
 	var target minio.ObjectInfo
 	var isPresent bool
 	// versions are restored in order, and the caller skips those that the destination has
 	if from.Version == "" {
+		var err error
 		target, isPresent, err = statDestination(ctx, toClient, to)
 		if err != nil {
 			return err

@@ -96,31 +96,31 @@ func (h *diffVersionHistory) GetLastMigratedVersionInfo(_ context.Context, user 
 	return entity.ObjectVersionInfo{Version: h.target[len(h.target)-1]}, nil
 }
 
-func (h *diffVersionHistory) ClearDestination(context.Context, string, copy.File, bool) error {
-	h.clears++
-	h.target = nil
-	return nil
-}
-
-func (h *diffVersionHistory) CopyObject(_ context.Context, id entity.UniversalReplicationID, from, to copy.File, resume copy.Resume) error {
+func (h *diffVersionHistory) PrepareVersion(_ context.Context, id entity.UniversalReplicationID, from, to copy.File, replace bool) (func() error, error) {
 	if h.beforeCopy != nil {
 		before := h.beforeCopy
 		h.beforeCopy = nil
 		if err := before(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	if from.Version == h.failVersion {
-		return dom.ErrInternal
+		return nil, dom.ErrInternal
 	}
-	if resume != copy.ResumeVerified || id != diffObjectID().ReplicationID ||
+	if id != diffObjectID().ReplicationID ||
 		from != copy.NewVersionedFile(diffSource, diffOrigin, diffKey, from.Version) ||
 		to != copy.NewVersionedFile(diffTarget, diffBackup, diffKey, from.Version) {
-		return dom.ErrInvalidArg
+		return nil, dom.ErrInvalidArg
 	}
-	h.target = append(h.target, from.Version)
-	return nil
+	return func() error {
+		if replace {
+			h.clears++
+			h.target = nil
+		}
+		h.target = append(h.target, from.Version)
+		return nil
+	}, nil
 }
 
 func diffObjectID() entity.VersionedObjectID {
@@ -641,13 +641,18 @@ func TestVersionRemovalRequiresCompleteListing(t *testing.T) {
 			versions:      photo,
 			failOnListing: 1,
 		}
-		copier := copy.NewS3CopySvc(0, nil, client, nil, nil, "")
 		to := copy.NewFile(diffTarget, diffBackup, diffKey)
 
-		r.ErrorIs(copier.ClearDestination(ctx, diffUser, to, true), io.ErrUnexpectedEOF)
+		remove, err := copy.PrepareVersionRemoval(ctx, client, to)
+		r.ErrorIs(err, io.ErrUnexpectedEOF)
+		r.Nil(remove)
 		r.Empty(client.removals)
 
-		r.NoError(copier.ClearDestination(ctx, diffUser, to, true))
+		remove, err = copy.PrepareVersionRemoval(ctx, client, to)
+		r.NoError(err)
+		r.NotNil(remove)
+		r.Empty(client.removals)
+		r.NoError(remove())
 		r.Len(client.removals, 1)
 		r.ElementsMatch(photo, client.removals[0])
 	})
