@@ -289,12 +289,10 @@ func (r *S3CopySvc) ClearDestination(ctx context.Context, user string, to File, 
 
 	objectIter := toClient.ObjectVersions(ctx, to.Bucket, to.Name)
 
-	listErrs := []error{}
 	namesAndVersions := []objstore.NameAndVersion{}
 	for object, err := range objectIter {
 		if err != nil {
-			listErrs = append(listErrs, fmt.Errorf("unable to list version: %w", err))
-			continue
+			return fmt.Errorf("unable to list object versions: %w", err)
 		}
 		namesAndVersions = append(namesAndVersions, objstore.NameAndVersion{
 			Name:    object.Key,
@@ -314,9 +312,8 @@ func (r *S3CopySvc) ClearDestination(ctx context.Context, user string, to File, 
 		removeErrs = toClient.RemoveVersionedObjects(ctx, to.Bucket, namesAndVersions)
 	}
 
-	if len(listErrs) > 0 || len(removeErrs) > 0 {
-		joinErr := errors.Join(errors.Join(listErrs...), errors.Join(removeErrs...))
-		return fmt.Errorf("unable to delete object versions: %w", joinErr)
+	if len(removeErrs) > 0 {
+		return fmt.Errorf("unable to delete object versions: %w", errors.Join(removeErrs...))
 	}
 
 	return nil

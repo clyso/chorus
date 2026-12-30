@@ -21,6 +21,9 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"iter"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -29,6 +32,7 @@ import (
 
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
+	"github.com/clyso/chorus/pkg/objstore"
 	"github.com/clyso/chorus/pkg/ratelimit"
 	"github.com/clyso/chorus/pkg/store"
 	"github.com/clyso/chorus/pkg/tasks"
@@ -39,6 +43,7 @@ import (
 const (
 	diffUser            = "admin"
 	diffKey             = "photo.jpg"
+	diffNotesKey        = "notes.txt"
 	diffSource          = "main"
 	diffTarget          = "east"
 	diffOrigin          = "origin"
@@ -576,6 +581,107 @@ func TestDiffFixVersionCopyRetry(t *testing.T) {
 	r.NoError(w.diff.HandleDiffFixS3CopyVersions(ctx, task))
 	r.Equal(want, w.history.target)
 	r.Zero(w.history.clears)
+}
+
+type versionRemovalClient struct {
+	objstore.Clients
+	objstore.Common
+	versions      []objstore.NameAndVersion
+	listings      int
+	failOnListing int
+	removals      [][]objstore.NameAndVersion
+}
+
+func (c *versionRemovalClient) AsCommon(context.Context, string, string) (objstore.Common, error) {
+	return c, nil
+}
+
+func (c *versionRemovalClient) ObjectVersions(_ context.Context, _, name string) iter.Seq2[objstore.CommonObjectInfo, error] {
+	return func(yield func(objstore.CommonObjectInfo, error) bool) {
+		c.listings++
+		for _, version := range c.versions {
+			if version.Name != name {
+				continue
+			}
+			info := objstore.CommonObjectInfo{
+				Key:       name,
+				VersionID: version.Version,
+			}
+			if !yield(info, nil) {
+				return
+			}
+			if c.listings == c.failOnListing {
+				yield(objstore.CommonObjectInfo{}, io.ErrUnexpectedEOF)
+				return
+			}
+		}
+	}
+}
+
+func (c *versionRemovalClient) RemoveVersionedObjects(_ context.Context, _ string, versions []objstore.NameAndVersion) []error {
+	c.removals = append(c.removals, slices.Clone(versions))
+	return nil
+}
+
+func TestVersionRemovalRequiresCompleteListing(t *testing.T) {
+	photo := []objstore.NameAndVersion{
+		{
+			Name:    diffKey,
+			Version: "photo-v2",
+		},
+		{
+			Name:    diffKey,
+			Version: "photo-v1",
+		},
+	}
+	t.Run("migration", func(t *testing.T) {
+		r := require.New(t)
+		ctx := t.Context()
+		client := &versionRemovalClient{
+			versions:      photo,
+			failOnListing: 1,
+		}
+		copier := copy.NewS3CopySvc(0, nil, client, nil, nil, "")
+		to := copy.NewFile(diffTarget, diffBackup, diffKey)
+
+		r.ErrorIs(copier.ClearDestination(ctx, diffUser, to, true), io.ErrUnexpectedEOF)
+		r.Empty(client.removals)
+
+		r.NoError(copier.ClearDestination(ctx, diffUser, to, true))
+		r.Len(client.removals, 1)
+		r.ElementsMatch(photo, client.removals[0])
+	})
+
+	t.Run("repair", func(t *testing.T) {
+		r := require.New(t)
+		ctx := t.Context()
+		notes := []objstore.NameAndVersion{
+			{
+				Name:    diffNotesKey,
+				Version: "notes-v2",
+			},
+			{
+				Name:    diffNotesKey,
+				Version: "notes-v1",
+			},
+		}
+		client := &versionRemovalClient{
+			versions:      slices.Concat(photo, notes),
+			failOnListing: 2,
+		}
+		svc := NewDiffSvc(testutil.SetupRedis(t), client, nil, nil, nil, nil, nil)
+		pair, _ := diffReports()
+		fix := entity.NewDiffFixID(pair, entity.NewDiffLocation(diffTarget, diffBackup))
+		_, err := svc.fixRemoveSetStore.Add(ctx, fix, diffKey, diffNotesKey)
+		r.NoError(err)
+
+		r.ErrorIs(svc.RemoveDiffObjects(ctx, fix, diffUser, true), io.ErrUnexpectedEOF)
+		r.Empty(client.removals)
+
+		r.NoError(svc.RemoveDiffObjects(ctx, fix, diffUser, true))
+		r.Len(client.removals, 1)
+		r.ElementsMatch(client.versions, client.removals[0])
+	})
 }
 
 func TestDiffFixVersionListsOnRestart(t *testing.T) {
