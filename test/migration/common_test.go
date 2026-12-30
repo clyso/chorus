@@ -127,7 +127,7 @@ func replicationDiff(t *testing.T, e app.EmbeddedEnv, id *pb.ReplicationID) Repl
 	for {
 		batch, err := e.DiffClient.GetReportEntries(t.Context(), &pb.GetDiffCheckReportEntriesRequest{
 			Locations: loc,
-			Cursor:    0,
+			Cursor:    cursor,
 			PageSize:  100,
 		})
 		r.NoError(err)
