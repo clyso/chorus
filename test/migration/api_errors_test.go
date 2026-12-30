@@ -103,13 +103,11 @@ func TestApiErrors_BucketNotificationSetupFails(t *testing.T) {
 	const bucket = "notification-setup"
 	r.NoError(e.MainClient.MakeBucket(ctx, bucket, mclient.MakeBucketOptions{}))
 	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: new(bucket), ToBucket: new(bucket)}
-	for _, source := range []pb.EventSource{pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION, pb.EventSource_EVENT_SOURCE_WEBHOOK} {
-		_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id, EventSource: source})
-		requireStatus(t, err, codes.InvalidArgument,
-			`InvalidArg: unable to set up bucket notifications for bucket "notification-setup" on storage "main": the storage returned error code UnknownError: check that it supports SNS topics and bucket notifications and that the user may use them: unable to create agent bucket notification`)
-		_, err = e.PolicyClient.GetReplication(ctx, id)
-		r.Equal(codes.NotFound, status.Code(err), "failed %s replication is not left behind", source)
-	}
+	_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id, EventSource: pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION})
+	requireStatus(t, err, codes.InvalidArgument,
+		`InvalidArg: unable to set up bucket notifications for bucket "notification-setup" on storage "main": the storage returned error code UnknownError: check that it supports SNS topics and bucket notifications and that the user may use them: unable to create agent bucket notification`)
+	_, err = e.PolicyClient.GetReplication(ctx, id)
+	r.Equal(codes.NotFound, status.Code(err), "failed replication is not left behind")
 }
 
 func TestApiErrors_SwitchOfAnotherReplication(t *testing.T) {

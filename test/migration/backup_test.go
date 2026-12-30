@@ -45,6 +45,7 @@ const (
 	backupLifecycle = `<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix>tmp/</Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>`
 	backupPolicy    = `{"Version":"2012-10-17","Statement":[]}`
 	backupTopics    = `<ListTopicsResponse><ListTopicsResult><Topics><member><TopicArn>arn:aws:sns:::chorus-test</TopicArn></member></Topics></ListTopicsResult></ListTopicsResponse>`
+	backupTopic     = `<GetTopicAttributesResponse><GetTopicAttributesResult><Attributes><entry><key>EndPoint</key><value>{"EndpointAddress":"http://localhost:1/webhook/main/s3-notifications"}</value></entry></Attributes></GetTopicAttributesResult></GetTopicAttributesResponse>`
 
 	// Keep both chorus-v1 records fixed so the current writer cannot mask an incompatible reader.
 	backupV1Source   = "photos-v1"
@@ -68,7 +69,11 @@ type bucketAPI struct {
 func (c *bucketAPI) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodPost && req.URL.Path == "/" {
-			_, _ = w.Write([]byte(backupTopics))
+			res := backupTopics
+			if req.FormValue("Action") == "GetTopicAttributes" {
+				res = backupTopic
+			}
+			_, _ = w.Write([]byte(res))
 			return
 		}
 		for name, body := range map[string]string{"lifecycle": backupLifecycle, "policy": backupPolicy, "notification": "<NotificationConfiguration/>"} {

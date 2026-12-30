@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/require"
 
@@ -83,6 +85,16 @@ func Test_e2e_s3_notification_webhook(t *testing.T) {
 
 		objContent := "hello from s3 notification test"
 		_, err = cephClient.PutObject(ctx, bucket, "obj1.txt", strings.NewReader(objContent), int64(len(objContent)), minio.PutObjectOptions{ContentType: "text/plain"})
+		r.NoError(err)
+
+		// The topic is left from a replication created when the worker had another address.
+		_, err = cephSNSClient.CreateTopic(ctx, &sns.CreateTopicInput{
+			Name: aws.String("chorus-" + user),
+			Attributes: map[string]string{
+				"persistent":    "true",
+				"push-endpoint": "http://host.testcontainers.internal:1/webhook/ceph/s3-notifications",
+			},
+		})
 		r.NoError(err)
 
 		fromBucket := bucket

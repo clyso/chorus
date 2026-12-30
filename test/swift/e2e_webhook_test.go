@@ -359,6 +359,7 @@ func Test_e2e_webhook_separate_ports(t *testing.T) {
 	// set non-zero to trigger separate port allocation in SetupChorus
 	workerConf.Api.Webhook.GrpcPort = 1
 	workerConf.Api.Webhook.HttpPort = 1
+	workerConf.Api.Webhook.BaseURL = "http://worker:9681"
 
 	proxyConf, err := proxy.GetConfig()
 	r.NoError(err)
@@ -376,8 +377,10 @@ func Test_e2e_webhook_separate_ports(t *testing.T) {
 		FromStorage: swiftTestKey,
 		ToStorage:   cephTestKey,
 		User:        testAcc,
+		FromBucket:  &cont,
+		ToBucket:    &cont,
 	}
-	_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: replID})
+	_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: replID, EventSource: pb.EventSource_EVENT_SOURCE_WEBHOOK})
 	r.NoError(err)
 
 	r.Eventually(func() bool {

@@ -18,14 +18,17 @@ package notifications
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/minio/minio-go/v7/pkg/notification"
+	"github.com/rs/zerolog"
 
 	"slices"
 
@@ -35,6 +38,10 @@ import (
 
 type Service struct {
 	clients objstore.Clients
+}
+
+func WebhookPath(storage string) string {
+	return "/webhook/" + storage + "/s3-notifications"
 }
 
 func NewService(clients objstore.Clients) *Service {
@@ -47,7 +54,7 @@ func (s *Service) SubscribeToBucketNotifications(ctx context.Context, storage, u
 		return err
 	}
 	name := topicName(user)
-	arn, err := s.getOrCreateTopic(ctx, name, client.SNS(), agentURL)
+	arn, err := s.getOrCreateTopic(ctx, name, client.SNS(), storage, agentURL)
 	if err != nil {
 		return err
 	}
@@ -131,15 +138,26 @@ func UserIDFromNotificationID(id string) (string, error) {
 	return "", fmt.Errorf("%w: unable to extract user from notification id: %s", dom.ErrInternal, id)
 }
 
-func (s *Service) getOrCreateTopic(ctx context.Context, name string, client *sns.Client, agentURL string) (string, error) {
+func (s *Service) getOrCreateTopic(ctx context.Context, name string, client *sns.Client, storage, agentURL string) (string, error) {
 	arn, err := s.findTopicARNByName(ctx, name, client, nil)
-	if err == nil {
-		return arn, nil
-	}
-	if !errors.Is(err, dom.ErrNotFound) {
+	if err != nil && !errors.Is(err, dom.ErrNotFound) {
 		return "", err
 	}
-	// not found - create topic
+	if err == nil {
+		endpoint, err := topicEndpoint(ctx, client, arn)
+		if err != nil {
+			return "", err
+		}
+		if endpoint == agentURL {
+			return arn, nil
+		}
+		if !isWebhookURL(endpoint, storage) {
+			return "", fmt.Errorf("%w: topic %q already exists and does not point to a Chorus webhook of storage %q: delete the topic if it is not used and try again",
+				dom.ErrInvalidArg, arn, storage)
+		}
+		zerolog.Ctx(ctx).Info().Str("topic", arn).Str("push_endpoint", agentURL).Msg("updating push endpoint of the notification topic")
+	}
+	// CreateTopic replaces the attributes of an existing topic
 	attributes := map[string]string{
 		"persistent":    "true",
 		"push-endpoint": agentURL,
@@ -155,6 +173,27 @@ func (s *Service) getOrCreateTopic(ctx context.Context, name string, client *sns
 		return "", fmt.Errorf("%w: topic arn is nil", dom.ErrInternal)
 	}
 	return *topic.TopicArn, nil
+}
+
+func topicEndpoint(ctx context.Context, client *sns.Client, arn string) (string, error) {
+	res, err := client.GetTopicAttributes(ctx, &sns.GetTopicAttributesInput{TopicArn: aws.String(arn)})
+	if err != nil {
+		return "", fmt.Errorf("unable to get attributes of topic %q: %w", arn, err)
+	}
+	// Ceph RGW extension: a JSON string
+	var endpoint struct {
+		EndpointAddress string
+	}
+	if err := json.Unmarshal([]byte(res.Attributes["EndPoint"]), &endpoint); err != nil {
+		return "", fmt.Errorf("%w: unable to parse endpoint of topic %q: %w", dom.ErrInternal, arn, err)
+	}
+	return endpoint.EndpointAddress, nil
+}
+
+// The host is ignored: the webhook address of the worker may change.
+func isWebhookURL(endpoint, storage string) bool {
+	u, err := url.Parse(endpoint)
+	return err == nil && strings.HasSuffix(u.Path, WebhookPath(storage))
 }
 
 func (s *Service) findTopicARNByName(ctx context.Context, name string, client *sns.Client, nextToken *string) (string, error) {

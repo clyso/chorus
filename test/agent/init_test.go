@@ -6,6 +6,9 @@ import (
 	"os"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awscredentials "github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/sns"
 	cadmin "github.com/ceph/go-ceph/rgw/admin"
 	"github.com/minio/minio-go/v7"
 	mcredentials "github.com/minio/minio-go/v7/pkg/credentials"
@@ -29,8 +32,9 @@ var (
 	workerStorage  objstore.Config
 	workerHttpPort int
 
-	cephClient  *minio.Client
-	minioClient *minio.Client
+	cephClient    *minio.Client
+	cephSNSClient *sns.Client
+	minioClient   *minio.Client
 )
 
 func TestMain(m *testing.M) {
@@ -92,6 +96,12 @@ func setup(m *testing.M) int {
 	if err != nil {
 		panic(fmt.Sprintf("unable to create ceph client: %v", err))
 	}
+
+	cephSNSClient = sns.New(sns.Options{
+		BaseEndpoint: aws.String("http://" + cephS3Endpoint),
+		Region:       "default",
+		Credentials:  awscredentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
+	})
 
 	minioS3Endpoint := fmt.Sprintf("%s:%d", minioAccess.Host.Local, minioAccess.S3Port.Forwarded)
 	minioClient, err = minio.New(minioS3Endpoint, &minio.Options{

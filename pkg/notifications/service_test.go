@@ -158,6 +158,7 @@ func TestUserIDFromNotificationID(t *testing.T) {
 
 func TestGetOrCreateTopic(t *testing.T) {
 	const arnPrefix = "arn:aws:sns:default::"
+	agentURL := "http://worker" + WebhookPath("main")
 
 	tests := []struct {
 		name        string
@@ -184,6 +185,8 @@ func TestGetOrCreateTopic(t *testing.T) {
 				case "CreateTopic":
 					created = append(created, req.FormValue("Name"))
 					_, _ = fmt.Fprintf(w, "<CreateTopicResponse><CreateTopicResult><TopicArn>%s</TopicArn></CreateTopicResult></CreateTopicResponse>", arnPrefix+req.FormValue("Name"))
+				case "GetTopicAttributes":
+					_, _ = fmt.Fprintf(w, `<GetTopicAttributesResponse><GetTopicAttributesResult><Attributes><entry><key>EndPoint</key><value>{"EndpointAddress":%q}</value></entry></Attributes></GetTopicAttributesResult></GetTopicAttributesResponse>`, agentURL)
 				default:
 					http.Error(w, "unexpected action "+action, http.StatusBadRequest)
 				}
@@ -195,7 +198,7 @@ func TestGetOrCreateTopic(t *testing.T) {
 				Credentials:  credentials.NewStaticCredentialsProvider("key", "secret", ""),
 			})
 
-			got, err := NewService(nil).getOrCreateTopic(t.Context(), topicName("bob"), client, "http://worker/webhook")
+			got, err := NewService(nil).getOrCreateTopic(t.Context(), topicName("bob"), client, "main", agentURL)
 			r.NoError(err)
 			r.Equal(arnPrefix+"chorus-bob", got)
 			if tt.wantCreated {

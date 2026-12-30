@@ -283,11 +283,12 @@ func (h *policyHandlers) addBucketReplication(ctx context.Context, replicationID
 	if err != nil {
 		return fmt.Errorf("%w: unable to add bucket replication policy", err)
 	}
-	// create bucket notification for agent:
-	if restoreOnly && opts.AgentURL != "" {
-		zerolog.Ctx(ctx).Warn().Msg("bucket notifications are not set up: the source bucket does not exist")
-	} else if err := h.createAgentBucketNotification(ctx, replicationID, opts.AgentURL); err != nil {
-		return fmt.Errorf("%w: unable to create agent bucket notification", err)
+	if eventSource == pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION {
+		if restoreOnly {
+			zerolog.Ctx(ctx).Warn().Msg("bucket notifications are not set up: the source bucket does not exist")
+		} else if err := h.createAgentBucketNotification(ctx, replicationID, opts.AgentURL); err != nil {
+			return fmt.Errorf("%w: unable to create agent bucket notification", err)
+		}
 	}
 	uid := entity.UniversalFromBucketReplication(replicationID)
 	task, err := h.replicationManager.InitTask(uid)
@@ -426,9 +427,8 @@ func (h *policyHandlers) deleteReplication(ctx context.Context, uid entity.Unive
 		if err := h.policySvc.DeleteBucketReplication(ctx, bucketRepl); err != nil {
 			return nil, err
 		}
-		if exists && existing.AgentURL != "" {
-			err := h.notificationSvc.DeleteBucketNotification(ctx, bucketRepl.FromStorage, bucketRepl.User, bucketRepl.FromBucket)
-			if err != nil {
+		if exists && usesBucketNotification(existing.ReplicationStatus) {
+			if err := h.deleteUnusedBucketNotification(ctx, bucketRepl); err != nil {
 				zerolog.Ctx(ctx).Err(err).Msg("unable to delete agent bucket notification")
 			}
 		}
@@ -446,6 +446,36 @@ func (h *policyHandlers) deleteReplication(ctx context.Context, uid entity.Unive
 		return nil, err
 	}
 	return cleanup, nil
+}
+
+func usesBucketNotification(status *entity.ReplicationStatus) bool {
+	return eventSourceFromStatus(status) == pb.EventSource_EVENT_SOURCE_S3_NOTIFICATION
+}
+
+// deleteUnusedBucketNotification must be called after the replication is deleted:
+// replications of the same user and source bucket share one notification.
+func (h *policyHandlers) deleteUnusedBucketNotification(ctx context.Context, deleted entity.BucketReplicationPolicy) error {
+	ids, err := h.policySvc.ListReplicationIDs(ctx, []string{deleted.User})
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		other, ok := id.AsBucketID()
+		if !ok || other == deleted || other.FromStorage != deleted.FromStorage || other.FromBucket != deleted.FromBucket {
+			continue
+		}
+		info, err := h.policySvc.GetReplicationPolicyInfoExtended(ctx, id)
+		if errors.Is(err, dom.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if usesBucketNotification(info.ReplicationStatus) {
+			return nil
+		}
+	}
+	return h.notificationSvc.DeleteBucketNotification(ctx, deleted.FromStorage, deleted.User, deleted.FromBucket)
 }
 
 // removeLeftoversOfDeletedReplication must be called only after creation is validated:
@@ -498,11 +528,24 @@ func (h *policyHandlers) GetReplication(ctx context.Context, req *pb.Replication
 	if err != nil {
 		return nil, err
 	}
-	res := replicationToPb(uid, status)
+	res := h.replicationToPb(uid, status)
 	if err := h.fillInitHistory(ctx, res); err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+func (h *policyHandlers) replicationToPb(id entity.UniversalReplicationID, value entity.ReplicationStatusExtended) *pb.Replication {
+	res := replicationToPb(id, value)
+	if res.WebhookUrl != "" || res.EventSource != pb.EventSource_EVENT_SOURCE_WEBHOOK || h.webhookConf == nil {
+		return res
+	}
+	// user replications do not store the URL
+	storage := id.FromStorage()
+	if webhookURL, err := h.webhookURLForStorage(storage, h.credsSvc.Storages()[storage]); err == nil {
+		res.WebhookUrl = webhookURL
+	}
+	return res
 }
 
 func (h *policyHandlers) fillInitHistory(ctx context.Context, replications ...*pb.Replication) error {
@@ -606,7 +649,7 @@ func (h *policyHandlers) listBucketReplications(ctx context.Context, filter *pb.
 			continue
 		}
 		for k, v := range replications {
-			res = append(res, replicationToPb(entity.UniversalFromBucketReplication(k), v))
+			res = append(res, h.replicationToPb(entity.UniversalFromBucketReplication(k), v))
 		}
 	}
 	return res, nil
@@ -624,7 +667,7 @@ func (h *policyHandlers) listUserReplications(ctx context.Context, filter *pb.Li
 	}
 	res := make([]*pb.Replication, 0, len(replications))
 	for k, v := range replications {
-		res = append(res, replicationToPb(entity.UniversalFromUserReplication(k), v))
+		res = append(res, h.replicationToPb(entity.UniversalFromUserReplication(k), v))
 	}
 	return res, nil
 }
@@ -793,7 +836,7 @@ func (h *policyHandlers) StreamReplication(req *pb.ReplicationID, server grpc.Se
 			if err != nil {
 				return err
 			}
-			curr := replicationToPb(uid, res)
+			curr := h.replicationToPb(uid, res)
 			if err := h.fillInitHistory(ctx, curr); err != nil {
 				return err
 			}
@@ -907,11 +950,6 @@ func (h *policyHandlers) validateWebhookEventSource(eventSource pb.EventSource) 
 }
 
 func (h *policyHandlers) createAgentBucketNotification(ctx context.Context, replicationID entity.BucketReplicationPolicy, agentURL string) error {
-	if agentURL == "" {
-		// agent is not set
-		return nil
-	}
-	// create a topic and bucket notification for agent event source.
 	err := h.notificationSvc.SubscribeToBucketNotifications(ctx, replicationID.FromStorage, replicationID.User, replicationID.FromBucket, agentURL)
 	if err != nil {
 		_, cleanupErr := h.deleteReplication(context.Background(), entity.UniversalFromBucketReplication(replicationID))
