@@ -986,15 +986,13 @@ func (r *DiffSvc) RemoveDiffObjects(ctx context.Context, id entity.DiffFixID, us
 		return nil
 	}
 
-	listErrs := []error{}
 	namesAndVersions := []objstore.NameAndVersion{}
 	for _, objectName := range objectNames {
 		versionIter := client.ObjectVersions(ctx, location.Bucket, objectName)
 
 		for versionInfo, err := range versionIter {
 			if err != nil {
-				listErrs = append(listErrs, fmt.Errorf("unable to list version: %w", err))
-				continue
+				return fmt.Errorf("unable to list object versions: %w", err)
 			}
 			namesAndVersions = append(namesAndVersions, objstore.NameAndVersion{
 				Name:    objectName,
@@ -1005,9 +1003,8 @@ func (r *DiffSvc) RemoveDiffObjects(ctx context.Context, id entity.DiffFixID, us
 
 	removeErrs := client.RemoveVersionedObjects(ctx, location.Bucket, namesAndVersions)
 
-	if len(listErrs) > 0 || len(removeErrs) > 0 {
-		joinErr := errors.Join(errors.Join(listErrs...), errors.Join(removeErrs...))
-		return fmt.Errorf("unable to delete object versions: %w", joinErr)
+	if len(removeErrs) > 0 {
+		return fmt.Errorf("unable to delete object versions: %w", errors.Join(removeErrs...))
 	}
 
 	return nil
