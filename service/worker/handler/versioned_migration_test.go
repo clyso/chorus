@@ -48,10 +48,12 @@ func (s *versionInfoCopySvc) GetLastMigratedVersionInfo(context.Context, string,
 	return entity.ObjectVersionInfo{}, dom.ErrNotFound
 }
 
-func (s *versionInfoCopySvc) PrepareVersion(_ context.Context, _ entity.UniversalReplicationID, from, to copy.File, _ bool) (func() error, error) {
-	return func() error {
-		s.copied[to.Storage] = append(s.copied[to.Storage], from.Version)
-		return nil
+func (s *versionInfoCopySvc) PrepareVersion(_ context.Context, _ entity.UniversalReplicationID, from, to copy.File, _ bool) (*copy.PreparedVersion, error) {
+	return &copy.PreparedVersion{
+		Write: func() error {
+			s.copied[to.Storage] = append(s.copied[to.Storage], from.Version)
+			return nil
+		},
 	}, nil
 }
 
@@ -196,15 +198,20 @@ func (s *backupVersionsCopySvc) MatchVersions(context.Context, string, copy.File
 	return entity.ObjectVersionInfo{Version: s.common}, nil
 }
 
-func (s *backupVersionsCopySvc) PrepareVersion(_ context.Context, _ entity.UniversalReplicationID, from, _ copy.File, replace bool) (func() error, error) {
-	return func() error {
-		if replace {
+func (s *backupVersionsCopySvc) PrepareVersion(_ context.Context, _ entity.UniversalReplicationID, from, _ copy.File, replace bool) (*copy.PreparedVersion, error) {
+	version := &copy.PreparedVersion{}
+	if replace {
+		version.ClearDestination = func() error {
 			s.cleared = true
 			s.copied = nil
+			return nil
 		}
+	}
+	version.Write = func() error {
 		s.copied = append(s.copied, from.Version)
 		return nil
-	}, nil
+	}
+	return version, nil
 }
 
 func TestVersionedMigrationSvc_ResumesVersions(t *testing.T) {
