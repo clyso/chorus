@@ -46,16 +46,28 @@ message DiffCheckRequest { repeated MigrateLocation locations = 1; }
 
 message DiffCheck {
   repeated MigrateLocation locations = 1;
+  // Estimated total check tasks, including completed and failed tasks.
   uint64 queued = 2;
+  // Check tasks that succeeded.
   uint64 completed = 3;
   bool ready = 4;
   bool consistent = 5;
   bool versioned = 6;
   bool ignore_sizes = 7;
   bool ignore_etags = 8;
+  // Estimated total repair tasks, including completed and failed tasks.
   uint64 fix_queued = 9;
+  // Repair tasks that succeeded.
   uint64 fix_completed = 10;
   bool fix_ready = 11;
+  // Failed check tasks that will not be retried automatically.
+  uint64 failed = 12;
+  // Failed repair tasks that will not be retried automatically.
+  uint64 fix_failed = 13;
+  // Failed check attempts, including those for tasks that later succeeded.
+  uint64 attempted = 14;
+  // Failed repair attempts, including those for tasks that later succeeded.
+  uint64 fix_attempted = 15;
 }
 
 message ListDiffChecksResponse { repeated DiffCheck checks = 1; }

@@ -637,6 +637,17 @@ func (r *DiffSvc) GetDiffList(ctx context.Context) ([]entity.DiffStatus, error) 
 	return statuses, nil
 }
 
+func diffQueueStatus(stats *tasks.QueueStats) entity.DiffQueueStatus {
+	completed := stats.ProcessedTotal - stats.FailedTotal
+	return entity.DiffQueueStatus{
+		Queued:    uint64(completed + stats.Unprocessed),
+		Completed: uint64(completed),
+		Failed:    uint64(stats.Archived),
+		Attempted: uint64(stats.FailedTotal),
+		Ready:     stats.Unprocessed == 0,
+	}
+}
+
 func (r *DiffSvc) GetDiffStatus(ctx context.Context, id entity.DiffID) (entity.DiffStatus, error) {
 	diffQueue := tasks.DiffQueue(id)
 
@@ -656,21 +667,15 @@ func (r *DiffSvc) GetDiffStatus(ctx context.Context, id entity.DiffID) (entity.D
 		return entity.DiffStatus{}, fmt.Errorf("unable to get diff queue stats: %w", err)
 	}
 
-	ready := diffQueueStats.Unprocessed == 0
-
 	status := entity.DiffStatus{
 		Locations: id.Locations,
 		Check: entity.DiffCheckStatus{
-			Queue: entity.DiffQueueStatus{
-				Queued:    uint64(diffQueueStats.Unprocessed + diffQueueStats.ProcessedTotal),
-				Completed: uint64(diffQueueStats.ProcessedTotal),
-				Ready:     ready,
-			},
+			Queue:    diffQueueStatus(diffQueueStats),
 			Settings: settings,
 		},
 	}
 
-	if !ready {
+	if !status.Check.Queue.Ready {
 		return status, nil
 	}
 
@@ -696,11 +701,7 @@ func (r *DiffSvc) GetDiffStatus(ctx context.Context, id entity.DiffID) (entity.D
 		return entity.DiffStatus{}, fmt.Errorf("unable to get diff fix queue stats: %w", err)
 	}
 
-	status.FixQueue = &entity.DiffQueueStatus{
-		Queued:    uint64(fixQueueStats.Unprocessed + fixQueueStats.ProcessedTotal),
-		Completed: uint64(fixQueueStats.ProcessedTotal),
-		Ready:     fixQueueStats.Unprocessed == 0,
-	}
+	status.FixQueue = new(diffQueueStatus(fixQueueStats))
 
 	return status, nil
 }

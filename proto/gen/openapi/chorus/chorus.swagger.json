@@ -1309,11 +1309,13 @@
         },
         "queued": {
           "type": "string",
-          "format": "uint64"
+          "format": "uint64",
+          "description": "Estimated total check tasks, including completed and failed tasks."
         },
         "completed": {
           "type": "string",
-          "format": "uint64"
+          "format": "uint64",
+          "description": "Check tasks that succeeded."
         },
         "ready": {
           "type": "boolean"
@@ -1332,14 +1334,36 @@
         },
         "fixQueued": {
           "type": "string",
-          "format": "uint64"
+          "format": "uint64",
+          "description": "Estimated total repair tasks, including completed and failed tasks."
         },
         "fixCompleted": {
           "type": "string",
-          "format": "uint64"
+          "format": "uint64",
+          "description": "Repair tasks that succeeded."
         },
         "fixReady": {
           "type": "boolean"
+        },
+        "failed": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Failed check tasks that will not be retried automatically."
+        },
+        "fixFailed": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Failed repair tasks that will not be retried automatically."
+        },
+        "attempted": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Failed check attempts, including those for tasks that later succeeded."
+        },
+        "fixAttempted": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Failed repair attempts, including those for tasks that later succeeded."
         }
       }
     },

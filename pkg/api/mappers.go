@@ -520,6 +520,8 @@ func diffStatusToPB(in entity.DiffStatus) *pb.DiffCheck {
 		Locations:   diffLocationsToPB(in.Locations),
 		Queued:      in.Check.Queue.Queued,
 		Completed:   in.Check.Queue.Completed,
+		Failed:      in.Check.Queue.Failed,
+		Attempted:   in.Check.Queue.Attempted,
 		Ready:       in.Check.Queue.Ready,
 		Consistent:  in.Check.Consistent,
 		Versioned:   in.Check.Settings.Versioned,
@@ -530,6 +532,8 @@ func diffStatusToPB(in entity.DiffStatus) *pb.DiffCheck {
 	if in.FixQueue != nil {
 		status.FixQueued = in.FixQueue.Queued
 		status.FixCompleted = in.FixQueue.Completed
+		status.FixFailed = in.FixQueue.Failed
+		status.FixAttempted = in.FixQueue.Attempted
 		status.FixReady = in.FixQueue.Ready
 	}
 

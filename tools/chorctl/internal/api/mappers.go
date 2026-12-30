@@ -278,7 +278,7 @@ func DurationToStr(age time.Duration) string {
 }
 
 func DiffHeader() string {
-	return "STORAGES\tSTATUS\tSTATS"
+	return "STORAGES\tSTATUS\tQUEUED\tCOMPLETED\tATTEMPTED\tFAILED"
 }
 
 func DiffRow(in *pb.DiffCheck) string {
@@ -300,55 +300,65 @@ func diffStatusAndStats(in *pb.DiffCheck) (string, string) {
 	// List keeps the locations and leaves status fields at their defaults when
 	// the saved settings or check queue cannot be found.
 	if !in.Ready && in.Queued == 0 {
-		return "unavailable", "-"
+		return "unavailable", "-\t-\t-\t-"
 	}
 
 	// display check status if fix not started or if consistent
 	// display fix status otherwise
-	var status string
 	if in.Consistent || in.FixQueued == 0 {
-		stats := fmt.Sprintf("%d/%d", in.Completed, in.Queued)
-		if !in.Ready {
-			status = "check in progress"
-		} else if !in.Consistent {
-			status = "not consistent"
-		} else {
-			status = "consistent"
+		stats, failed := diffQueueStats(in.Queued, in.Completed, in.Attempted, in.Failed)
+		switch {
+		case failed:
+			return "check failed", stats
+		case !in.Ready:
+			return "check in progress", stats
+		case !in.Consistent:
+			return "not consistent", stats
+		default:
+			return "consistent", stats
 		}
-
-		return status, stats
 	}
 
-	stats := fmt.Sprintf("%d/%d", in.FixCompleted, in.FixQueued)
-	if !in.FixReady {
-		status = "fix in progress"
-	} else {
-		status = "fixed"
+	stats, failed := diffQueueStats(in.FixQueued, in.FixCompleted, in.FixAttempted, in.FixFailed)
+	switch {
+	case failed:
+		return "fix failed", stats
+	case !in.FixReady:
+		return "fix in progress", stats
+	default:
+		return "fixed", stats
 	}
+}
 
-	return status, stats
+func diffQueueStats(queued, completed, attempted, failed uint64) (string, bool) {
+	stats := fmt.Sprintf("%d\t%d\t%d\t%d", queued, completed, attempted, failed)
+	return stats, failed > 0 && completed+failed == queued
 }
 
 func DiffReportBrief(in *pb.DiffCheck) string {
-	briefTable := `CHECK
+	brief := fmt.Sprintf(`CHECK
 READY:	%t
 QUEUED:	%d
 COMPLETED:	%d
+ATTEMPTED:	%d
+FAILED:	%d
 CONSISTENT:	%t
 VERSIONED:	%t
 IGNORE SIZES:	%t
-IGNORE ETAGS:	%t`
+IGNORE ETAGS:	%t`, in.Ready, in.Queued, in.Completed, in.Attempted, in.Failed,
+		in.Consistent, in.Versioned, in.IgnoreSizes, in.IgnoreEtags)
 	if in.FixQueued == 0 {
-		return fmt.Sprintf(briefTable, in.Ready, in.Queued, in.Completed, in.Consistent, in.Versioned, in.IgnoreSizes, in.IgnoreEtags)
+		return brief
 	}
-	briefTable += `
+
+	return brief + fmt.Sprintf(`
 
 FIX
-READY: %t
-QUEUED: %d
-COMPLETED: %d`
-
-	return fmt.Sprintf(briefTable, in.Ready, in.Queued, in.Completed, in.Consistent, in.Versioned, in.IgnoreSizes, in.IgnoreEtags, in.FixReady, in.FixQueued, in.FixCompleted)
+READY:	%t
+QUEUED:	%d
+COMPLETED:	%d
+ATTEMPTED:	%d
+FAILED:	%d`, in.FixReady, in.FixQueued, in.FixCompleted, in.FixAttempted, in.FixFailed)
 }
 
 func DiffReportHeader(locations []*pb.MigrateLocation, versioned bool, withSize bool, withEtag bool) string {

@@ -192,6 +192,121 @@ func TestStartDiffExcludesPurgeUntilEnqueued(t *testing.T) {
 	r.Equal(replacement, status.Check.Settings)
 }
 
+type diffStatusQueues struct {
+	tasks.QueueService
+	stats map[string]*tasks.QueueStats
+}
+
+func (q diffStatusQueues) Stats(_ context.Context, queue string) (*tasks.QueueStats, error) {
+	stats, ok := q.stats[queue]
+	if !ok {
+		return nil, dom.ErrNotFound
+	}
+	return stats, nil
+}
+
+func TestGetDiffStatusDuringRetries(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	client := testutil.SetupRedis(t)
+	queues := diffStatusQueues{stats: make(map[string]*tasks.QueueStats)}
+	svc := NewDiffSvc(client, nil, queues, nil, nil, nil, nil)
+	pair, _ := diffReports()
+	r.NoError(svc.settingsStore.Set(ctx, pair, entity.NewDiffSettings(diffUser, false, false, false)))
+
+	requireStatus := func(check entity.DiffQueueStatus, fix *entity.DiffQueueStatus) {
+		t.Helper()
+		status, err := svc.GetDiffStatus(ctx, pair)
+		r.NoError(err)
+		r.Equal(check, status.Check.Queue)
+		r.False(status.Check.Consistent)
+		r.Equal(fix, status.FixQueue)
+	}
+
+	t.Log("the root task was archived on its first attempt")
+	checkQueue := tasks.DiffQueue(pair)
+	queues.stats[checkQueue] = &tasks.QueueStats{
+		ProcessedTotal: 1,
+		FailedTotal:    1,
+		Unprocessed:    1,
+		Archived:       1,
+	}
+	requireStatus(entity.DiffQueueStatus{
+		Queued:    1,
+		Failed:    1,
+		Attempted: 1,
+	}, nil)
+
+	t.Log("on recheck the source listing succeeds and the destination listing fails twice")
+	source := entity.NewDiffLocation(diffSource, diffOrigin)
+	row := entity.NewEtagDiffSetID(pair, diffKey, diffPhotoSize, "source-etag")
+	r.NoError(svc.setStore.Add(ctx, row, entity.NewDiffSetEntry(source, false), uint8(len(pair.Locations))))
+
+	queues.stats[checkQueue] = &tasks.QueueStats{
+		ProcessedTotal: 3,
+		FailedTotal:    1,
+		Unprocessed:    1,
+	}
+	waiting := entity.DiffQueueStatus{
+		Queued:    3,
+		Completed: 2,
+		Attempted: 1,
+	}
+	requireStatus(waiting, nil)
+
+	queues.stats[checkQueue].ProcessedTotal++
+	queues.stats[checkQueue].FailedTotal++
+	waiting.Attempted = 2
+	requireStatus(waiting, nil)
+
+	t.Log("the destination listing succeeds on the second retry")
+	queues.stats[checkQueue].ProcessedTotal++
+	queues.stats[checkQueue].Unprocessed = 0
+	ready := entity.DiffQueueStatus{
+		Queued:    3,
+		Completed: 3,
+		Attempted: 2,
+		Ready:     true,
+	}
+	requireStatus(ready, nil)
+
+	t.Log("a copy waits for a retry and then succeeds")
+	fixQueue := tasks.DiffFixQueue(pair)
+	queues.stats[fixQueue] = &tasks.QueueStats{
+		ProcessedTotal: 4,
+		FailedTotal:    1,
+		Unprocessed:    1,
+	}
+	requireStatus(ready, &entity.DiffQueueStatus{
+		Queued:    4,
+		Completed: 3,
+		Attempted: 1,
+	})
+
+	queues.stats[fixQueue].ProcessedTotal++
+	queues.stats[fixQueue].Unprocessed = 0
+	requireStatus(ready, &entity.DiffQueueStatus{
+		Queued:    4,
+		Completed: 4,
+		Attempted: 1,
+		Ready:     true,
+	})
+
+	t.Log("a separate repair has two archived copies and one pending copy")
+	queues.stats[fixQueue] = &tasks.QueueStats{
+		ProcessedTotal: 55,
+		FailedTotal:    52,
+		Unprocessed:    3,
+		Archived:       2,
+	}
+	requireStatus(ready, &entity.DiffQueueStatus{
+		Queued:    6,
+		Completed: 3,
+		Failed:    2,
+		Attempted: 52,
+	})
+}
+
 type versionCopyWorkers struct {
 	diff      *DiffCtrl
 	migration *svc

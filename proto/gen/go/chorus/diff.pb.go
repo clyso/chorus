@@ -247,18 +247,30 @@ func (x *DiffCheckRequest) GetLocations() []*MigrateLocation {
 }
 
 type DiffCheck struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Locations     []*MigrateLocation     `protobuf:"bytes,1,rep,name=locations,proto3" json:"locations,omitempty"`
-	Queued        uint64                 `protobuf:"varint,2,opt,name=queued,proto3" json:"queued,omitempty"`
-	Completed     uint64                 `protobuf:"varint,3,opt,name=completed,proto3" json:"completed,omitempty"`
-	Ready         bool                   `protobuf:"varint,4,opt,name=ready,proto3" json:"ready,omitempty"`
-	Consistent    bool                   `protobuf:"varint,5,opt,name=consistent,proto3" json:"consistent,omitempty"`
-	Versioned     bool                   `protobuf:"varint,6,opt,name=versioned,proto3" json:"versioned,omitempty"`
-	IgnoreSizes   bool                   `protobuf:"varint,7,opt,name=ignore_sizes,json=ignoreSizes,proto3" json:"ignore_sizes,omitempty"`
-	IgnoreEtags   bool                   `protobuf:"varint,8,opt,name=ignore_etags,json=ignoreEtags,proto3" json:"ignore_etags,omitempty"`
-	FixQueued     uint64                 `protobuf:"varint,9,opt,name=fix_queued,json=fixQueued,proto3" json:"fix_queued,omitempty"`
-	FixCompleted  uint64                 `protobuf:"varint,10,opt,name=fix_completed,json=fixCompleted,proto3" json:"fix_completed,omitempty"`
-	FixReady      bool                   `protobuf:"varint,11,opt,name=fix_ready,json=fixReady,proto3" json:"fix_ready,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Locations []*MigrateLocation     `protobuf:"bytes,1,rep,name=locations,proto3" json:"locations,omitempty"`
+	// Estimated total check tasks, including completed and failed tasks.
+	Queued uint64 `protobuf:"varint,2,opt,name=queued,proto3" json:"queued,omitempty"`
+	// Check tasks that succeeded.
+	Completed   uint64 `protobuf:"varint,3,opt,name=completed,proto3" json:"completed,omitempty"`
+	Ready       bool   `protobuf:"varint,4,opt,name=ready,proto3" json:"ready,omitempty"`
+	Consistent  bool   `protobuf:"varint,5,opt,name=consistent,proto3" json:"consistent,omitempty"`
+	Versioned   bool   `protobuf:"varint,6,opt,name=versioned,proto3" json:"versioned,omitempty"`
+	IgnoreSizes bool   `protobuf:"varint,7,opt,name=ignore_sizes,json=ignoreSizes,proto3" json:"ignore_sizes,omitempty"`
+	IgnoreEtags bool   `protobuf:"varint,8,opt,name=ignore_etags,json=ignoreEtags,proto3" json:"ignore_etags,omitempty"`
+	// Estimated total repair tasks, including completed and failed tasks.
+	FixQueued uint64 `protobuf:"varint,9,opt,name=fix_queued,json=fixQueued,proto3" json:"fix_queued,omitempty"`
+	// Repair tasks that succeeded.
+	FixCompleted uint64 `protobuf:"varint,10,opt,name=fix_completed,json=fixCompleted,proto3" json:"fix_completed,omitempty"`
+	FixReady     bool   `protobuf:"varint,11,opt,name=fix_ready,json=fixReady,proto3" json:"fix_ready,omitempty"`
+	// Failed check tasks that will not be retried automatically.
+	Failed uint64 `protobuf:"varint,12,opt,name=failed,proto3" json:"failed,omitempty"`
+	// Failed repair tasks that will not be retried automatically.
+	FixFailed uint64 `protobuf:"varint,13,opt,name=fix_failed,json=fixFailed,proto3" json:"fix_failed,omitempty"`
+	// Failed check attempts, including those for tasks that later succeeded.
+	Attempted uint64 `protobuf:"varint,14,opt,name=attempted,proto3" json:"attempted,omitempty"`
+	// Failed repair attempts, including those for tasks that later succeeded.
+	FixAttempted  uint64 `protobuf:"varint,15,opt,name=fix_attempted,json=fixAttempted,proto3" json:"fix_attempted,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -368,6 +380,34 @@ func (x *DiffCheck) GetFixReady() bool {
 		return x.FixReady
 	}
 	return false
+}
+
+func (x *DiffCheck) GetFailed() uint64 {
+	if x != nil {
+		return x.Failed
+	}
+	return 0
+}
+
+func (x *DiffCheck) GetFixFailed() uint64 {
+	if x != nil {
+		return x.FixFailed
+	}
+	return 0
+}
+
+func (x *DiffCheck) GetAttempted() uint64 {
+	if x != nil {
+		return x.Attempted
+	}
+	return 0
+}
+
+func (x *DiffCheck) GetFixAttempted() uint64 {
+	if x != nil {
+		return x.FixAttempted
+	}
+	return 0
 }
 
 type ListDiffChecksResponse struct {
@@ -768,7 +808,7 @@ const file_chorus_diff_proto_rawDesc = "" +
 	"\tlocations\x18\x01 \x03(\v2\x17.chorus.MigrateLocationR\tlocations\x12 \n" +
 	"\vsourceIndex\x18\x02 \x01(\x04R\vsourceIndex\"I\n" +
 	"\x10DiffCheckRequest\x125\n" +
-	"\tlocations\x18\x01 \x03(\v2\x17.chorus.MigrateLocationR\tlocations\"\xf3\x02\n" +
+	"\tlocations\x18\x01 \x03(\v2\x17.chorus.MigrateLocationR\tlocations\"\xed\x03\n" +
 	"\tDiffCheck\x125\n" +
 	"\tlocations\x18\x01 \x03(\v2\x17.chorus.MigrateLocationR\tlocations\x12\x16\n" +
 	"\x06queued\x18\x02 \x01(\x04R\x06queued\x12\x1c\n" +
@@ -784,7 +824,12 @@ const file_chorus_diff_proto_rawDesc = "" +
 	"fix_queued\x18\t \x01(\x04R\tfixQueued\x12#\n" +
 	"\rfix_completed\x18\n" +
 	" \x01(\x04R\ffixCompleted\x12\x1b\n" +
-	"\tfix_ready\x18\v \x01(\bR\bfixReady\"C\n" +
+	"\tfix_ready\x18\v \x01(\bR\bfixReady\x12\x16\n" +
+	"\x06failed\x18\f \x01(\x04R\x06failed\x12\x1d\n" +
+	"\n" +
+	"fix_failed\x18\r \x01(\x04R\tfixFailed\x12\x1c\n" +
+	"\tattempted\x18\x0e \x01(\x04R\tattempted\x12#\n" +
+	"\rfix_attempted\x18\x0f \x01(\x04R\ffixAttempted\"C\n" +
 	"\x16ListDiffChecksResponse\x12)\n" +
 	"\x06checks\x18\x01 \x03(\v2\x11.chorus.DiffCheckR\x06checks\"R\n" +
 	"\x19GetDiffCheckReportRequest\x125\n" +
