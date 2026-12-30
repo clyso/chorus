@@ -895,6 +895,7 @@ func TestRestartReplication_VersionedCopyPending(t *testing.T) {
 		dropped          bool
 		emptyDestination bool
 	}{
+		{name: "completed copy repeated without a restart"},
 		{name: "pending, two restarts, destination synced", restarts: 2},
 		{name: "dropped, destination empty", restarts: 1, dropped: true, emptyDestination: true},
 	}
@@ -925,10 +926,12 @@ func TestRestartReplication_VersionedCopyPending(t *testing.T) {
 			listQ, copyQ := tasks.InitMigrationListQueue(uid), tasks.InitMigrationCopyQueue(uid)
 			_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
 			r.NoError(err)
-			waitInitDone(t, e, id)
-			r.Len(objectVersions(t, e.F1Client, bucket, obj), 3, "initial replication copies all versions")
+
+			initial := waitInitDone(t, e, id)
+			initialIDs := objectVersions(t, e.F1Client, bucket, obj)
+			r.Len(initialIDs, 3, "initial replication copies all versions")
 			if tt.emptyDestination {
-				for _, v := range objectVersions(t, e.F1Client, bucket, obj) {
+				for _, v := range initialIDs {
 					r.NoError(e.F1Client.RemoveObject(ctx, bucket, obj, mclient.RemoveObjectOptions{VersionID: v}))
 				}
 			}
@@ -959,8 +962,20 @@ func TestRestartReplication_VersionedCopyPending(t *testing.T) {
 			} else {
 				r.NoError(insp.RunTask(copyQ, copyTaskID))
 			}
-			waitInitDone(t, e, id)
-			src, dst := objectVersions(t, e.MainClient, bucket, obj), objectVersions(t, e.F1Client, bucket, obj)
+
+			repl := waitInitDone(t, e, id)
+			r.Zero(repl.InitObjFailed + repl.InitListFailed)
+
+			dst := objectVersions(t, e.F1Client, bucket, obj)
+			if tt.restarts == 0 {
+				r.Equal(initial.InitObjDone+1, repl.InitObjDone, "the repeated copy must be processed")
+				info, err := insp.GetQueueInfo(copyQ)
+				r.NoError(err)
+				r.Zero(info.Archived)
+				r.Equal(initialIDs, dst, "the repeated copy must preserve destination version IDs")
+				return
+			}
+			src := objectVersions(t, e.MainClient, bucket, obj)
 			r.Len(dst, len(src), "destination must have the source versions once")
 		})
 	}

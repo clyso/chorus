@@ -107,10 +107,6 @@ func (r *VersionedMigrationSvc) ListVersions(ctx context.Context, objectID entit
 }
 
 func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replicationID entity.BucketReplicationPolicy, objectID entity.VersionedObjectID) error {
-	versions := &r.objectVersionInfoStore.RedisIDKeyList
-	if xctx.GetReplicationMode(ctx) != entity.ModeBackup {
-		return copyVersions(ctx, r.copySvc, r.objectLocker, replicationID, objectID, versions, objectID)
-	}
 	ctx = log.WithObjName(ctx, objectID.Name)
 	lock, err := lockVersions(ctx, r.objectLocker, replicationID, objectID.Name)
 	if err != nil {
@@ -118,33 +114,65 @@ func (r *VersionedMigrationSvc) MigrateVersions(ctx context.Context, replication
 	}
 	defer lock.Release(ctx)
 
+	versions := &r.objectVersionInfoStore.RedisIDKeyList
 	var first uint64
-	err = lock.Do(ctx, time.Second*2, func() (err error) {
-		first, err = r.prepareBackup(ctx, replicationID, objectID)
+	var pending bool
+	err = lock.Do(ctx, time.Second*2, func() error {
+		// A completed copy can be redelivered after its version list has been removed.
+		var err error
+		pending, err = r.hasPendingVersions(ctx, objectID)
+		if err != nil || !pending {
+			return err
+		}
+
+		mode := xctx.GetReplicationMode(ctx)
+		if mode != entity.ModeBackup {
+			first, err = prepareDestination(ctx, r.copySvc, replicationID, objectID.Name, versions, objectID, mode == entity.ModeRestore)
+			return err
+		}
+
+		var isDifferent bool
+		first, isDifferent, err = r.backupResumePoint(ctx, replicationID, objectID, false)
+		if err != nil {
+			return err
+		}
+		if isDifferent {
+			// events can copy versions that were written after the listing
+			if err := r.ListVersions(ctx, objectID, replicationID); err != nil {
+				return err
+			}
+			pending, err = r.hasPendingVersions(ctx, objectID)
+			if err != nil || !pending {
+				return err
+			}
+			first, isDifferent, err = r.backupResumePoint(ctx, replicationID, objectID, false)
+			if err != nil {
+				return err
+			}
+		}
+		first, err = r.prepareBackup(ctx, replicationID, objectID, first, isDifferent)
 		return err
 	})
-	if err != nil {
+	if err != nil || !pending {
 		return err
 	}
 	return copyVersionsFrom(ctx, r.copySvc, lock, replicationID, objectID, versions, objectID, first)
 }
 
-// prepareBackup is prepareDestination for a backup, which can have versions copied by events or before a restore.
-func (r *VersionedMigrationSvc) prepareBackup(ctx context.Context, replicationID entity.BucketReplicationPolicy, objectID entity.VersionedObjectID) (uint64, error) {
-	first, isDifferent, err := r.backupResumePoint(ctx, replicationID, objectID, false)
+func (r *VersionedMigrationSvc) hasPendingVersions(ctx context.Context, objectID entity.VersionedObjectID) (bool, error) {
+	_, err := r.objectVersionInfoStore.GetLeft(ctx, objectID)
+	if errors.Is(err, dom.ErrNotFound) {
+		return false, nil
+	}
 	if err != nil {
-		return 0, err
+		return false, fmt.Errorf("unable to check pending object versions: %w", err)
 	}
-	if isDifferent {
-		// events can copy versions that were written after the listing
-		if err := r.ListVersions(ctx, objectID, replicationID); err != nil {
-			return 0, err
-		}
-		first, isDifferent, err = r.backupResumePoint(ctx, replicationID, objectID, false)
-		if err != nil {
-			return 0, err
-		}
-	}
+	return true, nil
+}
+
+// prepareBackup is prepareDestination for a backup, which can have versions copied by events or before a restore.
+func (r *VersionedMigrationSvc) prepareBackup(ctx context.Context, replicationID entity.BucketReplicationPolicy,
+	objectID entity.VersionedObjectID, first uint64, isDifferent bool) (uint64, error) {
 	if !isDifferent {
 		if first == 0 {
 			return 0, nil

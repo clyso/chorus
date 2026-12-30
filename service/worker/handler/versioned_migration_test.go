@@ -216,6 +216,7 @@ func TestVersionedMigrationSvc_ResumesVersions(t *testing.T) {
 		destination []entity.ObjectVersionInfo
 		// written are source versions added after the listing
 		written     []entity.ObjectVersionInfo
+		emptyRelist bool
 		wantCopied  []string
 		wantCleared bool
 		suspended   bool
@@ -228,6 +229,13 @@ func TestVersionedMigrationSvc_ResumesVersions(t *testing.T) {
 		{name: "suspended versioning keeps one version", last: "v2", destination: versions("null"), wantCopied: []string{"v3"}, suspended: true, mode: entity.ModeBackup},
 		{name: "an event copied a new version first", last: "v4", destination: versions("d"), written: versions("v4"), wantCopied: []string{"v1", "v2", "v3", "v4"}, wantCleared: true, mode: entity.ModeBackup},
 		{name: "an event copied a new version to a complete backup", last: "v4", destination: versions("d", "c", "b", "a"), written: versions("v4"), mode: entity.ModeBackup},
+		{
+			name:        "all source versions are gone when backup lists again",
+			last:        "v0",
+			destination: versions("b", "a"),
+			emptyRelist: true,
+			mode:        entity.ModeBackup,
+		},
 		{name: "last migrated version is deleted from the source", last: "v0", destination: versions("a"), wantCopied: []string{"v1", "v2", "v3"}, wantCleared: true, mode: entity.ModeMigration},
 		{name: "a restore changed the version IDs of the source", last: "old", common: "v2", destination: versions("b", "a"), wantCopied: []string{"v3"}, mode: entity.ModeBackup},
 		{name: "a backup without versioning is overwritten, not cleared", last: "old", destination: versions("null"), wantCopied: []string{"v1", "v2", "v3"}, suspended: true, mode: entity.ModeBackup},
@@ -252,6 +260,10 @@ func TestVersionedMigrationSvc_ResumesVersions(t *testing.T) {
 
 			r.NoError(svc.ListVersions(ctx, objectID, replicationID))
 			copySvc.versions["src"] = append(tt.written, copySvc.versions["src"]...)
+			if tt.emptyRelist {
+				delete(copySvc.versions, "src")
+			}
+
 			r.NoError(svc.MigrateVersions(ctx, replicationID, objectID))
 			r.Equal(tt.wantCopied, copySvc.copied)
 			r.Equal(tt.wantCleared, copySvc.cleared)
