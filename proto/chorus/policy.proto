@@ -266,7 +266,7 @@ enum SSEMode {
   SSE_MODE_COPY = 1;
   // Strict: enable SSE-S3 (AES256) on every destination bucket, whatever the
   // source bucket has. If the destination cannot use it, the replication of
-  // the bucket fails before any object is copied.
+  // the bucket fails before existing objects are copied.
   SSE_MODE_ALWAYS = 2;
 }
 
@@ -493,10 +493,11 @@ message Replication {
   // Number of objects initial replication could not copy. Errors are in the
   // worker logs. Reset to 0 when a new run starts.
   int64 init_obj_failed = 18;
-  // Number of buckets initial replication could not create and object
-  // listings it could not complete. Objects in them are not copied. In
-  // MODE_RESTORE, also buckets whose settings could not be restored. Errors are
-  // in the worker logs. Reset to 0 when a new run starts.
+  // Number of buckets that could not be created or, with SSE_MODE_ALWAYS, not
+  // be set up for server-side encryption, and of object listings that could
+  // not be completed. Existing objects in them are not copied. In
+  // MODE_RESTORE, also of buckets whose settings could not be restored. Errors
+  // are in the worker logs. Reset to 0 when a new run starts.
   int64 init_list_failed = 19;
   // Number of source data change events that could not be synced to
   // destination. Errors are in the worker logs. Reset to 0

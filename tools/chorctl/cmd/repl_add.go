@@ -81,7 +81,7 @@ changes the default encryption that a destination bucket already has.
   copy    copy it from the source bucket; if the destination cannot use it,
           objects are copied without it and the worker logs a warning
   always  enable SSE-S3 (AES256) on every destination bucket; if the destination
-          cannot use it, the bucket fails before any object is copied
+          cannot use it, the bucket fails before existing objects are copied
   chorctl repl add --from main --to follower --user admin --sse copy
 
 Backup: lifecycle, policy, owner and ACL of the source buckets are saved in the

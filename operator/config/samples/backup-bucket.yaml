@@ -65,5 +65,6 @@ spec:
     preserveACLGrants: true
     # Server-side encryption (SSE) of the destination buckets: None, Copy (the default
     # encryption of the source bucket, if the destination can use it) or Always (SSE-S3,
-    # and the bucket fails if the destination cannot use it). Default: None
+    # and the bucket fails if the destination cannot use it). Default: features.sse
+    # of the Chorus worker, which is none if not configured
     # sse: Copy
