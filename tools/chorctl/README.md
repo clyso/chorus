@@ -74,6 +74,7 @@ chorctl repl update -u <user> -b <bucket> -f <from storage> -t <to storage> --sc
 # copy uses the default encryption of the source bucket if the destination supports it.
 # always enables SSE-S3 on every destination bucket, and fails the bucket if that is not possible.
 # Not set: worker default. Independent of client-side encryption (--encrypt-with-key).
+# Storage requirements and limits: docs/migration-scope.md
 chorctl repl add -u <user> -b <bucket> -f <from storage> -t <to storage> --sse copy
 
 # Show one replication with its past runs

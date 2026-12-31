@@ -70,6 +70,7 @@ The first run starts at once. The [samples](../operator/config/samples) show all
 
 - Do not let two resources write to the same backup bucket.
 - Use separate backup credentials for each account. A restore of all buckets copies back every backup bucket that they can list.
+- To let the backup storage encrypt the objects, set `options.sse` to `Copy` or `Always`, see [server-side encryption](migration-scope.md#server-side-encryption-sse). If it is not set, the worker default `features.sse` from the Helm values is used.
 - To keep owners and version IDs on Ceph RGW, use a [system user](backup-restore.md#ceph-rgw-with-a-system-user).
 
 ## Check a backup
@@ -84,7 +85,7 @@ account-a   photos   Backup   Succeeded   True    Synced   10h           3d
 - `READY` is `True` if the replication is set up. It can take about 2 minutes for a new resource. If it stays `False`, `kubectl describe` shows the reason.
 - `LAST BACKUP` is the time since the last successful run started.
 
-If a run fails, the log of the Chorus worker has the reason.
+If a run fails, the log of the Chorus worker has the reason. `status.currentRun` has the numbers of failed objects and listings. A bucket that cannot be encrypted with `sse: Always` counts as a failed listing.
 
 ## Run now or pause
 
@@ -144,7 +145,7 @@ helm uninstall chorus -n chorus
 
 ## Limits
 
-- Only S3 storages, and no [encrypted backups](encrypted-backup.md).
+- Only S3 storages, and no [client-side encrypted backups](encrypted-backup.md).
 - Only `schedule`, `paused`, `options` and `restore` can be changed. For other changes, create the resource again.
 - Without the [proxy](../service/proxy/README.md), changes are copied only by the next run, and objects deleted on the source stay in the backup.
 - To turn on the proxy later, delete the resources first and create them again after the upgrade.

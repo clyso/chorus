@@ -147,7 +147,7 @@ const (
 	SSEMode_SSE_MODE_COPY SSEMode = 1
 	// Strict: enable SSE-S3 (AES256) on every destination bucket, whatever the
 	// source bucket has. If the destination cannot use it, the replication of
-	// the bucket fails before any object is copied.
+	// the bucket fails before existing objects are copied.
 	SSEMode_SSE_MODE_ALWAYS SSEMode = 2
 )
 
@@ -1081,10 +1081,11 @@ type Replication struct {
 	// Number of objects initial replication could not copy. Errors are in the
 	// worker logs. Reset to 0 when a new run starts.
 	InitObjFailed int64 `protobuf:"varint,18,opt,name=init_obj_failed,json=initObjFailed,proto3" json:"init_obj_failed,omitempty"`
-	// Number of buckets initial replication could not create and object
-	// listings it could not complete. Objects in them are not copied. In
-	// MODE_RESTORE, also buckets whose settings could not be restored. Errors are
-	// in the worker logs. Reset to 0 when a new run starts.
+	// Number of buckets that could not be created or, with SSE_MODE_ALWAYS, not
+	// be set up for server-side encryption, and of object listings that could
+	// not be completed. Existing objects in them are not copied. In
+	// MODE_RESTORE, also of buckets whose settings could not be restored. Errors
+	// are in the worker logs. Reset to 0 when a new run starts.
 	InitListFailed int64 `protobuf:"varint,19,opt,name=init_list_failed,json=initListFailed,proto3" json:"init_list_failed,omitempty"`
 	// Number of source data change events that could not be synced to
 	// destination. Errors are in the worker logs. Reset to 0

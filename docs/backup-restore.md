@@ -44,6 +44,7 @@ These options choose what is backed up besides the objects and their metadata. A
 | `--versioning` | bucket versioning and all object versions | off |
 | `--lifecycle` | bucket lifecycle | off |
 | `--policy` | bucket policy | off |
+| `--sse` | bucket default encryption, see [Server-side encryption](#server-side-encryption-sse) | `none` |
 
 Bucket CORS rules are always backed up.
 
@@ -60,7 +61,7 @@ A restart finds changes that Chorus did not see, but not deleted objects: they s
 
 The backup bucket is a normal bucket with the same object names. Chorus keeps its own objects in it under the prefix `.chorus/`:
 
-- `.chorus/bucket-settings` has the bucket settings that are saved but not active: lifecycle, policy, owner and ACL. It also has tags, CORS and versioning if the backup storage rejected them.
+- `.chorus/bucket-settings` has the bucket settings that are saved but not active: lifecycle, policy, owner and ACL. It also has tags, CORS and versioning if the backup storage rejected them, and the default encryption of the source bucket if `--sse` is used.
 - `.chorus/objects/` has values of single objects. Normally Chorus stores them in the metadata of the backup object, as `x-amz-meta-chorus-*`. It uses this place only if they do not fit there.
 
 Do not change or delete these objects, and do not add a lifecycle rule that does. A restore does not copy them, or the added metadata, to the source.
@@ -99,7 +100,7 @@ If the progress does not move, check the worker log for errors. Chorus retries a
 
 If something failed, find the reason in the worker log, fix it and use `chorctl repl restart`.
 
-Settings, owners or ACLs that a storage rejects do not count as failures. The worker logs a warning and continues.
+Settings, owners or ACLs that a storage rejects do not count as failures. The worker logs a warning and continues. The exception is [`--sse always`](#server-side-encryption-sse).
 
 `chorctl repl pause` and `chorctl repl resume` work as in any replication, also during a restore. Nothing is lost: Chorus continues where it was paused. Resume a paused backup before you use `restart`, `restore` or `end-restore`.
 
@@ -141,11 +142,13 @@ The target of a restore is always the source of the backup.
    chorctl repl end-restore -u user1 -b photos -f one -t two
    ```
 
+   If the source uses SSE-KMS, first read what [the next backup run](#server-side-encryption-sse) can do.
+
 For a user-level backup, use the same commands without `-b`. They restore all buckets of the user that have a backup, also buckets that you deleted from the source on purpose. If you do not want them back, delete their backup buckets before the restore.
 
 What happens to data that is already on the source:
 
-- An object that did not change is not copied again. Only its ACL is restored, and its tags if the backup storage does not support tags.
+- An object that did not change is not copied again, except [with SSE-KMS on some storages](#server-side-encryption-sse). Only its ACL is restored, and its tags if the backup storage does not support tags.
 - An object that differs from the backup is overwritten. If versions are restored and the version history differs, all its versions are replaced.
 - An object that is not in the backup stays.
 
@@ -169,6 +172,28 @@ If the Redis data of Chorus is lost too:
    ```
 
 4. Continue with step 4 of [Restore](#restore).
+
+## Server-side encryption (SSE)
+
+With `--sse copy` or `--sse always`, Chorus sets the default encryption of the backup buckets, see [Server-side encryption](migration-scope.md#server-side-encryption-sse) for the modes, requirements and failures.
+
+In both modes it also saves the default encryption of the source bucket, with the KMS key ID, for a restore. With `copy` it is saved also if the backup storage rejects it, and in both modes if the backup bucket has another setting. The KMS key itself is not saved: keep it safe, a restore cannot bring it back.
+
+A restore sets the saved encryption on the source bucket before it copies objects:
+
+- The option must be `copy` or `always` during the restore. With `none`, the saved setting is ignored. If you add the replication again, for example [with a new Chorus](#restore-with-a-new-chorus), set `--sse` again.
+- `always` does not encrypt a source bucket that had no default encryption.
+- Default encryption that the source bucket already has is kept. According to the AWS documentation this includes new AWS buckets, which always have SSE-S3. So if an AWS source bucket used SSE-KMS, create it with SSE-KMS before the restore. Otherwise the objects are restored with SSE-S3, and the first backup run after the restore replaces the saved key ID. Chorus was not tested with AWS here.
+- If the source rejects the saved setting, for example because the KMS key is missing, the objects are restored without it. The log has `bucket default encryption is not restored`, also if the bucket has another setting. Objects that are already restored do not become encrypted by a restart.
+
+If the backup storage rejects `--sse always` in the first run, the bucket has no saved settings. It cannot be restored, even if live changes were copied into it: a restore of this bucket fails, and a restore of all buckets skips it.
+
+**SSE-KMS on a source with other ETags:** if restored objects get [ETags that are not MD5](migration-scope.md#sse-kms-and-etags), for example on MinIO, Chorus cannot tell that they are unchanged:
+
+- Running the restore again copies all objects again.
+- The first backup run after `end-restore` copies all objects again. In a versioned backup bucket it deletes the versions of an object before it copies them again. **Keep the restored source until this run has finished without failures.**
+
+Backups with [client-side encryption](encrypted-backup.md) are not affected, because Chorus compares their content.
 
 ## When source data is deleted
 
@@ -201,6 +226,6 @@ Not restored as it was:
 
 Also:
 
-- Lifecycle, policy, CORS and versioning changes are backed up with the next restart or scheduled run.
+- Lifecycle, policy, default encryption, CORS and versioning changes are backed up with the next restart or scheduled run.
 - A [diff check](../tools/chorctl/README.md#diff) of a backup shows differences that are expected, for example the objects of Chorus.
 - Values of old copies under `.chorus/objects/` are deleted only together with the bucket.

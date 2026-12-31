@@ -19,6 +19,8 @@ Use a [credential reference](./credential-providers.md) to read a key or passphr
 
 Chorus encrypts the contents, content headers and user metadata. By default, [object names](#object-names-in-chorus-v1) remain visible. **A live replication from `main` to `follower` also copies deletions.** Use separate retention if you need to keep earlier copies.
 
+This page is about client-side encryption: Chorus encrypts the objects, and `follower` never gets the key. With [server-side encryption (SSE)](./migration-scope.md#server-side-encryption-sse) `follower` encrypts the objects itself and returns them decrypted to every client that can read them. The two are independent, and you can add `--sse` to any `repl add` command here.
+
 ## Replicating a bucket
 
 The following example uses two S3 storages, a new destination bucket and `storage.disableProxy: true`. Worker has credentials for `admin` on both storages. Enable the management API with `api.enabled: true` on the Worker that `chorctl` connects to.

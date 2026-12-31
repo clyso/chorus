@@ -1736,7 +1736,7 @@
         "initListFailed": {
           "type": "string",
           "format": "int64",
-          "description": "Number of buckets initial replication could not create and object\nlistings it could not complete. Objects in them are not copied. In\nMODE_RESTORE, also buckets whose settings could not be restored. Errors are\nin the worker logs. Reset to 0 when a new run starts."
+          "description": "Number of buckets that could not be created or, with SSE_MODE_ALWAYS, not\nbe set up for server-side encryption, and of object listings that could\nnot be completed. Existing objects in them are not copied. In\nMODE_RESTORE, also of buckets whose settings could not be restored. Errors\nare in the worker logs. Reset to 0 when a new run starts."
         },
         "eventsFailed": {
           "type": "string",
@@ -2099,7 +2099,7 @@
         "SSE_MODE_ALWAYS"
       ],
       "default": "SSE_MODE_NONE",
-      "description": "Server-side encryption (SSE) of the destination buckets, done by the storage.\nChorus sets the default encryption of a destination bucket before it copies\nobjects, and never changes one that the bucket already has. Objects already\nin the bucket stay as they are.\n\n - SSE_MODE_NONE: Do not set the default encryption of destination buckets.\n - SSE_MODE_COPY: Best effort: copy the default encryption of the source bucket, SSE-S3 or\nSSE-KMS with the same key ID. If the destination cannot use it, objects\nare copied without it and the worker logs a warning.\n - SSE_MODE_ALWAYS: Strict: enable SSE-S3 (AES256) on every destination bucket, whatever the\nsource bucket has. If the destination cannot use it, the replication of\nthe bucket fails before any object is copied."
+      "description": "Server-side encryption (SSE) of the destination buckets, done by the storage.\nChorus sets the default encryption of a destination bucket before it copies\nobjects, and never changes one that the bucket already has. Objects already\nin the bucket stay as they are.\n\n - SSE_MODE_NONE: Do not set the default encryption of destination buckets.\n - SSE_MODE_COPY: Best effort: copy the default encryption of the source bucket, SSE-S3 or\nSSE-KMS with the same key ID. If the destination cannot use it, objects\nare copied without it and the worker logs a warning.\n - SSE_MODE_ALWAYS: Strict: enable SSE-S3 (AES256) on every destination bucket, whatever the\nsource bucket has. If the destination cannot use it, the replication of\nthe bucket fails before existing objects are copied."
     },
     "chorusSetUserCredentialsRequest": {
       "type": "object",

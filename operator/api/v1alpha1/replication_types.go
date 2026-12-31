@@ -254,11 +254,13 @@ type ReplicationOptions struct {
 	// source bucket, SSE-S3 or SSE-KMS with the same key ID. If the destination
 	// cannot use it, objects are copied without it and the Chorus worker logs a
 	// warning. Always enables SSE-S3 (AES256) on every destination bucket. If the
-	// destination cannot use it, the bucket fails before any object is copied.
-	// Default encryption that a destination bucket already has is never changed.
+	// destination cannot use it, the bucket fails before existing objects are
+	// copied. Default encryption that a destination bucket already has is never
+	// changed.
 	// With Copy and Always, a backup also saves the default encryption of the
 	// source bucket for a restore. A change applies from the next run of a bucket,
-	// and objects that are already copied stay as they are. Default: None.
+	// and objects that are already copied stay as they are. Default:
+	// features.sse of the Chorus worker, which is none if not configured.
 	// +optional
 	SSE SSEMode `json:"sse,omitempty"`
 }
