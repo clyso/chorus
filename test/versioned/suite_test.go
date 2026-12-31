@@ -18,11 +18,14 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"io"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	cadmin "github.com/ceph/go-ceph/rgw/admin"
+	"github.com/google/uuid"
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack"
 	kcredentials "github.com/gophercloud/gophercloud/v2/openstack/identity/v3/credentials"
@@ -41,6 +44,7 @@ import (
 	"github.com/clyso/chorus/pkg/s3"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 	"github.com/clyso/chorus/service/worker"
+	"github.com/clyso/chorus/service/worker/copy"
 	"github.com/clyso/chorus/test/app"
 	"github.com/clyso/chorus/test/env"
 	"github.com/clyso/chorus/test/gen"
@@ -69,6 +73,8 @@ const (
 
 	preserveVersionIDs           = true
 	checkSourceIDsInMetadataOnly = false
+
+	revisionKey = "photo"
 )
 
 var legacySeed = flag.Int64("ginkgo.seed", time.Now().UnixNano(), "replay versioned migrations from earlier runs")
@@ -82,6 +88,12 @@ type migrationSuite struct {
 type ec2Credentials struct {
 	Access string `json:"access"`
 	Secret string `json:"secret"`
+}
+
+type sourceRevision struct {
+	id       string
+	body     string
+	revision string
 }
 
 func TestEnv(t *testing.T) {
@@ -192,6 +204,162 @@ func (s *migrationSuite) TestCephSystemUserPreservesObjectVersions() {
 		SecretAccessKey: to.SystemPassword,
 	})
 	s.migrate(source, destination, cephSourceBucket, cephDestinationBucket, preserveVersionIDs)
+}
+
+func (s *migrationSuite) TestObjectVersionsBetweenMinIOAndCeph() {
+	t := s.T()
+	r := s.Require()
+	s.startEnvironment(map[string]env.ComponentCreationConfig{
+		sourceStorage:      env.AsMinio(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
+		destinationStorage: env.AsCeph(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
+	})
+
+	minioStorage := s.minioStorage(sourceStorage)
+	cfg, err := s.environment.GetCephAccessConfig(destinationStorage)
+	r.NoError(err)
+	cephStorage := storage(cfg.Host.LocalAddress(cfg.Port), s3.ProviderCeph, s3.CredentialsV4{
+		AccessKeyID:     cfg.SystemUser,
+		SecretAccessKey: cfg.SystemPassword,
+	})
+
+	minioClient, minioCore := app.CreateClient(t, minioStorage.StorageAddress, minioStorage.Credentials[replicationUser])
+	cephClient, cephCore := app.CreateClient(t, cephStorage.StorageAddress, cephStorage.Credentials[replicationUser])
+	client := s.startWorker(minioStorage, cephStorage)
+
+	s.Run("minio-to-ceph", func() {
+		id := &pb.ReplicationID{
+			User:        replicationUser,
+			FromStorage: sourceStorage,
+			FromBucket:  new(minioBucket),
+			ToStorage:   destinationStorage,
+			ToBucket:    new(minioBucket),
+		}
+		s.migrateAndRestart(client, id, minioClient, cephCore, preserveVersionIDs)
+	})
+
+	s.Run("ceph-to-minio", func() {
+		t := s.T()
+		r := require.New(t)
+
+		_, err := client.AddRouting(t.Context(), &pb.AddRoutingRequest{
+			User:      replicationUser,
+			Bucket:    new(cephSourceBucket),
+			ToStorage: destinationStorage,
+		})
+		r.NoError(err)
+
+		id := &pb.ReplicationID{
+			User:        replicationUser,
+			FromStorage: destinationStorage,
+			FromBucket:  new(cephSourceBucket),
+			ToStorage:   sourceStorage,
+			ToBucket:    new(cephSourceBucket),
+		}
+		s.migrateAndRestart(client, id, cephClient, minioCore, checkSourceIDsInMetadataOnly)
+	})
+}
+
+func (s *migrationSuite) migrateAndRestart(client pb.PolicyClient, id *pb.ReplicationID, from *minio.Client, to *minio.Core, preserveIDs bool) {
+	t := s.T()
+	t.Helper()
+	r := s.Require()
+	ctx := t.Context()
+
+	bucket := id.GetFromBucket()
+	r.NoError(from.MakeBucket(ctx, bucket, minio.MakeBucketOptions{}))
+	r.NoError(from.EnableVersioning(ctx, bucket))
+
+	var revisions []sourceRevision
+	put := func(body, revision string) {
+		t.Helper()
+		opts := minio.PutObjectOptions{
+			UserMetadata: map[string]string{"revision": revision},
+		}
+		info, err := from.PutObject(ctx, bucket, revisionKey, strings.NewReader(body), int64(len(body)), opts)
+		r.NoError(err)
+		r.NotEmpty(info.VersionID)
+
+		revisions = append(revisions, sourceRevision{
+			id:       info.VersionID,
+			body:     body,
+			revision: revision,
+		})
+	}
+
+	waitForCopy := func(done int64) {
+		t.Helper()
+		var status *pb.Replication
+		r.EventuallyWithT(func(c *assert.CollectT) {
+			check := require.New(c)
+			repl, err := client.GetReplication(ctx, id)
+			check.NoError(err)
+			check.True(repl.IsInitDone)
+			check.Equal(done, repl.InitObjDone)
+			status = repl
+		}, migrationTimeout, migrationPollInterval, "copying %s", bucket)
+
+		r.Zero(status.InitListFailed, "listing %s", bucket)
+		r.Zero(status.InitObjFailed, "copying %s", bucket)
+		r.Equal(done, status.InitObjListed)
+	}
+
+	t.Log("Migrating three versions including two with identical contents")
+	put("A", "1")
+	put("B", "2")
+	put("B", "3")
+
+	_, err := client.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
+	r.NoError(err)
+
+	waitForCopy(1)
+	initial := requireRevisions(t, to, id.GetToBucket(), revisions, preserveIDs)
+
+	t.Log("Restarting after one more write of the same contents")
+	put("B", "4")
+
+	_, err = client.RestartReplication(ctx, id)
+	r.NoError(err)
+
+	waitForCopy(2)
+	restarted := requireRevisions(t, to, id.GetToBucket(), revisions, preserveIDs)
+	r.Equal(initial, restarted[1:], "earlier destination versions must survive restart")
+}
+
+func requireRevisions(t *testing.T, to *minio.Core, bucket string, revisions []sourceRevision, preserveIDs bool) []objectVersion {
+	t.Helper()
+	r := require.New(t)
+	history := listHistories(t, to.Client, bucket)
+	r.Len(history, 1)
+	versions := history[revisionKey]
+	r.Len(versions, len(revisions))
+
+	check := func(versionID string, index int) {
+		t.Helper()
+		opts := minio.GetObjectOptions{VersionID: versionID}
+		body, info, _, err := to.GetObject(t.Context(), bucket, revisionKey, opts)
+		r.NoError(err, "reading destination version %q", versionID)
+
+		data, err := io.ReadAll(body)
+		closeErr := body.Close()
+		r.NoError(err)
+		r.NoError(closeErr)
+
+		want := revisions[len(revisions)-1-index]
+		r.Equal(versions[index].id, info.VersionID)
+		r.Equal(want.body, string(data))
+		r.Equal(want.revision, info.Metadata.Get("X-Amz-Meta-Revision"))
+		r.Equal([]string{want.id}, info.Metadata.Values(copy.CChorusSourceVersionIDMetaHeader))
+		if preserveIDs {
+			r.Equal(want.id, info.VersionID, "the RGW system user preserves MinIO version IDs")
+		}
+	}
+
+	for i, v := range versions {
+		r.NoError(uuid.Validate(v.id), "destination version %q", v.id)
+		check(v.id, i)
+	}
+	check("", 0)
+	return versions
 }
 
 func (s *migrationSuite) TestCephKeystonePreservesObjectVersions() {
