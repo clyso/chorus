@@ -29,7 +29,6 @@ const (
 	EventSourceWebhook        EventSource = "webhook"
 )
 
-// SSEMode selects the server-side encryption of destination buckets.
 type SSEMode string
 
 const (

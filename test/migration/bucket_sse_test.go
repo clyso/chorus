@@ -79,7 +79,6 @@ func (f *fakeBucketEncryption) loseBucket(bucket string) {
 	f.unencrypted = nil
 }
 
-// checkRestored also checks that the bucket was encrypted before the first object.
 func (f *fakeBucketEncryption) checkRestored(t *testing.T, bucket string) {
 	t.Helper()
 	r := require.New(t)

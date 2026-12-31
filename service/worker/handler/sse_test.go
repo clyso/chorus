@@ -48,8 +48,7 @@ const (
 )
 
 type sseBucket struct {
-	t *testing.T
-	// fail maps a request to the status of its answer.
+	t          *testing.T
 	fail       map[string]int
 	rule       string
 	ignorePut  bool

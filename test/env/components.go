@@ -129,8 +129,7 @@ const (
 	CMinioPassword       = "minioadmin"
 	CMinioS3Port         = 9000
 	CMinioManagementPort = 9001
-	// CMinioKMSKey protects only the test containers.
-	CMinioKMSKey = "IyqsU3kMFloCNup4BsZtf/rmfHVcTgznO2F25CkEH1g="
+	CMinioKMSKey         = "IyqsU3kMFloCNup4BsZtf/rmfHVcTgznO2F25CkEH1g="
 
 	CGarageImage             = "dxflrs/garage:v1.0.1"
 	CGarageReplicationFactor = 1
@@ -2277,7 +2276,6 @@ func startCephInstanceWithKeystone(ctx context.Context, env *TestEnvironment, co
 
 const cRGWVaultTokenPath = "/etc/rgw-vault-token"
 
-// prepareRGWVault creates the key in Vault and returns the RGW configuration that uses them.
 func prepareRGWVault(ctx context.Context, env *TestEnvironment, vault *rgwVault) (conf string, token testcontainers.ContainerFile, err error) {
 	access, err := env.GetVaultAccessConfig(vault.instanceName)
 	if err != nil {
