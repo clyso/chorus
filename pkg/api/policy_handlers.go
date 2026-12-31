@@ -59,8 +59,6 @@ func PolicyHandlers(
 	queueSvc tasks.QueueService,
 	policySvc policy.Service,
 	versionSvc meta.VersionService,
-	objectListStateStore *store.MigrationObjectListStateStore,
-	bucketListStateStore *store.MigrationBucketListStateStore,
 	notificationSvc *notifications.Service,
 	replicationStatusLocker *store.ReplicationStatusLocker,
 	userLocker *store.UserLocker,
@@ -74,8 +72,6 @@ func PolicyHandlers(
 		queueSvc:                queueSvc,
 		policySvc:               policySvc,
 		versionSvc:              versionSvc,
-		objectListStateStore:    objectListStateStore,
-		bucketListStateStore:    bucketListStateStore,
 		notificationSvc:         notificationSvc,
 		replicationStatusLocker: replicationStatusLocker,
 		userLocker:              userLocker,
@@ -93,8 +89,6 @@ type policyHandlers struct {
 	queueSvc                tasks.QueueService
 	policySvc               policy.Service
 	versionSvc              meta.VersionService
-	objectListStateStore    *store.MigrationObjectListStateStore
-	bucketListStateStore    *store.MigrationBucketListStateStore
 	notificationSvc         *notifications.Service
 	replicationStatusLocker *store.ReplicationStatusLocker
 	userLocker              *store.UserLocker
@@ -496,13 +490,7 @@ func (h *policyHandlers) deleteReplicationMetadata(ctx context.Context, uid enti
 	if err := h.versionSvc.Cleanup(ctx, uid); err != nil {
 		return fmt.Errorf("%w: unable to delete version metadata", err)
 	}
-	if err := h.objectListStateStore.DeleteForReplication(ctx, uid); err != nil {
-		return fmt.Errorf("%w: unable to delete list obj metadata", err)
-	}
-	if err := h.bucketListStateStore.DeleteForReplication(ctx, uid); err != nil {
-		return fmt.Errorf("%w: unable to delete list bucket metadata", err)
-	}
-	return nil
+	return h.replicationManager.DeleteMigrationState(ctx, uid)
 }
 
 func (h *policyHandlers) DeleteSwitch(ctx context.Context, req *pb.ReplicationID) (*emptypb.Empty, error) {

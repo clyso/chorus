@@ -85,15 +85,47 @@ func TestDeleteReplication_DropsTaskOfDeletedReplication(t *testing.T) {
 	putWithProxyTask("before-delete", generation)
 	r.Eventually(func() bool { return countObjs(e.F1Client, bucket) == 11 }, e.WaitLong, e.RetryShort)
 
+	t.Log("Seed pending versions for a key absent from the source so relisting cannot replace them")
+	versions := store.NewObjectVersionInfoStore(configDB)
+	object := entity.NewVersionedObjectID(uid, bucket, "unlisted")
+	otherPolicy := policy
+	otherPolicy.ToStorage = "f2"
+	other := entity.NewVersionedObjectID(entity.UniversalFromBucketReplication(otherPolicy), bucket, object.Name)
+	version := entity.ObjectVersionInfo{Version: "v1"}
+	otherVersion := entity.ObjectVersionInfo{Version: "v2"}
+
+	requireVersions := func(key entity.VersionedObjectID, want entity.ObjectVersionInfo) {
+		t.Helper()
+		got, err := versions.GetAll(ctx, key)
+		r.NoError(err)
+		r.Equal([]entity.ObjectVersionInfo{want}, got)
+	}
+
+	r.NoError(versions.AddLeft(ctx, object, version))
+	r.NoError(versions.AddLeft(ctx, other, otherVersion))
+	requireVersions(object, version)
+	requireVersions(other, otherVersion)
+
 	_, err = e.PolicyClient.DeleteReplication(ctx, id)
 	r.NoError(err)
+	_, err = versions.GetLeft(ctx, object)
+	r.ErrorIs(err, dom.ErrNotFound, "delete must remove pending versions")
+	requireVersions(other, otherVersion)
 
 	putWithProxyTask("after-delete", generation)
 	r.Eventually(eventQueueDrained, e.WaitLong, e.RetryShort)
 	r.Equal(11, countObjs(e.F1Client, bucket), "task of deleted replication must not be executed")
 
+	t.Log("Recreate the replication with a version list left by a late write")
+	r.NoError(versions.AddLeft(ctx, object, version))
+	requireVersions(object, version)
+
 	_, err = e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id})
 	r.NoError(err)
+	_, err = versions.GetLeft(ctx, object)
+	r.ErrorIs(err, dom.ErrNotFound, "re-adding must remove leftover versions")
+	requireVersions(other, otherVersion)
+
 	r.Eventually(func() bool {
 		rep, err := e.PolicyClient.GetReplication(ctx, id)
 		return err == nil && rep.IsInitDone
