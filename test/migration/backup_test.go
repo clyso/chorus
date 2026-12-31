@@ -143,6 +143,7 @@ func TestBackup_BucketSettings(t *testing.T) {
 	r := require.New(t)
 	ctx := t.Context()
 	sourceAPI, backupAPI := &bucketAPI{}, &bucketAPI{}
+	sourceSSE := &fakeBucketEncryption{configs: map[string]string{source: kmsBucketConfig}}
 	rejectVersioning := &app.FailResponses{
 		Match:  func(req *http.Request) bool { return req.Method == http.MethodPut && req.URL.Query().Has("versioning") },
 		Code:   "NotImplemented",
@@ -154,12 +155,12 @@ func TestBackup_BucketSettings(t *testing.T) {
 	conf.Api.Webhook.Enabled = true
 	conf.Api.Webhook.BaseURL = "http://localhost:1"
 	e := app.SetupEmbedded(t, conf, proxyConf,
-		app.WithStorageMiddleware("main", sourceAPI.Middleware),
+		app.WithStorageMiddleware("main", func(next http.Handler) http.Handler { return sourceAPI.Middleware(sourceSSE.Middleware(next)) }),
 		app.WithStorageMiddleware("f1", func(next http.Handler) http.Handler { return backupAPI.Middleware(rejectVersioning.Middleware(next)) }))
 	id := &pb.ReplicationID{User: user, FromStorage: "main", ToStorage: "f1", FromBucket: new(source), ToBucket: new(dest)}
 	req := &pb.AddReplicationRequest{
 		Id:   id,
-		Opts: &pb.ReplicationOpts{Lifecycle: new(true), Policy: new(true), Versioning: new(true)},
+		Opts: &pb.ReplicationOpts{Lifecycle: new(true), Policy: new(true), Versioning: new(true), Sse: pb.SSEMode_SSE_MODE_COPY.Enum()},
 		Mode: pb.ReplicationMode_MODE_BACKUP,
 	}
 	settings := func() map[string]any {
@@ -179,6 +180,7 @@ func TestBackup_BucketSettings(t *testing.T) {
 	saved := settings()
 	r.Len(saved["lifecycle"], 1)
 	r.JSONEq(backupPolicy, saved["policy"].(string))
+	r.Contains(saved, "sse", "default encryption is saved although the backup storage rejected it")
 	r.Contains(saved["versioning"], "<Status>Enabled</Status>", "versioning is saved because the backup storage rejected it")
 	r.Empty(backupAPI.written(), "lifecycle and policy must not be applied to the backup bucket")
 
@@ -201,6 +203,7 @@ func TestBackup_BucketSettings(t *testing.T) {
 
 	t.Log("losing the source bucket and the replication")
 	removeBucketWithVersions(t, e.MainClient, source)
+	sourceSSE.loseBucket(source)
 	sourceAPI.isLost.Store(true)
 	_, err = e.PolicyClient.DeleteReplication(ctx, id)
 	r.NoError(err)
@@ -227,12 +230,14 @@ func TestBackup_BucketSettings(t *testing.T) {
 	repl = waitInitDone(t, e, id)
 	r.Zero(repl.InitObjFailed + repl.InitListFailed)
 	r.Equal([]string{"policy", "lifecycle", "notification"}, sourceAPI.written())
+	sourceSSE.checkRestored(t, source)
 	versioning, err := e.MainClient.GetBucketVersioning(ctx, source)
 	r.NoError(err)
 	r.True(versioning.Enabled())
 	_, err = e.PolicyClient.EndRestore(ctx, &pb.EndRestoreRequest{Id: id})
 	r.NoError(err)
 	waitInitDone(t, e, id)
+	r.Equal(saved["sse"], settings()["sse"])
 	r.NotContains(settings(), "policy", "settings removed from a source bucket with objects are removed from the backup")
 }
 
@@ -403,6 +408,8 @@ func TestBackup_Encrypted(t *testing.T) {
 
 	sourceAPI := &bucketAPI{}
 	backupAPI := &bucketAPI{}
+	sourceSSE := &fakeBucketEncryption{configs: map[string]string{}}
+	backupSSE := &fakeBucketEncryption{configs: map[string]string{}}
 	rejectTags := &app.FailResponses{
 		Match:  func(r *http.Request) bool { return r.URL.Query().Has("tagging") },
 		Code:   "NotImplemented",
@@ -411,9 +418,9 @@ func TestBackup_Encrypted(t *testing.T) {
 	}
 
 	e := app.SetupEmbedded(t, conf, proxyConf,
-		app.WithStorageMiddleware("main", sourceAPI.Middleware),
+		app.WithStorageMiddleware("main", func(next http.Handler) http.Handler { return sourceAPI.Middleware(sourceSSE.Middleware(next)) }),
 		app.WithStorageMiddleware("f1", func(next http.Handler) http.Handler {
-			return backupAPI.Middleware(rejectTags.Middleware(next))
+			return backupAPI.Middleware(rejectTags.Middleware(backupSSE.Middleware(next)))
 		}))
 
 	backupRequest := func(source, dest, key string, obfuscate bool) *pb.AddReplicationRequest {
@@ -434,6 +441,7 @@ func TestBackup_Encrypted(t *testing.T) {
 				Tagging:        new(true),
 				Lifecycle:      new(true),
 				Policy:         new(true),
+				Sse:            pb.SSEMode_SSE_MODE_ALWAYS.Enum(),
 			},
 		}
 	}
@@ -483,6 +491,7 @@ func TestBackup_Encrypted(t *testing.T) {
 		r.True(string(settings) == objContent(t, e.F1Client, backupV1Bucket, backupSettingsKey), "restore changed the saved settings")
 		r.True(string(photo) == objContent(t, e.F1Client, backupV1Bucket, backupV1Name), "restore changed the saved photo")
 
+		r.Empty(sourceSSE.config(backupV1Source), "settings saved without default encryption do not add it")
 		sourceAPI.mu.Lock()
 		defer sourceAPI.mu.Unlock()
 		r.JSONEq(backupV1Policy, string(sourceAPI.policy))
@@ -515,6 +524,7 @@ func TestBackup_Encrypted(t *testing.T) {
 			dest := "backup-" + names
 			r.NoError(e.MainClient.MakeBucket(ctx, source, mclient.MakeBucketOptions{}))
 			putObj(t, e.MainClient, source, backupPhotoKey, "original photo")
+			sourceSSE.setConfig(source, kmsBucketConfig)
 
 			req := backupRequest(source, dest, "backup test passphrase", obfuscate)
 			req.Opts.KeyKind = pb.KeyKind_KEY_KIND_SEED.Enum()
@@ -532,6 +542,8 @@ func TestBackup_Encrypted(t *testing.T) {
 			settings := objContent(t, e.F1Client, dest, backupSettingsKey)
 			r.True(strings.HasPrefix(settings, "CHRB\x01"), "the settings must be encrypted")
 			r.NotContains(settings, "expire")
+			r.NotContains(settings, "key-1")
+			r.Contains(backupSSE.config(dest), "AES256")
 			r.Empty(backupAPI.written())
 
 			key := objects[0]
@@ -601,11 +613,13 @@ func TestBackup_Encrypted(t *testing.T) {
 
 			t.Log("Restore the object, tags and bucket settings")
 			putObj(t, e.F1Client, dest, backupSettingsKey, settings)
+			sourceSSE.loseBucket(source)
 			before := len(sourceAPI.written())
 			_, err = e.PolicyClient.RestoreReplication(ctx, &pb.RestoreReplicationRequest{Id: id})
 			r.NoError(err)
 			repl = waitInitDone(t, e, id)
 			r.Zero(repl.InitListFailed + repl.InitObjFailed)
+			sourceSSE.checkRestored(t, source)
 			r.Equal("original photo", objContent(t, e.MainClient, source, backupPhotoKey))
 			got, err := e.MainClient.GetObjectTagging(ctx, source, backupPhotoKey, mclient.GetObjectTaggingOptions{})
 			r.NoError(err)

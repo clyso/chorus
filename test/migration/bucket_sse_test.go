@@ -29,6 +29,8 @@ import (
 	"github.com/clyso/chorus/test/app"
 )
 
+const kmsBucketConfig = `<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>aws:kms</SSEAlgorithm><KMSMasterKeyID>key-1</KMSMasterKeyID></ApplyServerSideEncryptionByDefault><BucketKeyEnabled>true</BucketKeyEnabled></Rule></ServerSideEncryptionConfiguration>`
+
 // fakeBucketEncryption adds bucket encryption, which gofakes3 does not support.
 type fakeBucketEncryption struct {
 	mu          sync.Mutex
@@ -55,6 +57,38 @@ func (f *fakeBucketEncryption) Middleware(next http.Handler) http.Handler {
 		}
 		_, _ = io.WriteString(w, f.configs[bucket])
 	})
+}
+
+func (f *fakeBucketEncryption) config(bucket string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.configs[bucket]
+}
+
+func (f *fakeBucketEncryption) setConfig(bucket, config string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.configs[bucket] = config
+}
+
+// loseBucket forgets the setting of a deleted bucket and all earlier writes.
+func (f *fakeBucketEncryption) loseBucket(bucket string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.configs, bucket)
+	f.unencrypted = nil
+}
+
+// checkRestored also checks that the bucket was encrypted before the first object.
+func (f *fakeBucketEncryption) checkRestored(t *testing.T, bucket string) {
+	t.Helper()
+	r := require.New(t)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, text := range []string{"<SSEAlgorithm>aws:kms<", "<KMSMasterKeyID>key-1<", "<BucketKeyEnabled>true<"} {
+		r.Contains(f.configs[bucket], text)
+	}
+	r.Empty(f.unencrypted, "objects were restored before the bucket was encrypted")
 }
 
 func TestBucketSSE(t *testing.T) {
