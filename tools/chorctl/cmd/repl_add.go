@@ -74,14 +74,8 @@ Copy tags but not ACLs:
 Restart the replication every day at 02:00 (worker's local time):
   chorctl repl add --from main --to follower --user admin --schedule "0 2 * * *"
 
-Server-side encryption (SSE): Chorus sets the default encryption of the
-destination buckets, and the storage encrypts new objects. S3 only. Chorus never
-changes the default encryption that a destination bucket already has.
-  none    do not set it
-  copy    copy it from the source bucket; if the destination cannot use it,
-          objects are copied without it and the worker logs a warning
-  always  enable SSE-S3 (AES256) on every destination bucket; if the destination
-          cannot use it, the bucket fails before existing objects are copied
+Encrypt destination buckets on the storage: copy (same as the source bucket, best
+effort) or always (SSE-S3, required):
   chorctl repl add --from main --to follower --user admin --sse copy
 
 Backup: lifecycle, policy, owner and ACL of the source buckets are saved in the
@@ -89,8 +83,7 @@ destination buckets but not applied to them. Cannot be changed later, and a
 backup cannot be switched:
   chorctl repl add --from main --to follower --user admin --backup --lifecycle --policy
 
-Client-side encryption by Chorus is independent of --sse.
-Encryption is optional for current S3 objects. Choose one key or passphrase
+Client-side encryption is optional for current S3 objects. Choose one key or passphrase
 flag when adding the replication. Set --versioning=false if the worker copies
 all versions by default. Object names stay visible unless you add --obfuscate-names.
 For a migration with hidden names, disable --lifecycle and --policy.

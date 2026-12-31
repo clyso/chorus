@@ -39,8 +39,4 @@ features:
   lifecycle: false # sync bucket Lifecycle
   policy: false # sync bucket Policies
   preserveACLGrants: false # preserve object/bucket ACL Grants from source
-  # Server-side encryption (SSE) of destination buckets, S3 only. Requirements: docs/migration-scope.md
-  # none - do not set it
-  # copy - copy the default encryption of the source bucket. If the destination cannot use it, log a warning and continue
-  # always - enable SSE-S3 (AES256) on every destination bucket. If the destination cannot use it, the bucket fails
-  sse: none
+  sse: none # default encryption of destination buckets: none, copy (from source, best effort) or always (SSE-S3, required)

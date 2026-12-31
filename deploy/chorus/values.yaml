@@ -130,11 +130,7 @@ existingProxyCredentialsSecret: ""
 features:
   tagging: true
   acl: true
-  # Off by default: versioning, lifecycle, policy, preserveACLGrants
-  # Server-side encryption (SSE) of destination buckets, S3 only: none (default),
-  # copy (the default encryption of the source bucket, best effort) or always
-  # (SSE-S3, the bucket fails if the destination cannot use it)
-  # sse: none
+  # Off by default: versioning, lifecycle, policy, preserveACLGrants, sse (none, copy or always)
 
 # =============================================================================
 # METRICS & MONITORING
