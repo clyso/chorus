@@ -132,22 +132,16 @@ func (EncryptionMode) EnumDescriptor() ([]byte, []int) {
 	return file_chorus_policy_proto_rawDescGZIP(), []int{1}
 }
 
-// Server-side encryption (SSE) of the destination buckets, done by the storage.
-// Chorus sets the default encryption of a destination bucket before it copies
-// objects, and never changes one that the bucket already has. Objects already
-// in the bucket stay as they are.
+// Default encryption of the destination buckets. A bucket that already has one
+// keeps it.
 type SSEMode int32
 
 const (
-	// Do not set the default encryption of destination buckets.
 	SSEMode_SSE_MODE_NONE SSEMode = 0
-	// Best effort: copy the default encryption of the source bucket, SSE-S3 or
-	// SSE-KMS with the same key ID. If the destination cannot use it, objects
-	// are copied without it and the worker logs a warning.
+	// Same as the source bucket. If the destination rejects it, objects are
+	// copied without it and the worker logs a warning.
 	SSEMode_SSE_MODE_COPY SSEMode = 1
-	// Strict: enable SSE-S3 (AES256) on every destination bucket, whatever the
-	// source bucket has. If the destination cannot use it, the replication of
-	// the bucket fails before existing objects are copied.
+	// SSE-S3. If the destination rejects it, the bucket fails.
 	SSEMode_SSE_MODE_ALWAYS SSEMode = 2
 )
 
@@ -768,11 +762,8 @@ type ReplicationOpts struct {
 	// Encryption only. Replace object names with opaque identifiers. Defaults
 	// to false. In MODE_MIGRATION disable lifecycle and bucket policy copying.
 	ObfuscateNames *bool `protobuf:"varint,15,opt,name=obfuscate_names,json=obfuscateNames,proto3,oneof" json:"obfuscate_names,omitempty"`
-	// OPTIONAL: server-side encryption of the destination buckets. If not set,
-	// the worker's default from its `features` config is used. For Swift, only
-	// SSE_MODE_NONE is accepted and the worker's default is ignored.
-	// Applied when the bucket replication starts, so a later change affects
-	// buckets replicated afterwards, and other buckets after RestartReplication.
+	// OPTIONAL: server-side encryption of the destination buckets, S3 only.
+	// A later change applies to existing buckets after RestartReplication.
 	Sse           *SSEMode `protobuf:"varint,16,opt,name=sse,proto3,enum=chorus.SSEMode,oneof" json:"sse,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1081,11 +1072,10 @@ type Replication struct {
 	// Number of objects initial replication could not copy. Errors are in the
 	// worker logs. Reset to 0 when a new run starts.
 	InitObjFailed int64 `protobuf:"varint,18,opt,name=init_obj_failed,json=initObjFailed,proto3" json:"init_obj_failed,omitempty"`
-	// Number of buckets that could not be created or, with SSE_MODE_ALWAYS, not
-	// be set up for server-side encryption, and of object listings that could
-	// not be completed. Existing objects in them are not copied. In
-	// MODE_RESTORE, also of buckets whose settings could not be restored. Errors
-	// are in the worker logs. Reset to 0 when a new run starts.
+	// Number of buckets initial replication could not create and object
+	// listings it could not complete. Objects in them are not copied. In
+	// MODE_RESTORE, also buckets whose settings could not be restored. Errors are
+	// in the worker logs. Reset to 0 when a new run starts.
 	InitListFailed int64 `protobuf:"varint,19,opt,name=init_list_failed,json=initListFailed,proto3" json:"init_list_failed,omitempty"`
 	// Number of source data change events that could not be synced to
 	// destination. Errors are in the worker logs. Reset to 0

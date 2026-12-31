@@ -63,8 +63,6 @@ spec:
     # The original owner keeps access to the copy through the ACL, if the same user
     # exists on the backup storage. Default: false
     preserveACLGrants: true
-    # Server-side encryption (SSE) of the destination buckets: None, Copy (the default
-    # encryption of the source bucket, if the destination can use it) or Always (SSE-S3,
-    # and the bucket fails if the destination cannot use it). Default: features.sse
-    # of the Chorus worker, which is none if not configured
+    # Server-side encryption of the backup buckets: None, Copy (same as the source) or
+    # Always (SSE-S3). Default: None
     # sse: Copy

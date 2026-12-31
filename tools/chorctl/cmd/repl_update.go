@@ -47,8 +47,7 @@ Only the options given are changed, the others keep their current value.
 An option that is not set uses the worker's default from its features config.
 Options: versioning, tagging, acl, lifecycle, policy, preserve-acl-grants, sse.
 Versioning, lifecycle, policy and sse are applied when a bucket starts
-replicating, so a change affects buckets replicated afterwards, and other
-buckets after repl restart. For sse, objects already copied stay as they are.
+replicating, so changing them affects other buckets only after repl restart.
 Without a schedule, the replication is restarted only by repl restart. A new
 schedule restarts it right away if a scheduled time has passed since it was
 created or last restarted.
@@ -64,10 +63,7 @@ Restart the replication every Sunday at 03:30 (worker's local time):
   chorctl repl update --from main --to follower --user admin --from-bucket bucket1 --schedule "30 3 * * 0"
 
 Remove the schedule:
-  chorctl repl update --from main --to follower --user admin --from-bucket bucket1 --unset schedule
-
-Enable server-side encryption (SSE-S3) on every destination bucket:
-  chorctl repl update --from main --to follower --user admin --from-bucket bucket1 --sse always`,
+  chorctl repl update --from main --to follower --user admin --from-bucket bucket1 --unset schedule`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		if ruToBucket != "" && ruFromBucket == "" {
 			return fmt.Errorf("--from-bucket must be set when --to-bucket is set")

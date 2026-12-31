@@ -46,7 +46,6 @@ const (
 	noSuchEncryptionConfiguration = "ServerSideEncryptionConfigurationNotFoundError"
 )
 
-// ensureSSEMethods are the requests of ensureBucketSSE.
 var ensureSSEMethods = []s3.Method{s3.GetBucketEncryption, s3.CreateMultipartUpload, s3.AbortMultipartUpload, s3.PutBucketEncryption, s3.GetBucketEncryption}
 
 // sseMethods returns the requests of syncBucketSSE to each storage, and those that save the source setting in a backup.
@@ -96,7 +95,6 @@ func syncBucketSSE(ctx context.Context, fromClient, toClient s3client.Client, id
 
 // ensureBucketSSE sets the wanted default encryption if the bucket has none.
 // It returns the setting that the bucket already had, or a rule without an algorithm.
-// It does nothing if wanted has no algorithm, and ignores the blocked encryption types of wanted.
 // An error for which isRetryable is false means that the setting is rejected or the current one cannot be read.
 func ensureBucketSSE(ctx context.Context, client s3client.Client, bucket string, wanted types.ServerSideEncryptionRule) (kept types.ServerSideEncryptionRule, err error) {
 	algorithm := sseAlgorithm(wanted)
