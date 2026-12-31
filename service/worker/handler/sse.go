@@ -64,8 +64,7 @@ func sseMethods(ctx context.Context) (from, to []s3.Method) {
 	return from, ensureSSEMethods
 }
 
-// syncBucketSSE sets up the default encryption of the destination bucket. It must run before objects are listed:
-// default encryption applies only to new objects.
+// syncBucketSSE must run before objects are listed: default encryption applies only to new objects.
 func syncBucketSSE(ctx context.Context, fromClient, toClient s3client.Client, id entity.UniversalReplicationID, bucket string) error {
 	fromBucket, toBucket := id.FromToBuckets(bucket)
 	var wanted types.ServerSideEncryptionRule
@@ -174,7 +173,7 @@ func sseKeyID(rule types.ServerSideEncryptionRule) string {
 	return aws.ToString(rule.ApplyServerSideEncryptionByDefault.KMSMasterKeyID)
 }
 
-// probeSSE checks that the bucket accepts encrypted uploads. An aborted multipart upload leaves no object or version.
+// probeSSE uses an aborted multipart upload, which leaves no object or version.
 func probeSSE(ctx context.Context, client s3client.Client, bucket string, encryption *types.ServerSideEncryptionByDefault) error {
 	key := sseProbeObject
 	upload, err := client.AWS().CreateMultipartUpload(ctx, &awss3.CreateMultipartUploadInput{

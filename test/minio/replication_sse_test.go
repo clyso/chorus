@@ -36,7 +36,6 @@ func TestReplicationSSE(t *testing.T) {
 		"small":     uploadBytes(t, smallUpload),
 		"multipart": uploadBytes(t, minimumPartSize+smallUpload),
 	}
-	// replicate copies a bucket and returns the headers and modification times of its copies.
 	replicate := func(t *testing.T, sourceSSE *sse.Configuration, mode pb.SSEMode) (*pb.ReplicationID, map[string]mclient.ObjectInfo) {
 		t.Helper()
 		r := require.New(t)
