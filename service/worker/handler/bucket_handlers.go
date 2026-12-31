@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -53,7 +54,9 @@ func (s *svc) HandleBucketCreate(ctx context.Context, t *asynq.Task, opts copy.O
 		return nil
 	}
 	// acquire rate limits for source and destination storage before proceeding
-	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3api.HeadBucket, s3api.GetBucketAcl, s3api.GetBucketVersioning, s3api.GetBucketLifecycle, s3api.GetBucketPolicy, s3api.GetBucketCors); err != nil {
+	fromSSEMethods, toSSEMethods := sseMethods(ctx)
+	fromMethods := []s3api.Method{s3api.HeadBucket, s3api.GetBucketAcl, s3api.GetBucketVersioning, s3api.GetBucketLifecycle, s3api.GetBucketPolicy, s3api.GetBucketCors}
+	if err := s.rateLimit(ctx, p.ID.FromStorage(), slices.Concat(fromMethods, fromSSEMethods)...); err != nil {
 		logger.Debug().Err(err).Str(log.Storage, p.ID.FromStorage()).Msg("rate limit error")
 		return err
 	}
@@ -61,7 +64,7 @@ func (s *svc) HandleBucketCreate(ctx context.Context, t *asynq.Task, opts copy.O
 	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
 		toMethods = []s3api.Method{s3api.HeadBucket, s3api.CreateBucket, s3api.PutBucketVersioning, s3api.PutBucketCors, s3api.GetObject, s3api.PutObject}
 	}
-	if err := s.rateLimit(ctx, p.ID.ToStorage(), toMethods...); err != nil {
+	if err := s.rateLimit(ctx, p.ID.ToStorage(), slices.Concat(toMethods, toSSEMethods)...); err != nil {
 		logger.Debug().Err(err).Str(log.Storage, p.ID.ToStorage()).Msg("rate limit error")
 		return err
 	}
@@ -91,6 +94,10 @@ func (s *svc) HandleBucketCreate(ctx context.Context, t *asynq.Task, opts copy.O
 	}
 
 	if err := checkBucketNames(ctx, opts.Encryption, fromClient, toClient, fromBucket, toBucket); err != nil {
+		return err
+	}
+
+	if err := syncBucketSSE(ctx, fromClient, toClient, p.ID, p.Bucket); err != nil {
 		return err
 	}
 

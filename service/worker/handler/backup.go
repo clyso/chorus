@@ -30,6 +30,7 @@ import (
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	mclient "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/cors"
 	"github.com/rs/zerolog"
@@ -437,7 +438,16 @@ func retryOrLog(ctx context.Context, err error, msg string) error {
 }
 
 func isRetryable(ctx context.Context, err error) bool {
-	return ctx.Err() != nil || isTemporaryS3Err(err) || s3client.AwsErrRetry(err)
+	return ctx.Err() != nil || isTemporaryS3Err(err) || isTemporaryAWSErr(err) || s3client.AwsErrRetry(err)
+}
+
+func isTemporaryAWSErr(err error) bool {
+	resp, ok := errors.AsType[*smithyhttp.ResponseError](err)
+	return ok && isTemporaryStatus(resp.HTTPStatusCode())
+}
+
+func isTemporaryStatus(status int) bool {
+	return status == http.StatusTooManyRequests || (status >= http.StatusInternalServerError && status != http.StatusNotImplemented)
 }
 
 // isTemporaryS3Err is for errors of the MinIO client. Any other answer of the storage means that it rejects the request.
@@ -449,7 +459,7 @@ func isTemporaryS3Err(err error) bool {
 	if !ok {
 		return false
 	}
-	return resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= http.StatusInternalServerError && resp.StatusCode != http.StatusNotImplemented)
+	return isTemporaryStatus(resp.StatusCode)
 }
 
 // deleteBackupBucket returns an error and removes nothing if the bucket has objects that are not of Chorus.
