@@ -253,7 +253,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 	mux.HandleFunc(tasks.TypeApiSwitchWithDowntime, switchWorker.HandleSwitchWithDowntime)
 	replicationManager := replication.NewManager(
 		credsSvc, clientRegistry, queueSvc, policySvc,
-		objectListStateStore, bucketListStateStore,
+		objectListStateStore, bucketListStateStore, objectVersionInfoStore,
 		replicationStatusLocker, userLocker,
 		conf.Worker.InitHistorySize, conf.Worker.BackupPrefix,
 		keys.checkRestore,
@@ -361,8 +361,7 @@ func Serve(ctx context.Context, app dom.AppInfo, conf *Config, logger zerolog.Lo
 			webhookConf = &conf.Api.Webhook
 		}
 		policyHandler := api.PolicyHandlers(
-			credsSvc, clientRegistry, queueSvc, policySvc, versionSvc,
-			objectListStateStore, bucketListStateStore, notificationSvc,
+			credsSvc, clientRegistry, queueSvc, policySvc, versionSvc, notificationSvc,
 			replicationStatusLocker, userLocker,
 			replicationManager, webhookConf, keys.prepare,
 		)

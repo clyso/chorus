@@ -37,6 +37,12 @@ import (
 	"github.com/clyso/chorus/pkg/testutil"
 )
 
+const (
+	stopQueuesStep         = "stop queues"
+	purgeQueuesStep        = "purge queues"
+	deleteVersionListsStep = "delete version lists"
+)
+
 type schedulePolicyStub struct {
 	policy.Service
 	get        func(id entity.UniversalReplicationID) (entity.ReplicationStatusExtended, error)
@@ -102,7 +108,8 @@ func newManagerTest(t *testing.T) managerTest {
 		replLocker: store.NewReplicationStatusLocker(c, time.Second),
 		userLocker: store.NewUserLocker(c, time.Second),
 	}
-	res.manager = NewManager(scheduleCredsStub{}, nil, res.queue, res.policy, nil, nil, res.replLocker, res.userLocker, 0, "", nil)
+	res.manager = NewManager(scheduleCredsStub{}, nil, res.queue, res.policy, nil, nil, nil,
+		res.replLocker, res.userLocker, 0, "", nil)
 	return res
 }
 
@@ -260,7 +267,7 @@ func Test_RestartIfDue_Interrupted(t *testing.T) {
 			policySvc, err := policy.NewService(ctx, c, queue, "main", false, []string{"user"})
 			r.NoError(err)
 			manager := NewManager(scheduleCredsStub{}, nil, queue, policySvc,
-				store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c),
+				store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), store.NewObjectVersionInfoStore(c),
 				store.NewReplicationStatusLocker(c, time.Second), store.NewUserLocker(c, time.Second), 0, "", nil)
 			getStatus := func() entity.ReplicationStatusExtended {
 				res, err := policySvc.GetReplicationPolicyInfoExtended(ctx, id)
@@ -347,14 +354,14 @@ func (f *failingSteps) InterruptRun(ctx context.Context, id entity.UniversalRepl
 }
 
 func (f *failingSteps) Stop(ctx context.Context, queues ...string) error {
-	if err := f.fail("stop queues"); err != nil {
+	if err := f.fail(stopQueuesStep); err != nil {
 		return errors.Join(err, f.Pause(ctx, queues[0]))
 	}
 	return f.QueueService.Stop(ctx, queues...)
 }
 
 func (f *failingSteps) Purge(ctx context.Context, queues ...string) error {
-	if err := f.fail("purge queues"); err != nil {
+	if err := f.fail(purgeQueuesStep); err != nil {
 		return errors.Join(err, f.QueueService.Purge(ctx, queues[0]))
 	}
 	return f.QueueService.Purge(ctx, queues...)
@@ -382,7 +389,11 @@ func (f *failingSteps) ProcessPipelineHook(next redis.ProcessPipelineHook) redis
 
 func (f *failingSteps) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		for step, key := range map[string]string{"delete object list state": "m:objectlist", "delete bucket list state": "m:bucketlist"} {
+		for step, key := range map[string]string{
+			"delete object list state": "m:objectlist",
+			"delete bucket list state": "m:bucketlist",
+			deleteVersionListsStep:     "p:repl:objectversion",
+		} {
 			if err := f.fail(step); err != nil && strings.Contains(cmd.String(), key) {
 				cmd.SetErr(err)
 				return err
@@ -413,8 +424,10 @@ func Test_Restart_RepeatAfterFailure(t *testing.T) {
 				r.NoError(err)
 				steps := &failingSteps{QueueService: queueSvc, Service: policySvc}
 				c.AddHook(steps)
+				versions := store.NewObjectVersionInfoStore(c)
 				manager := NewManager(scheduleCredsStub{}, nil, steps, steps,
-					store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), nil, nil, 0, "", nil)
+					store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), versions,
+					nil, nil, 0, "", nil)
 
 				var generation int64
 				if _, ok := id.AsBucketID(); ok {
@@ -438,6 +451,10 @@ func Test_Restart_RepeatAfterFailure(t *testing.T) {
 				}
 				before, _ := getState()
 
+				object := entity.NewVersionedObjectID(id, bucketID.FromBucket, "pending")
+				version := entity.ObjectVersionInfo{Version: "v1"}
+				r.NoError(versions.AddLeft(ctx, object, version))
+
 				steps.step = step
 				r.ErrorIs(manager.Restart(ctx, id), errStepFailed)
 				status, history := getState()
@@ -446,6 +463,10 @@ func Test_Restart_RepeatAfterFailure(t *testing.T) {
 
 				steps.step = ""
 				r.NoError(manager.Restart(ctx, id), "repeated restart must succeed")
+				remaining, err := versions.GetAll(ctx, object)
+				r.NoError(err)
+				r.Equal([]entity.ObjectVersionInfo{version}, remaining, "restart must preserve versions for pending copies")
+
 				status, history = getState()
 				r.NotNil(status.InitStartedAt)
 				r.Zero(status.InitObjFailed + status.InitListFailed)
@@ -476,7 +497,17 @@ func Test_ChangeMode_RepeatAfterFailure(t *testing.T) {
 	}
 	restart := func(m *Manager) error { return m.Restart(t.Context(), id) }
 	endRestore := func(m *Manager) error { return m.EndRestore(t.Context(), id, true) }
-	for _, step := range []string{"interrupt run", "stop queues", "purge queues", "delete object list state", "delete bucket list state", "start run", "enqueue", "confirm run"} {
+	for _, step := range []string{
+		"interrupt run",
+		stopQueuesStep,
+		purgeQueuesStep,
+		"delete object list state",
+		"delete bucket list state",
+		deleteVersionListsStep,
+		"start run",
+		"enqueue",
+		"confirm run",
+	} {
 		for _, tt := range []struct {
 			name      string
 			call      func(m *Manager) error
@@ -500,8 +531,10 @@ func Test_ChangeMode_RepeatAfterFailure(t *testing.T) {
 				r.NoError(err)
 				steps := &failingSteps{QueueService: queueSvc, Service: policySvc}
 				c.AddHook(steps)
+				versions := store.NewObjectVersionInfoStore(c)
 				manager := NewManager(scheduleCredsStub{}, nil, steps, steps,
-					store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), store.NewReplicationStatusLocker(c, time.Second), nil, 0, "", nil)
+					store.NewMigrationObjectListStateStore(c), store.NewMigrationBucketListStateStore(c), versions,
+					store.NewReplicationStatusLocker(c, time.Second), nil, 0, "", nil)
 
 				_, err = policySvc.AddBucketReplicationPolicy(ctx, bucketID, entity.ReplicationOptions{Mode: entity.ModeBackup})
 				r.NoError(err)
@@ -515,10 +548,21 @@ func Test_ChangeMode_RepeatAfterFailure(t *testing.T) {
 				before, err := policySvc.GetReplicationPolicyInfoExtended(ctx, id)
 				r.NoError(err)
 
+				object := entity.NewVersionedObjectID(id, bucketID.FromBucket, "pending")
+				version := entity.ObjectVersionInfo{Version: "v1"}
+				r.NoError(versions.AddLeft(ctx, object, version))
+
 				steps.step = step
 				err = tt.call(manager)
 				r.ErrorIs(err, errStepFailed)
 				steps.step = ""
+
+				if step == stopQueuesStep || step == purgeQueuesStep || step == deleteVersionListsStep {
+					remaining, err := versions.GetAll(ctx, object)
+					r.NoError(err)
+					r.Equal([]entity.ObjectVersionInfo{version}, remaining, "pending versions must survive a failure at %q", step)
+				}
+
 				after, err := policySvc.GetReplicationPolicyInfoExtended(ctx, id)
 				r.NoError(err)
 				r.False(after.IsPaused, "a paused replication would reject the repeated call")
@@ -537,6 +581,9 @@ func Test_ChangeMode_RepeatAfterFailure(t *testing.T) {
 					r.Equal(before.ReplicationStatus, after.ReplicationStatus, "a failed call must not change other fields of the status")
 					r.NoError(tt.call(manager), "repeated call must succeed")
 				}
+
+				_, err = versions.GetLeft(ctx, object)
+				r.ErrorIs(err, dom.ErrNotFound, "the new run must remove versions for purged copies")
 
 				generation, status, err := policySvc.GetReplicationGenerationAndStatus(ctx, id)
 				r.NoError(err)

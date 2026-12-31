@@ -42,6 +42,7 @@ func NewManager(
 	policySvc policy.Service,
 	objectListStateStore *store.MigrationObjectListStateStore,
 	bucketListStateStore *store.MigrationBucketListStateStore,
+	objectVersionInfoStore *store.ObjectVersionInfoStore,
 	replicationStatusLocker *store.ReplicationStatusLocker,
 	userLocker *store.UserLocker,
 	initHistorySize int,
@@ -55,6 +56,7 @@ func NewManager(
 		policySvc:               policySvc,
 		objectListStateStore:    objectListStateStore,
 		bucketListStateStore:    bucketListStateStore,
+		objectVersionInfoStore:  objectVersionInfoStore,
 		replicationStatusLocker: replicationStatusLocker,
 		userLocker:              userLocker,
 		initHistorySize:         initHistorySize,
@@ -71,6 +73,7 @@ type Manager struct {
 	policySvc               policy.Service
 	objectListStateStore    *store.MigrationObjectListStateStore
 	bucketListStateStore    *store.MigrationBucketListStateStore
+	objectVersionInfoStore  *store.ObjectVersionInfoStore
 	replicationStatusLocker *store.ReplicationStatusLocker
 	userLocker              *store.UserLocker
 	backupPrefix            string
@@ -129,7 +132,7 @@ func (m *Manager) startRun(ctx context.Context, uid entity.UniversalReplicationI
 		// a paused replication would reject the repeated operation
 		return errors.Join(err, m.policySvc.ResumeReplication(ctx, uid))
 	}
-	if err := m.deleteListState(ctx, uid); err != nil {
+	if err := m.DeleteMigrationState(ctx, uid); err != nil {
 		return err
 	}
 	if err := m.policySvc.StartRun(ctx, uid, prev, mode, m.initHistorySize); err != nil {
@@ -143,6 +146,18 @@ func (m *Manager) startRun(ctx context.Context, uid entity.UniversalReplicationI
 		return fmt.Errorf("%w: %w", dom.ErrRunNotStarted, err)
 	}
 	zerolog.Ctx(ctx).Info().Str("replication_id", uid.AsString()).Stringer("mode", mode).Msg("replication run started")
+	return nil
+}
+
+// DeleteMigrationState removes listing cursors and pending version lists after all replication queues are purged.
+// Restarting only the listing keeps copy tasks that still need their version lists.
+func (m *Manager) DeleteMigrationState(ctx context.Context, uid entity.UniversalReplicationID) error {
+	if err := m.deleteListState(ctx, uid); err != nil {
+		return err
+	}
+	if _, err := m.objectVersionInfoStore.DropIDs(ctx, uid.AsString()); err != nil {
+		return fmt.Errorf("unable to delete pending version lists: %w", err)
+	}
 	return nil
 }
 
