@@ -480,7 +480,7 @@ func (r *S3CopySvc) migrateObject(ctx context.Context, id entity.UniversalReplic
 	toClient := c.toClient
 	fromObjectStat := c.source
 
-	toObjectStat, toObjectPresent, err := statDestination(ctx, toClient, to)
+	toObjectStat, toObjectPresent, err := r.statDestination(ctx, toClient, to)
 	if err != nil {
 		return err
 	}
@@ -586,7 +586,23 @@ func statSource(ctx context.Context, fromClient s3client.Client, from File) (min
 	return fromObjectStat, nil
 }
 
-func statDestination(ctx context.Context, toClient s3client.Client, to File) (stat minio.ObjectInfo, exists bool, err error) {
+func (r *S3CopySvc) statDestination(ctx context.Context, toClient s3client.Client, to File) (stat minio.ObjectInfo, exists bool, err error) {
+	if isRealVersion(to.Version) && !isUUID(to.Version) {
+		address, err := r.credsSvc.GetS3Address(to.Storage)
+		if errors.Is(err, dom.ErrNotFound) {
+			return minio.ObjectInfo{}, false, fmt.Errorf("%w: missing S3 configuration for storage %q", dom.ErrInvalidStorageConfig, to.Storage)
+		}
+		if err != nil {
+			return minio.ObjectInfo{}, false, fmt.Errorf("unable to get address of storage %q: %w", to.Storage, err)
+		}
+
+		// MinIO cannot store this ID. Comparing the latest version instead could
+		// skip a different revision with the same contents.
+		if address.Provider == s3.ProviderMinIO {
+			return minio.ObjectInfo{}, false, nil
+		}
+	}
+
 	stat, err = toClient.S3().StatObject(ctx, to.Bucket, to.Name, minio.GetObjectOptions{
 		VersionID: to.Version,
 	})
@@ -705,6 +721,11 @@ func sourceTags(ctx context.Context, fromClient s3client.Client, from File, stat
 	return objTags.ToMap(), nil
 }
 
+func isUUID(versionID string) bool {
+	_, err := uuid.Parse(versionID)
+	return err == nil
+}
+
 func keepVersionID(opts *minio.PutObjectOptions, provider s3.Provider, versionID string, resume Resume) Resume {
 	switch provider {
 	case s3.ProviderCeph:
@@ -712,8 +733,7 @@ func keepVersionID(opts *minio.PutObjectOptions, provider s3.Provider, versionID
 			CRGWVersionMigrationQueryParam: []string{versionID},
 		}
 	case s3.ProviderMinIO:
-		// minio will accept only uuid as a version id
-		if _, err := uuid.Parse(versionID); err == nil {
+		if isUUID(versionID) {
 			opts.Internal.SourceVersionID = versionID
 			// MinIO fixes the version ID at upload creation, so an upload made for another version cannot be reused
 			return ResumeNever

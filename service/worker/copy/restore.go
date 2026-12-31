@@ -49,7 +49,7 @@ func (r *S3CopySvc) restoreObject(ctx context.Context, id entity.UniversalReplic
 	// versions are restored in order, and the caller skips those that the destination has
 	if from.Version == "" {
 		var err error
-		target, isPresent, err = statDestination(ctx, toClient, to)
+		target, isPresent, err = r.statDestination(ctx, toClient, to)
 		if err != nil {
 			return err
 		}

@@ -47,7 +47,7 @@ func (r *S3CopySvc) backupObject(ctx context.Context, id entity.UniversalReplica
 	toClient := c.toClient
 	source := c.source
 
-	backup, isBackedUp, err := statDestination(ctx, toClient, to)
+	backup, isBackedUp, err := r.statDestination(ctx, toClient, to)
 	if err != nil {
 		return err
 	}
