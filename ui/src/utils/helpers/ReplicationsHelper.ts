@@ -15,10 +15,23 @@
  */
 
 import type { AddId } from '@/utils/types/helper';
-import type { ChorusReplication } from '@/utils/types/chorus';
+import type {
+  ChorusReplication,
+  ChorusReplicationId,
+} from '@/utils/types/chorus';
 import { ReplicationStatusFilter, ReplicationType } from '@/utils/types/chorus';
 
 export abstract class ReplicationsHelper {
+  static getReplicationId(id: ChorusReplicationId): string {
+    return JSON.stringify([
+      id.user,
+      id.fromBucket,
+      id.toBucket,
+      id.fromStorage,
+      id.toStorage,
+    ]);
+  }
+
   static getLiveReplicationEventsDifference(
     replication: ChorusReplication,
   ): number {

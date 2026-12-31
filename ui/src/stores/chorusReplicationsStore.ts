@@ -60,14 +60,6 @@ interface ChorusReplicationsState {
 const PAGE_SIZES = [10, 20, 30, 50, 100] as const;
 const POLL_INTERVAL_MS = 5000;
 
-function getChorusReplicationId(replicationId: ChorusReplicationId): string {
-  return (
-    `${replicationId.user}${replicationId.fromBucket}` +
-    `${replicationId.toBucket}${replicationId.fromStorage}` +
-    `${replicationId.toStorage}`
-  );
-}
-
 function getReplicationType(
   replicationId: ChorusReplicationId,
 ): ReplicationType {
@@ -212,7 +204,7 @@ export const useChorusReplicationsStore = defineStore(
 
       state.replications = (res.replications ?? []).map((replication) => ({
         ...replication,
-        idStr: getChorusReplicationId(replication.id),
+        idStr: ReplicationsHelper.getReplicationId(replication.id),
         replicationType: getReplicationType(replication.id),
       }));
     }
