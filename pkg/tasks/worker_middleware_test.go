@@ -358,6 +358,16 @@ func Test_ReplicationMiddleware(t *testing.T) {
 	}
 }
 
+func TestReplicationTaskSSE(t *testing.T) {
+	r := require.New(t)
+	features.Set(&features.Config{SSE: dom.SSEModeCopy})
+	t.Cleanup(func() { features.Set(nil) })
+	r.Equal(dom.SSEModeCopy, features.SSE(withFeatures(t.Context(), entity.ReplicationStatus{})))
+	for _, mode := range []dom.SSEMode{dom.SSEModeNone, dom.SSEModeAlways} {
+		r.Equal(mode, features.SSE(withFeatures(t.Context(), entity.ReplicationStatus{SSE: &mode})))
+	}
+}
+
 func TestReplicationTaskEncryption(t *testing.T) {
 	r := require.New(t)
 	features.Set(&features.Config{Versioning: true})

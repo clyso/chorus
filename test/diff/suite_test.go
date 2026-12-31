@@ -517,6 +517,7 @@ func newWorkerConfig(objStoreConfig *objstore.Config, redisConfig *config.Redis,
 				ACL:        false,
 				Tagging:    false,
 				Versioning: true,
+				SSE:        dom.SSEModeNone,
 			},
 			Log: &log.Config{
 				Level: "warn",

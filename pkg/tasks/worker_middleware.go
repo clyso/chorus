@@ -182,5 +182,8 @@ func withFeatures(ctx context.Context, status entity.ReplicationStatus) context.
 	if status.PreserveACLGrants != nil {
 		ctx = features.SetPreserveACLGrants(ctx, *status.PreserveACLGrants)
 	}
+	if status.SSE != nil {
+		ctx = features.SetSSE(ctx, *status.SSE)
+	}
 	return ctx
 }

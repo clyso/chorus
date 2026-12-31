@@ -406,6 +406,11 @@ func updateOptionsOp[ID any](ctx context.Context, hash *RedisIDKeyHash[ID, entit
 	} else {
 		res["schedule"] = hash.SetFieldOp(ctx, id, "schedule", *status.Schedule).Status()
 	}
+	if status.SSE == nil {
+		res["sse"] = hash.DelFieldOp(ctx, id, "sse").Status()
+	} else {
+		res["sse"] = hash.SetFieldOp(ctx, id, "sse", *status.SSE).Status()
+	}
 	return JoinRedisOperationStatusWithMessages("update replication options", res)
 }
 

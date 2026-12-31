@@ -132,6 +132,66 @@ func (EncryptionMode) EnumDescriptor() ([]byte, []int) {
 	return file_chorus_policy_proto_rawDescGZIP(), []int{1}
 }
 
+// Server-side encryption (SSE) of the destination buckets, done by the storage.
+// Chorus sets the default encryption of a destination bucket before it copies
+// objects, and never changes one that the bucket already has. Objects already
+// in the bucket stay as they are.
+type SSEMode int32
+
+const (
+	// Do not set the default encryption of destination buckets.
+	SSEMode_SSE_MODE_NONE SSEMode = 0
+	// Best effort: copy the default encryption of the source bucket, SSE-S3 or
+	// SSE-KMS with the same key ID. If the destination cannot use it, objects
+	// are copied without it and the worker logs a warning.
+	SSEMode_SSE_MODE_COPY SSEMode = 1
+	// Strict: enable SSE-S3 (AES256) on every destination bucket, whatever the
+	// source bucket has. If the destination cannot use it, the replication of
+	// the bucket fails before any object is copied.
+	SSEMode_SSE_MODE_ALWAYS SSEMode = 2
+)
+
+// Enum value maps for SSEMode.
+var (
+	SSEMode_name = map[int32]string{
+		0: "SSE_MODE_NONE",
+		1: "SSE_MODE_COPY",
+		2: "SSE_MODE_ALWAYS",
+	}
+	SSEMode_value = map[string]int32{
+		"SSE_MODE_NONE":   0,
+		"SSE_MODE_COPY":   1,
+		"SSE_MODE_ALWAYS": 2,
+	}
+)
+
+func (x SSEMode) Enum() *SSEMode {
+	p := new(SSEMode)
+	*p = x
+	return p
+}
+
+func (x SSEMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SSEMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_chorus_policy_proto_enumTypes[2].Descriptor()
+}
+
+func (SSEMode) Type() protoreflect.EnumType {
+	return &file_chorus_policy_proto_enumTypes[2]
+}
+
+func (x SSEMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SSEMode.Descriptor instead.
+func (SSEMode) EnumDescriptor() ([]byte, []int) {
+	return file_chorus_policy_proto_rawDescGZIP(), []int{2}
+}
+
 type KeyKind int32
 
 const (
@@ -169,11 +229,11 @@ func (x KeyKind) String() string {
 }
 
 func (KeyKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_chorus_policy_proto_enumTypes[2].Descriptor()
+	return file_chorus_policy_proto_enumTypes[3].Descriptor()
 }
 
 func (KeyKind) Type() protoreflect.EnumType {
-	return &file_chorus_policy_proto_enumTypes[2]
+	return &file_chorus_policy_proto_enumTypes[3]
 }
 
 func (x KeyKind) Number() protoreflect.EnumNumber {
@@ -182,7 +242,7 @@ func (x KeyKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use KeyKind.Descriptor instead.
 func (KeyKind) EnumDescriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{2}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{3}
 }
 
 type ReplicationMode int32
@@ -233,11 +293,11 @@ func (x ReplicationMode) String() string {
 }
 
 func (ReplicationMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_chorus_policy_proto_enumTypes[3].Descriptor()
+	return file_chorus_policy_proto_enumTypes[4].Descriptor()
 }
 
 func (ReplicationMode) Type() protoreflect.EnumType {
-	return &file_chorus_policy_proto_enumTypes[3]
+	return &file_chorus_policy_proto_enumTypes[4]
 }
 
 func (x ReplicationMode) Number() protoreflect.EnumNumber {
@@ -246,7 +306,7 @@ func (x ReplicationMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ReplicationMode.Descriptor instead.
 func (ReplicationMode) EnumDescriptor() ([]byte, []int) {
-	return file_chorus_policy_proto_rawDescGZIP(), []int{3}
+	return file_chorus_policy_proto_rawDescGZIP(), []int{4}
 }
 
 type ReplicationSwitch_Status int32
@@ -307,11 +367,11 @@ func (x ReplicationSwitch_Status) String() string {
 }
 
 func (ReplicationSwitch_Status) Descriptor() protoreflect.EnumDescriptor {
-	return file_chorus_policy_proto_enumTypes[4].Descriptor()
+	return file_chorus_policy_proto_enumTypes[5].Descriptor()
 }
 
 func (ReplicationSwitch_Status) Type() protoreflect.EnumType {
-	return &file_chorus_policy_proto_enumTypes[4]
+	return &file_chorus_policy_proto_enumTypes[5]
 }
 
 func (x ReplicationSwitch_Status) Number() protoreflect.EnumNumber {
@@ -708,8 +768,14 @@ type ReplicationOpts struct {
 	// Encryption only. Replace object names with opaque identifiers. Defaults
 	// to false. In MODE_MIGRATION disable lifecycle and bucket policy copying.
 	ObfuscateNames *bool `protobuf:"varint,15,opt,name=obfuscate_names,json=obfuscateNames,proto3,oneof" json:"obfuscate_names,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// OPTIONAL: server-side encryption of the destination buckets. If not set,
+	// the worker's default from its `features` config is used. For Swift, only
+	// SSE_MODE_NONE is accepted and the worker's default is ignored.
+	// Applied when the bucket replication starts, so a later change affects
+	// buckets replicated afterwards, and other buckets after RestartReplication.
+	Sse           *SSEMode `protobuf:"varint,16,opt,name=sse,proto3,enum=chorus.SSEMode,oneof" json:"sse,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReplicationOpts) Reset() {
@@ -824,6 +890,13 @@ func (x *ReplicationOpts) GetObfuscateNames() bool {
 		return *x.ObfuscateNames
 	}
 	return false
+}
+
+func (x *ReplicationOpts) GetSse() SSEMode {
+	if x != nil && x.Sse != nil {
+		return *x.Sse
+	}
+	return SSEMode_SSE_MODE_NONE
 }
 
 // Filters replications list.
@@ -2608,7 +2681,7 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\x04mode\x18\x04 \x01(\x0e2\x17.chorus.ReplicationModeR\x04mode\"u\n" +
 	"\x1fUpdateReplicationOptionsRequest\x12%\n" +
 	"\x02id\x18\x01 \x01(\v2\x15.chorus.ReplicationIDR\x02id\x12+\n" +
-	"\x04opts\x18\x02 \x01(\v2\x17.chorus.ReplicationOptsR\x04opts\"\xaa\x05\n" +
+	"\x04opts\x18\x02 \x01(\v2\x17.chorus.ReplicationOptsR\x04opts\"\xda\x05\n" +
 	"\x0fReplicationOpts\x12#\n" +
 	"\n" +
 	"versioning\x18\x03 \x01(\bH\x00R\n" +
@@ -2624,7 +2697,8 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\bkey_kind\x18\r \x01(\x0e2\x0f.chorus.KeyKindH\tR\akeyKind\x88\x01\x01\x12\x1b\n" +
 	"\x06cipher\x18\x0e \x01(\tH\n" +
 	"R\x06cipher\x88\x01\x01\x12,\n" +
-	"\x0fobfuscate_names\x18\x0f \x01(\bH\vR\x0eobfuscateNames\x88\x01\x01B\r\n" +
+	"\x0fobfuscate_names\x18\x0f \x01(\bH\vR\x0eobfuscateNames\x88\x01\x01\x12&\n" +
+	"\x03sse\x18\x10 \x01(\x0e2\x0f.chorus.SSEModeH\fR\x03sse\x88\x01\x01B\r\n" +
 	"\v_versioningB\n" +
 	"\n" +
 	"\b_taggingB\x06\n" +
@@ -2638,7 +2712,8 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\r_key_materialB\v\n" +
 	"\t_key_kindB\t\n" +
 	"\a_cipherB\x12\n" +
-	"\x10_obfuscate_namesJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03\"\xc3\x06\n" +
+	"\x10_obfuscate_namesB\x06\n" +
+	"\x04_sseJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03\"\xc3\x06\n" +
 	"\x17ListReplicationsRequest\x124\n" +
 	"\x16hide_user_replications\x18\x01 \x01(\bR\x14hideUserReplications\x128\n" +
 	"\x18hide_bucket_replications\x18\x02 \x01(\bR\x16hideBucketReplications\x12(\n" +
@@ -2843,6 +2918,10 @@ const file_chorus_policy_proto_rawDesc = "" +
 	"\x14ENCRYPTION_MODE_NONE\x10\x00\x12\x1b\n" +
 	"\x17ENCRYPTION_MODE_ENCRYPT\x10\x01\x12\x1b\n" +
 	"\x17ENCRYPTION_MODE_DECRYPT\x10\x02*D\n" +
+	"\aSSEMode\x12\x11\n" +
+	"\rSSE_MODE_NONE\x10\x00\x12\x11\n" +
+	"\rSSE_MODE_COPY\x10\x01\x12\x13\n" +
+	"\x0fSSE_MODE_ALWAYS\x10\x02*D\n" +
 	"\aKeyKind\x12\x10\n" +
 	"\fKEY_KIND_RAW\x10\x00\x12\x11\n" +
 	"\rKEY_KIND_SEED\x10\x01\x12\x14\n" +
@@ -2889,137 +2968,139 @@ func file_chorus_policy_proto_rawDescGZIP() []byte {
 	return file_chorus_policy_proto_rawDescData
 }
 
-var file_chorus_policy_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
+var file_chorus_policy_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
 var file_chorus_policy_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_chorus_policy_proto_goTypes = []any{
 	(EventSource)(0),                        // 0: chorus.EventSource
 	(EncryptionMode)(0),                     // 1: chorus.EncryptionMode
-	(KeyKind)(0),                            // 2: chorus.KeyKind
-	(ReplicationMode)(0),                    // 3: chorus.ReplicationMode
-	(ReplicationSwitch_Status)(0),           // 4: chorus.ReplicationSwitch.Status
-	(*ReplicationID)(nil),                   // 5: chorus.ReplicationID
-	(*RestoreReplicationRequest)(nil),       // 6: chorus.RestoreReplicationRequest
-	(*EndRestoreRequest)(nil),               // 7: chorus.EndRestoreRequest
-	(*AddReplicationRequest)(nil),           // 8: chorus.AddReplicationRequest
-	(*UpdateReplicationOptionsRequest)(nil), // 9: chorus.UpdateReplicationOptionsRequest
-	(*ReplicationOpts)(nil),                 // 10: chorus.ReplicationOpts
-	(*ListReplicationsRequest)(nil),         // 11: chorus.ListReplicationsRequest
-	(*ListReplicationsResponse)(nil),        // 12: chorus.ListReplicationsResponse
-	(*Replication)(nil),                     // 13: chorus.Replication
-	(*AvailableBucketsRequest)(nil),         // 14: chorus.AvailableBucketsRequest
-	(*AvailableBucketsResponse)(nil),        // 15: chorus.AvailableBucketsResponse
-	(*CompareBucketRequest)(nil),            // 16: chorus.CompareBucketRequest
-	(*CompareBucketResponse)(nil),           // 17: chorus.CompareBucketResponse
-	(*SwitchZeroDowntimeRequest)(nil),       // 18: chorus.SwitchZeroDowntimeRequest
-	(*SwitchDowntimeRequest)(nil),           // 19: chorus.SwitchDowntimeRequest
-	(*SwitchDowntimeOpts)(nil),              // 20: chorus.SwitchDowntimeOpts
-	(*ReplicationSwitch)(nil),               // 21: chorus.ReplicationSwitch
-	(*RoutingsRequest)(nil),                 // 22: chorus.RoutingsRequest
-	(*RoutingsResponse)(nil),                // 23: chorus.RoutingsResponse
-	(*UserRouting)(nil),                     // 24: chorus.UserRouting
-	(*BucketRouting)(nil),                   // 25: chorus.BucketRouting
-	(*AddRoutingRequest)(nil),               // 26: chorus.AddRoutingRequest
-	(*RoutingID)(nil),                       // 27: chorus.RoutingID
-	(*TestProxyRequest)(nil),                // 28: chorus.TestProxyRequest
-	(*TestProxyResponse)(nil),               // 29: chorus.TestProxyResponse
-	(*ListReplicationsRequest_Filter)(nil),  // 30: chorus.ListReplicationsRequest.Filter
-	(*RoutingsRequest_Filter)(nil),          // 31: chorus.RoutingsRequest.Filter
-	(*timestamppb.Timestamp)(nil),           // 32: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),             // 33: google.protobuf.Duration
-	(*emptypb.Empty)(nil),                   // 34: google.protobuf.Empty
+	(SSEMode)(0),                            // 2: chorus.SSEMode
+	(KeyKind)(0),                            // 3: chorus.KeyKind
+	(ReplicationMode)(0),                    // 4: chorus.ReplicationMode
+	(ReplicationSwitch_Status)(0),           // 5: chorus.ReplicationSwitch.Status
+	(*ReplicationID)(nil),                   // 6: chorus.ReplicationID
+	(*RestoreReplicationRequest)(nil),       // 7: chorus.RestoreReplicationRequest
+	(*EndRestoreRequest)(nil),               // 8: chorus.EndRestoreRequest
+	(*AddReplicationRequest)(nil),           // 9: chorus.AddReplicationRequest
+	(*UpdateReplicationOptionsRequest)(nil), // 10: chorus.UpdateReplicationOptionsRequest
+	(*ReplicationOpts)(nil),                 // 11: chorus.ReplicationOpts
+	(*ListReplicationsRequest)(nil),         // 12: chorus.ListReplicationsRequest
+	(*ListReplicationsResponse)(nil),        // 13: chorus.ListReplicationsResponse
+	(*Replication)(nil),                     // 14: chorus.Replication
+	(*AvailableBucketsRequest)(nil),         // 15: chorus.AvailableBucketsRequest
+	(*AvailableBucketsResponse)(nil),        // 16: chorus.AvailableBucketsResponse
+	(*CompareBucketRequest)(nil),            // 17: chorus.CompareBucketRequest
+	(*CompareBucketResponse)(nil),           // 18: chorus.CompareBucketResponse
+	(*SwitchZeroDowntimeRequest)(nil),       // 19: chorus.SwitchZeroDowntimeRequest
+	(*SwitchDowntimeRequest)(nil),           // 20: chorus.SwitchDowntimeRequest
+	(*SwitchDowntimeOpts)(nil),              // 21: chorus.SwitchDowntimeOpts
+	(*ReplicationSwitch)(nil),               // 22: chorus.ReplicationSwitch
+	(*RoutingsRequest)(nil),                 // 23: chorus.RoutingsRequest
+	(*RoutingsResponse)(nil),                // 24: chorus.RoutingsResponse
+	(*UserRouting)(nil),                     // 25: chorus.UserRouting
+	(*BucketRouting)(nil),                   // 26: chorus.BucketRouting
+	(*AddRoutingRequest)(nil),               // 27: chorus.AddRoutingRequest
+	(*RoutingID)(nil),                       // 28: chorus.RoutingID
+	(*TestProxyRequest)(nil),                // 29: chorus.TestProxyRequest
+	(*TestProxyResponse)(nil),               // 30: chorus.TestProxyResponse
+	(*ListReplicationsRequest_Filter)(nil),  // 31: chorus.ListReplicationsRequest.Filter
+	(*RoutingsRequest_Filter)(nil),          // 32: chorus.RoutingsRequest.Filter
+	(*timestamppb.Timestamp)(nil),           // 33: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),             // 34: google.protobuf.Duration
+	(*emptypb.Empty)(nil),                   // 35: google.protobuf.Empty
 }
 var file_chorus_policy_proto_depIdxs = []int32{
-	5,  // 0: chorus.RestoreReplicationRequest.id:type_name -> chorus.ReplicationID
-	5,  // 1: chorus.EndRestoreRequest.id:type_name -> chorus.ReplicationID
-	5,  // 2: chorus.AddReplicationRequest.id:type_name -> chorus.ReplicationID
-	10, // 3: chorus.AddReplicationRequest.opts:type_name -> chorus.ReplicationOpts
+	6,  // 0: chorus.RestoreReplicationRequest.id:type_name -> chorus.ReplicationID
+	6,  // 1: chorus.EndRestoreRequest.id:type_name -> chorus.ReplicationID
+	6,  // 2: chorus.AddReplicationRequest.id:type_name -> chorus.ReplicationID
+	11, // 3: chorus.AddReplicationRequest.opts:type_name -> chorus.ReplicationOpts
 	0,  // 4: chorus.AddReplicationRequest.event_source:type_name -> chorus.EventSource
-	3,  // 5: chorus.AddReplicationRequest.mode:type_name -> chorus.ReplicationMode
-	5,  // 6: chorus.UpdateReplicationOptionsRequest.id:type_name -> chorus.ReplicationID
-	10, // 7: chorus.UpdateReplicationOptionsRequest.opts:type_name -> chorus.ReplicationOpts
+	4,  // 5: chorus.AddReplicationRequest.mode:type_name -> chorus.ReplicationMode
+	6,  // 6: chorus.UpdateReplicationOptionsRequest.id:type_name -> chorus.ReplicationID
+	11, // 7: chorus.UpdateReplicationOptionsRequest.opts:type_name -> chorus.ReplicationOpts
 	1,  // 8: chorus.ReplicationOpts.encryption_mode:type_name -> chorus.EncryptionMode
-	2,  // 9: chorus.ReplicationOpts.key_kind:type_name -> chorus.KeyKind
-	30, // 10: chorus.ListReplicationsRequest.filter:type_name -> chorus.ListReplicationsRequest.Filter
-	13, // 11: chorus.ListReplicationsResponse.replications:type_name -> chorus.Replication
-	5,  // 12: chorus.Replication.id:type_name -> chorus.ReplicationID
-	10, // 13: chorus.Replication.opts:type_name -> chorus.ReplicationOpts
-	32, // 14: chorus.Replication.created_at:type_name -> google.protobuf.Timestamp
-	33, // 15: chorus.Replication.event_lag:type_name -> google.protobuf.Duration
-	32, // 16: chorus.Replication.archived_at:type_name -> google.protobuf.Timestamp
-	21, // 17: chorus.Replication.switch_info:type_name -> chorus.ReplicationSwitch
-	0,  // 18: chorus.Replication.event_source:type_name -> chorus.EventSource
-	32, // 19: chorus.Replication.init_started_at:type_name -> google.protobuf.Timestamp
-	32, // 20: chorus.Replication.init_done_at:type_name -> google.protobuf.Timestamp
-	3,  // 21: chorus.Replication.mode:type_name -> chorus.ReplicationMode
-	1,  // 22: chorus.Replication.encryption_mode:type_name -> chorus.EncryptionMode
-	2,  // 23: chorus.Replication.key_kind:type_name -> chorus.KeyKind
-	5,  // 24: chorus.CompareBucketRequest.target:type_name -> chorus.ReplicationID
-	5,  // 25: chorus.SwitchZeroDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
-	33, // 26: chorus.SwitchZeroDowntimeRequest.multipart_ttl:type_name -> google.protobuf.Duration
-	5,  // 27: chorus.SwitchDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
-	20, // 28: chorus.SwitchDowntimeRequest.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
-	32, // 29: chorus.SwitchDowntimeOpts.start_at:type_name -> google.protobuf.Timestamp
-	33, // 30: chorus.SwitchDowntimeOpts.max_duration:type_name -> google.protobuf.Duration
-	4,  // 31: chorus.ReplicationSwitch.last_status:type_name -> chorus.ReplicationSwitch.Status
-	33, // 32: chorus.ReplicationSwitch.multipart_ttl:type_name -> google.protobuf.Duration
-	20, // 33: chorus.ReplicationSwitch.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
-	32, // 34: chorus.ReplicationSwitch.last_started_at:type_name -> google.protobuf.Timestamp
-	32, // 35: chorus.ReplicationSwitch.done_at:type_name -> google.protobuf.Timestamp
-	5,  // 36: chorus.ReplicationSwitch.replication_id:type_name -> chorus.ReplicationID
-	31, // 37: chorus.RoutingsRequest.filter:type_name -> chorus.RoutingsRequest.Filter
-	24, // 38: chorus.RoutingsResponse.user_routings:type_name -> chorus.UserRouting
-	25, // 39: chorus.RoutingsResponse.bucket_routings:type_name -> chorus.BucketRouting
-	5,  // 40: chorus.TestProxyResponse.replications:type_name -> chorus.ReplicationID
-	0,  // 41: chorus.ListReplicationsRequest.Filter.event_source:type_name -> chorus.EventSource
-	14, // 42: chorus.Policy.AvailableBuckets:input_type -> chorus.AvailableBucketsRequest
-	8,  // 43: chorus.Policy.AddReplication:input_type -> chorus.AddReplicationRequest
-	5,  // 44: chorus.Policy.GetReplication:input_type -> chorus.ReplicationID
-	11, // 45: chorus.Policy.ListReplications:input_type -> chorus.ListReplicationsRequest
-	5,  // 46: chorus.Policy.StreamReplication:input_type -> chorus.ReplicationID
-	5,  // 47: chorus.Policy.PauseReplication:input_type -> chorus.ReplicationID
-	5,  // 48: chorus.Policy.ResumeReplication:input_type -> chorus.ReplicationID
-	6,  // 49: chorus.Policy.RestoreReplication:input_type -> chorus.RestoreReplicationRequest
-	7,  // 50: chorus.Policy.EndRestore:input_type -> chorus.EndRestoreRequest
-	5,  // 51: chorus.Policy.RestartReplication:input_type -> chorus.ReplicationID
-	5,  // 52: chorus.Policy.DeleteReplication:input_type -> chorus.ReplicationID
-	9,  // 53: chorus.Policy.UpdateReplicationOptions:input_type -> chorus.UpdateReplicationOptionsRequest
-	18, // 54: chorus.Policy.SwitchWithZeroDowntime:input_type -> chorus.SwitchZeroDowntimeRequest
-	19, // 55: chorus.Policy.SwitchWithDowntime:input_type -> chorus.SwitchDowntimeRequest
-	5,  // 56: chorus.Policy.DeleteSwitch:input_type -> chorus.ReplicationID
-	5,  // 57: chorus.Policy.GetSwitchStatus:input_type -> chorus.ReplicationID
-	22, // 58: chorus.Policy.ListRoutings:input_type -> chorus.RoutingsRequest
-	26, // 59: chorus.Policy.AddRouting:input_type -> chorus.AddRoutingRequest
-	27, // 60: chorus.Policy.DeleteRouting:input_type -> chorus.RoutingID
-	27, // 61: chorus.Policy.BlockRouting:input_type -> chorus.RoutingID
-	27, // 62: chorus.Policy.UnblockRouting:input_type -> chorus.RoutingID
-	28, // 63: chorus.Policy.TestProxy:input_type -> chorus.TestProxyRequest
-	15, // 64: chorus.Policy.AvailableBuckets:output_type -> chorus.AvailableBucketsResponse
-	34, // 65: chorus.Policy.AddReplication:output_type -> google.protobuf.Empty
-	13, // 66: chorus.Policy.GetReplication:output_type -> chorus.Replication
-	12, // 67: chorus.Policy.ListReplications:output_type -> chorus.ListReplicationsResponse
-	13, // 68: chorus.Policy.StreamReplication:output_type -> chorus.Replication
-	34, // 69: chorus.Policy.PauseReplication:output_type -> google.protobuf.Empty
-	34, // 70: chorus.Policy.ResumeReplication:output_type -> google.protobuf.Empty
-	34, // 71: chorus.Policy.RestoreReplication:output_type -> google.protobuf.Empty
-	34, // 72: chorus.Policy.EndRestore:output_type -> google.protobuf.Empty
-	34, // 73: chorus.Policy.RestartReplication:output_type -> google.protobuf.Empty
-	34, // 74: chorus.Policy.DeleteReplication:output_type -> google.protobuf.Empty
-	34, // 75: chorus.Policy.UpdateReplicationOptions:output_type -> google.protobuf.Empty
-	34, // 76: chorus.Policy.SwitchWithZeroDowntime:output_type -> google.protobuf.Empty
-	34, // 77: chorus.Policy.SwitchWithDowntime:output_type -> google.protobuf.Empty
-	34, // 78: chorus.Policy.DeleteSwitch:output_type -> google.protobuf.Empty
-	21, // 79: chorus.Policy.GetSwitchStatus:output_type -> chorus.ReplicationSwitch
-	23, // 80: chorus.Policy.ListRoutings:output_type -> chorus.RoutingsResponse
-	34, // 81: chorus.Policy.AddRouting:output_type -> google.protobuf.Empty
-	34, // 82: chorus.Policy.DeleteRouting:output_type -> google.protobuf.Empty
-	34, // 83: chorus.Policy.BlockRouting:output_type -> google.protobuf.Empty
-	34, // 84: chorus.Policy.UnblockRouting:output_type -> google.protobuf.Empty
-	29, // 85: chorus.Policy.TestProxy:output_type -> chorus.TestProxyResponse
-	64, // [64:86] is the sub-list for method output_type
-	42, // [42:64] is the sub-list for method input_type
-	42, // [42:42] is the sub-list for extension type_name
-	42, // [42:42] is the sub-list for extension extendee
-	0,  // [0:42] is the sub-list for field type_name
+	3,  // 9: chorus.ReplicationOpts.key_kind:type_name -> chorus.KeyKind
+	2,  // 10: chorus.ReplicationOpts.sse:type_name -> chorus.SSEMode
+	31, // 11: chorus.ListReplicationsRequest.filter:type_name -> chorus.ListReplicationsRequest.Filter
+	14, // 12: chorus.ListReplicationsResponse.replications:type_name -> chorus.Replication
+	6,  // 13: chorus.Replication.id:type_name -> chorus.ReplicationID
+	11, // 14: chorus.Replication.opts:type_name -> chorus.ReplicationOpts
+	33, // 15: chorus.Replication.created_at:type_name -> google.protobuf.Timestamp
+	34, // 16: chorus.Replication.event_lag:type_name -> google.protobuf.Duration
+	33, // 17: chorus.Replication.archived_at:type_name -> google.protobuf.Timestamp
+	22, // 18: chorus.Replication.switch_info:type_name -> chorus.ReplicationSwitch
+	0,  // 19: chorus.Replication.event_source:type_name -> chorus.EventSource
+	33, // 20: chorus.Replication.init_started_at:type_name -> google.protobuf.Timestamp
+	33, // 21: chorus.Replication.init_done_at:type_name -> google.protobuf.Timestamp
+	4,  // 22: chorus.Replication.mode:type_name -> chorus.ReplicationMode
+	1,  // 23: chorus.Replication.encryption_mode:type_name -> chorus.EncryptionMode
+	3,  // 24: chorus.Replication.key_kind:type_name -> chorus.KeyKind
+	6,  // 25: chorus.CompareBucketRequest.target:type_name -> chorus.ReplicationID
+	6,  // 26: chorus.SwitchZeroDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
+	34, // 27: chorus.SwitchZeroDowntimeRequest.multipart_ttl:type_name -> google.protobuf.Duration
+	6,  // 28: chorus.SwitchDowntimeRequest.replication_id:type_name -> chorus.ReplicationID
+	21, // 29: chorus.SwitchDowntimeRequest.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
+	33, // 30: chorus.SwitchDowntimeOpts.start_at:type_name -> google.protobuf.Timestamp
+	34, // 31: chorus.SwitchDowntimeOpts.max_duration:type_name -> google.protobuf.Duration
+	5,  // 32: chorus.ReplicationSwitch.last_status:type_name -> chorus.ReplicationSwitch.Status
+	34, // 33: chorus.ReplicationSwitch.multipart_ttl:type_name -> google.protobuf.Duration
+	21, // 34: chorus.ReplicationSwitch.downtime_opts:type_name -> chorus.SwitchDowntimeOpts
+	33, // 35: chorus.ReplicationSwitch.last_started_at:type_name -> google.protobuf.Timestamp
+	33, // 36: chorus.ReplicationSwitch.done_at:type_name -> google.protobuf.Timestamp
+	6,  // 37: chorus.ReplicationSwitch.replication_id:type_name -> chorus.ReplicationID
+	32, // 38: chorus.RoutingsRequest.filter:type_name -> chorus.RoutingsRequest.Filter
+	25, // 39: chorus.RoutingsResponse.user_routings:type_name -> chorus.UserRouting
+	26, // 40: chorus.RoutingsResponse.bucket_routings:type_name -> chorus.BucketRouting
+	6,  // 41: chorus.TestProxyResponse.replications:type_name -> chorus.ReplicationID
+	0,  // 42: chorus.ListReplicationsRequest.Filter.event_source:type_name -> chorus.EventSource
+	15, // 43: chorus.Policy.AvailableBuckets:input_type -> chorus.AvailableBucketsRequest
+	9,  // 44: chorus.Policy.AddReplication:input_type -> chorus.AddReplicationRequest
+	6,  // 45: chorus.Policy.GetReplication:input_type -> chorus.ReplicationID
+	12, // 46: chorus.Policy.ListReplications:input_type -> chorus.ListReplicationsRequest
+	6,  // 47: chorus.Policy.StreamReplication:input_type -> chorus.ReplicationID
+	6,  // 48: chorus.Policy.PauseReplication:input_type -> chorus.ReplicationID
+	6,  // 49: chorus.Policy.ResumeReplication:input_type -> chorus.ReplicationID
+	7,  // 50: chorus.Policy.RestoreReplication:input_type -> chorus.RestoreReplicationRequest
+	8,  // 51: chorus.Policy.EndRestore:input_type -> chorus.EndRestoreRequest
+	6,  // 52: chorus.Policy.RestartReplication:input_type -> chorus.ReplicationID
+	6,  // 53: chorus.Policy.DeleteReplication:input_type -> chorus.ReplicationID
+	10, // 54: chorus.Policy.UpdateReplicationOptions:input_type -> chorus.UpdateReplicationOptionsRequest
+	19, // 55: chorus.Policy.SwitchWithZeroDowntime:input_type -> chorus.SwitchZeroDowntimeRequest
+	20, // 56: chorus.Policy.SwitchWithDowntime:input_type -> chorus.SwitchDowntimeRequest
+	6,  // 57: chorus.Policy.DeleteSwitch:input_type -> chorus.ReplicationID
+	6,  // 58: chorus.Policy.GetSwitchStatus:input_type -> chorus.ReplicationID
+	23, // 59: chorus.Policy.ListRoutings:input_type -> chorus.RoutingsRequest
+	27, // 60: chorus.Policy.AddRouting:input_type -> chorus.AddRoutingRequest
+	28, // 61: chorus.Policy.DeleteRouting:input_type -> chorus.RoutingID
+	28, // 62: chorus.Policy.BlockRouting:input_type -> chorus.RoutingID
+	28, // 63: chorus.Policy.UnblockRouting:input_type -> chorus.RoutingID
+	29, // 64: chorus.Policy.TestProxy:input_type -> chorus.TestProxyRequest
+	16, // 65: chorus.Policy.AvailableBuckets:output_type -> chorus.AvailableBucketsResponse
+	35, // 66: chorus.Policy.AddReplication:output_type -> google.protobuf.Empty
+	14, // 67: chorus.Policy.GetReplication:output_type -> chorus.Replication
+	13, // 68: chorus.Policy.ListReplications:output_type -> chorus.ListReplicationsResponse
+	14, // 69: chorus.Policy.StreamReplication:output_type -> chorus.Replication
+	35, // 70: chorus.Policy.PauseReplication:output_type -> google.protobuf.Empty
+	35, // 71: chorus.Policy.ResumeReplication:output_type -> google.protobuf.Empty
+	35, // 72: chorus.Policy.RestoreReplication:output_type -> google.protobuf.Empty
+	35, // 73: chorus.Policy.EndRestore:output_type -> google.protobuf.Empty
+	35, // 74: chorus.Policy.RestartReplication:output_type -> google.protobuf.Empty
+	35, // 75: chorus.Policy.DeleteReplication:output_type -> google.protobuf.Empty
+	35, // 76: chorus.Policy.UpdateReplicationOptions:output_type -> google.protobuf.Empty
+	35, // 77: chorus.Policy.SwitchWithZeroDowntime:output_type -> google.protobuf.Empty
+	35, // 78: chorus.Policy.SwitchWithDowntime:output_type -> google.protobuf.Empty
+	35, // 79: chorus.Policy.DeleteSwitch:output_type -> google.protobuf.Empty
+	22, // 80: chorus.Policy.GetSwitchStatus:output_type -> chorus.ReplicationSwitch
+	24, // 81: chorus.Policy.ListRoutings:output_type -> chorus.RoutingsResponse
+	35, // 82: chorus.Policy.AddRouting:output_type -> google.protobuf.Empty
+	35, // 83: chorus.Policy.DeleteRouting:output_type -> google.protobuf.Empty
+	35, // 84: chorus.Policy.BlockRouting:output_type -> google.protobuf.Empty
+	35, // 85: chorus.Policy.UnblockRouting:output_type -> google.protobuf.Empty
+	30, // 86: chorus.Policy.TestProxy:output_type -> chorus.TestProxyResponse
+	65, // [65:87] is the sub-list for method output_type
+	43, // [43:65] is the sub-list for method input_type
+	43, // [43:43] is the sub-list for extension type_name
+	43, // [43:43] is the sub-list for extension extendee
+	0,  // [0:43] is the sub-list for field type_name
 }
 
 func init() { file_chorus_policy_proto_init() }
@@ -3044,7 +3125,7 @@ func file_chorus_policy_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chorus_policy_proto_rawDesc), len(file_chorus_policy_proto_rawDesc)),
-			NumEnums:      5,
+			NumEnums:      6,
 			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   1,

@@ -75,6 +75,7 @@ type ReplicationOptions struct {
 	Lifecycle         *bool
 	Policy            *bool
 	PreserveACLGrants *bool
+	SSE               *dom.SSEMode
 	// Cron expression. Nil means no scheduled restarts.
 	Schedule    *string
 	AgentURL    string
@@ -224,6 +225,8 @@ type ReplicationStatus struct {
 	Policy            *bool `redis:"policy,omitempty"`
 	PreserveACLGrants *bool `redis:"preserve_acl_grants,omitempty"`
 
+	SSE *dom.SSEMode `redis:"sse,omitempty"`
+
 	Schedule *string `redis:"schedule,omitempty"`
 
 	// Options belongs to status to store in the same hash in Redis.
@@ -255,6 +258,7 @@ func StatusFromOptions(opts ReplicationOptions) ReplicationStatus {
 		Lifecycle:         opts.Lifecycle,
 		Policy:            opts.Policy,
 		PreserveACLGrants: opts.PreserveACLGrants,
+		SSE:               opts.SSE,
 		Schedule:          opts.Schedule,
 		Mode:              opts.Mode,
 	}

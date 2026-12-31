@@ -146,9 +146,19 @@ func (h *policyHandlers) AddReplication(ctx context.Context, req *pb.AddReplicat
 	return &emptypb.Empty{}, nil
 }
 
+func (h *policyHandlers) validateReplicationOpts(id entity.UniversalReplicationID, in *pb.ReplicationOpts) error {
+	if err := validateReplicationOpts(in); err != nil {
+		return err
+	}
+	if in.GetSse() != pb.SSEMode_SSE_MODE_NONE && h.credsSvc.Storages()[id.FromStorage()] == dom.Swift {
+		return fmt.Errorf("%w: sse is only supported for S3 storages", dom.ErrInvalidArg)
+	}
+	return nil
+}
+
 func (h *policyHandlers) prepareReplicationOptions(ctx context.Context, id entity.UniversalReplicationID,
 	mode entity.ReplicationMode, req *pb.ReplicationOpts) (entity.ReplicationOptions, error) {
-	if err := validateReplicationOpts(req); err != nil {
+	if err := h.validateReplicationOpts(id, req); err != nil {
 		return entity.ReplicationOptions{}, err
 	}
 
@@ -386,7 +396,7 @@ func (h *policyHandlers) UpdateReplicationOptions(ctx context.Context, req *pb.U
 	if hasEncryptionOptions(req.Opts) {
 		return nil, fmt.Errorf("%w: encryption options can only be set when adding a replication", dom.ErrInvalidArg)
 	}
-	if err := validateReplicationOpts(req.Opts); err != nil {
+	if err := h.validateReplicationOpts(uid, req.Opts); err != nil {
 		return nil, err
 	}
 	opts := pbToReplicationOpts(req.Opts)

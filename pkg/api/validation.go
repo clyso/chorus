@@ -44,6 +44,11 @@ func validateReplicationOpts(in *pb.ReplicationOpts) error {
 	if in != nil && in.Schedule != nil && !gronx.IsValid(*in.Schedule) {
 		return fmt.Errorf("%w: invalid cron expression %q", dom.ErrInvalidArg, *in.Schedule)
 	}
+	switch in.GetSse() {
+	case pb.SSEMode_SSE_MODE_NONE, pb.SSEMode_SSE_MODE_COPY, pb.SSEMode_SSE_MODE_ALWAYS:
+	default:
+		return fmt.Errorf("%w: unknown sse %d", dom.ErrInvalidArg, in.GetSse())
+	}
 	return nil
 }
 
