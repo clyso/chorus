@@ -36,6 +36,7 @@ import (
 	"github.com/rs/zerolog"
 
 	xctx "github.com/clyso/chorus/pkg/ctx"
+	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
 	"github.com/clyso/chorus/pkg/log"
@@ -65,6 +66,8 @@ type bucketSettings struct {
 	CORS []cors.Rule `json:"cors,omitempty"`
 	// Versioning is the XML document of the S3 API, set only if the backup storage rejected it.
 	Versioning string `json:"versioning,omitempty"`
+	// SSE is the default encryption of the source bucket, also if the backup bucket has it.
+	SSE *types.ServerSideEncryptionRule `json:"sse,omitempty"`
 }
 
 // bucketBackup copies bucket settings from a source bucket to its backup, or from the backup back to the source.
@@ -129,7 +132,7 @@ func (s *svc) backupBucketSettings(ctx context.Context, fromClient, toClient s3c
 				return b.saveVersioning(ctx, saved, versioning)
 			}
 		}
-		for _, save := range []func(context.Context, *bucketSettings) error{b.saveTags, b.saveCORS, b.saveACL, b.saveLifecycle, b.savePolicy} {
+		for _, save := range []func(context.Context, *bucketSettings) error{b.saveTags, b.saveCORS, b.saveACL, b.saveLifecycle, b.savePolicy, b.saveSSE} {
 			if err := save(ctx, saved); err != nil {
 				return err
 			}
@@ -404,6 +407,21 @@ func (b *bucketBackup) savePolicy(ctx context.Context, saved *bucketSettings) er
 		return retryOrLog(ctx, err, "bucket policy is not backed up: unable to get it")
 	}
 	saved.Policy = policy
+	return nil
+}
+
+func (b *bucketBackup) saveSSE(ctx context.Context, saved *bucketSettings) error {
+	if features.SSE(ctx) == dom.SSEModeNone {
+		return nil
+	}
+	rule, err := getBucketSSE(ctx, b.from, b.fromBucket)
+	if err != nil {
+		return retryOrLog(ctx, err, "bucket default encryption is not backed up: unable to get it")
+	}
+	saved.SSE = nil
+	if sseAlgorithm(rule) != "" {
+		saved.SSE = &rule
+	}
 	return nil
 }
 

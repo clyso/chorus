@@ -15,6 +15,7 @@
 package handler
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,7 +23,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/hibiken/asynq"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
 	"github.com/clyso/chorus/pkg/dom"
@@ -189,6 +192,76 @@ func TestSyncBucketSSE(t *testing.T) {
 			}
 			if tc.mode != dom.SSEModeCopy {
 				r.Empty(tc.from.calls, "only copy reads the source setting")
+			}
+		})
+	}
+}
+
+func TestBackupBucketSSE(t *testing.T) {
+	features.Set(&features.Config{})
+	t.Cleanup(func() { features.Set(nil) })
+
+	kms := func(keyID string) *types.ServerSideEncryptionRule {
+		return &types.ServerSideEncryptionRule{
+			ApplyServerSideEncryptionByDefault: &types.ServerSideEncryptionByDefault{SSEAlgorithm: types.ServerSideEncryptionAwsKms, KMSMasterKeyID: &keyID},
+			BucketKeyEnabled:                   new(true),
+		}
+	}
+	old := &types.ServerSideEncryptionRule{
+		ApplyServerSideEncryptionByDefault: &types.ServerSideEncryptionByDefault{SSEAlgorithm: types.ServerSideEncryptionAes256},
+	}
+	unreadable := map[string]int{sseGet: 403}
+	applied := []string{sseGet, sseProbe, sseAbort, ssePut, sseGet}
+	cases := []struct {
+		name    string
+		mode    dom.SSEMode
+		restore bool
+		source  sseBucket
+		saved   *types.ServerSideEncryptionRule
+		want    *types.ServerSideEncryptionRule
+		calls   []string
+		rule    string
+		warning string
+		retried bool
+	}{
+		{name: "save replaces the old value", mode: dom.SSEModeAlways, source: sseBucket{rule: sseRuleKMS}, saved: old, want: kms("key-1"), calls: []string{sseGet}, rule: sseRuleKMS},
+		{name: "save clears a removed setting", mode: dom.SSEModeCopy, saved: old, calls: []string{sseGet}},
+		{name: "save ignores a rule without an algorithm", mode: dom.SSEModeCopy, source: sseBucket{rule: sseRuleBlocked}, saved: old, calls: []string{sseGet}, rule: sseRuleBlocked},
+		{name: "save keeps the old value if the source is unreadable", mode: dom.SSEModeCopy, source: sseBucket{fail: unreadable}, saved: old, want: old, calls: []string{sseGet}, warning: "not backed up"},
+		{name: "save retries a temporary error", mode: dom.SSEModeCopy, source: sseBucket{fail: map[string]int{sseGet: 507}}, saved: old, want: old, calls: []string{sseGet}, retried: true},
+		{name: "save with none keeps the old value", mode: dom.SSEModeNone, source: sseBucket{rule: sseRuleKMS}, saved: old, want: old, rule: sseRuleKMS},
+
+		{name: "restore keeps another algorithm", mode: dom.SSEModeCopy, restore: true, source: sseBucket{rule: sseRuleS3}, saved: kms("key-1"), want: kms("key-1"), calls: []string{sseGet}, rule: sseRuleS3, warning: "not restored"},
+		{name: "restore keeps another key", mode: dom.SSEModeCopy, restore: true, source: sseBucket{rule: sseRuleKMS}, saved: kms("key-2"), want: kms("key-2"), calls: []string{sseGet}, rule: sseRuleKMS, warning: "not restored"},
+		{name: "restore finds the saved setting", mode: dom.SSEModeCopy, restore: true, source: sseBucket{rule: sseRuleKMS}, saved: kms("key-1"), want: kms("key-1"), calls: []string{sseGet}, rule: sseRuleKMS},
+		{name: "restore finds the default key", mode: dom.SSEModeCopy, restore: true, source: sseBucket{rule: sseRuleKMS}, saved: kms(""), want: kms(""), calls: []string{sseGet}, rule: sseRuleKMS},
+		{name: "restore with a missing key", mode: dom.SSEModeAlways, restore: true, source: sseBucket{fail: map[string]int{sseProbe: 404}}, saved: kms("key-1"), want: kms("key-1"), calls: applied[:2], warning: "not restored"},
+		{name: "restore retries a temporary error", mode: dom.SSEModeCopy, restore: true, source: sseBucket{fail: map[string]int{sseProbe: 507}}, saved: kms("key-1"), want: kms("key-1"), calls: applied[:2], retried: true},
+		{name: "restore with always and nothing saved", mode: dom.SSEModeAlways, restore: true},
+		{name: "restore with none", mode: dom.SSEModeNone, restore: true, saved: kms("key-1"), want: kms("key-1")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			var logs bytes.Buffer
+			ctx := features.SetSSE(zerolog.New(&logs).WithContext(t.Context()), tc.mode)
+			tc.source.t = t
+			b := &bucketBackup{from: tc.source.client("source"), fromBucket: "bucket"}
+			saved := &bucketSettings{SSE: tc.saved}
+			run := b.saveSSE
+			if tc.restore {
+				run = b.restoreSSE
+			}
+
+			err := run(ctx, saved)
+			r.Equal(tc.retried, err != nil, "%v", err)
+			r.Equal(tc.want, saved.SSE)
+			r.Equal(tc.calls, tc.source.calls)
+			r.Equal(tc.rule, tc.source.rule)
+			if tc.warning == "" {
+				r.NotContains(logs.String(), `"level":"warn"`)
+			} else {
+				r.Contains(logs.String(), tc.warning)
 			}
 		})
 	}

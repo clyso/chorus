@@ -64,9 +64,6 @@ func (s *svc) HandleRestoreBucket(ctx context.Context, t *asynq.Task, opts copy.
 	if err := s.rateLimit(ctx, p.ID.ToStorage(), s3.GetObject, s3.GetBucketVersioning, s3.GetBucketTagging, s3.GetBucketCors); err != nil {
 		return err
 	}
-	if err := s.rateLimit(ctx, p.ID.FromStorage(), s3.HeadBucket, s3.CreateBucket, s3.PutBucketVersioning, s3.PutBucketTagging, s3.PutBucketCors); err != nil {
-		return err
-	}
 	b, saved, err := s.savedBucketBackup(ctx, p.ID, p.Bucket, opts)
 	if err != nil {
 		return err
@@ -79,6 +76,13 @@ func (s *svc) HandleRestoreBucket(ctx context.Context, t *asynq.Task, opts copy.
 		return nil
 	}
 
+	sourceMethods := []s3.Method{s3.HeadBucket, s3.CreateBucket, s3.PutBucketVersioning, s3.PutBucketTagging, s3.PutBucketCors}
+	if shouldRestoreSSE(ctx, saved) {
+		sourceMethods = append(sourceMethods, ensureSSEMethods...)
+	}
+	if err := s.rateLimit(ctx, p.ID.FromStorage(), sourceMethods...); err != nil {
+		return err
+	}
 	exists, err := b.createAsOwner(ctx, saved)
 	if err != nil {
 		return err
@@ -89,6 +93,9 @@ func (s *svc) HandleRestoreBucket(ctx context.Context, t *asynq.Task, opts copy.
 		if err := s.createBucketIfNotExists(ctx, b.from, create, opts); err != nil {
 			return fmt.Errorf("unable to create source bucket: %w", err)
 		}
+	}
+	if err := b.restoreSSE(ctx, saved); err != nil {
+		return err
 	}
 	versioned, err := b.restoreVersioning(ctx, saved)
 	if err != nil {
@@ -279,6 +286,35 @@ func (b *bucketBackup) createAsOwner(ctx context.Context, saved *bucketSettings)
 		return false, fmt.Errorf("unable to create source bucket: %w", err)
 	}
 	return true, nil
+}
+
+func shouldRestoreSSE(ctx context.Context, saved *bucketSettings) bool {
+	return features.SSE(ctx) != dom.SSEModeNone && saved.SSE != nil
+}
+
+// restoreSSE must run before objects are listed: default encryption applies only to new objects.
+func (b *bucketBackup) restoreSSE(ctx context.Context, saved *bucketSettings) error {
+	if !shouldRestoreSSE(ctx, saved) {
+		return nil
+	}
+	if err := b.check(ctx); err != nil {
+		return err
+	}
+	kept, err := ensureBucketSSE(ctx, b.from, b.fromBucket, *saved.SSE)
+	if err != nil {
+		return retryOrLog(ctx, err, "bucket default encryption is not restored")
+	}
+	if sseAlgorithm(kept) != "" && !hasSavedSSE(kept, *saved.SSE) {
+		zerolog.Ctx(ctx).Warn().Str("algorithm", string(sseAlgorithm(kept))).Str("saved_algorithm", string(sseAlgorithm(*saved.SSE))).
+			Str("saved_key_id", sseKeyID(*saved.SSE)).Msg("bucket default encryption is not restored: the bucket already has another setting")
+	}
+	return nil
+}
+
+// hasSavedSSE ignores the key of the bucket if none is saved: a storage can report its default key.
+func hasSavedSSE(current, saved types.ServerSideEncryptionRule) bool {
+	savedKey := sseKeyID(saved)
+	return sseAlgorithm(current) == sseAlgorithm(saved) && (savedKey == "" || sseKeyID(current) == savedKey)
 }
 
 // restoreVersioning also tells whether the object versions of the backup can be restored.

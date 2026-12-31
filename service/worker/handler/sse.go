@@ -30,6 +30,7 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/rs/zerolog"
 
+	xctx "github.com/clyso/chorus/pkg/ctx"
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
@@ -45,17 +46,22 @@ const (
 	noSuchEncryptionConfiguration = "ServerSideEncryptionConfigurationNotFoundError"
 )
 
-// sseMethods returns the requests of syncBucketSSE to each storage.
+// ensureSSEMethods are the requests of ensureBucketSSE.
+var ensureSSEMethods = []s3.Method{s3.GetBucketEncryption, s3.CreateMultipartUpload, s3.AbortMultipartUpload, s3.PutBucketEncryption, s3.GetBucketEncryption}
+
+// sseMethods returns the requests of syncBucketSSE to each storage, and those that save the source setting in a backup.
 func sseMethods(ctx context.Context) (from, to []s3.Method) {
-	to = []s3.Method{s3.GetBucketEncryption, s3.CreateMultipartUpload, s3.AbortMultipartUpload, s3.PutBucketEncryption, s3.GetBucketEncryption}
-	switch features.SSE(ctx) {
-	case dom.SSEModeCopy:
-		return []s3.Method{s3.GetBucketEncryption}, to
-	case dom.SSEModeAlways:
-		return nil, to
-	default:
+	mode := features.SSE(ctx)
+	if mode == dom.SSEModeNone {
 		return nil, nil
 	}
+	if mode == dom.SSEModeCopy {
+		from = append(from, s3.GetBucketEncryption)
+	}
+	if xctx.GetReplicationMode(ctx) == entity.ModeBackup {
+		from = append(from, s3.GetBucketEncryption)
+	}
+	return from, ensureSSEMethods
 }
 
 // syncBucketSSE sets up the default encryption of the destination bucket. It must run before objects are listed:
@@ -77,7 +83,7 @@ func syncBucketSSE(ctx context.Context, fromClient, toClient s3client.Client, id
 		return nil
 	}
 
-	err := ensureBucketSSE(ctx, toClient, toBucket, wanted)
+	_, err := ensureBucketSSE(ctx, toClient, toBucket, wanted)
 	if err == nil {
 		return nil
 	}
@@ -90,24 +96,25 @@ func syncBucketSSE(ctx context.Context, fromClient, toClient s3client.Client, id
 }
 
 // ensureBucketSSE sets the wanted default encryption if the bucket has none.
+// It returns the setting that the bucket already had, or a rule without an algorithm.
 // It does nothing if wanted has no algorithm, and ignores the blocked encryption types of wanted.
 // An error for which isRetryable is false means that the setting is rejected or the current one cannot be read.
-func ensureBucketSSE(ctx context.Context, client s3client.Client, bucket string, wanted types.ServerSideEncryptionRule) error {
+func ensureBucketSSE(ctx context.Context, client s3client.Client, bucket string, wanted types.ServerSideEncryptionRule) (kept types.ServerSideEncryptionRule, err error) {
 	algorithm := sseAlgorithm(wanted)
 	if algorithm == "" {
-		return nil
+		return kept, nil
 	}
 	current, err := getBucketSSE(ctx, client, bucket)
 	if err != nil {
-		return err
+		return kept, err
 	}
 	if currentAlgorithm := sseAlgorithm(current); currentAlgorithm != "" {
 		zerolog.Ctx(ctx).Debug().Str("algorithm", string(currentAlgorithm)).Msg("bucket already has default encryption: keep it")
-		return nil
+		return current, nil
 	}
 	// RGW accepts a setting that it cannot use and then rejects every upload to the bucket
 	if err := probeSSE(ctx, client, bucket, wanted.ApplyServerSideEncryptionByDefault); err != nil {
-		return err
+		return kept, err
 	}
 
 	wanted.BlockedEncryptionTypes = current.BlockedEncryptionTypes
@@ -116,17 +123,17 @@ func ensureBucketSSE(ctx context.Context, client s3client.Client, bucket string,
 		ServerSideEncryptionConfiguration: &types.ServerSideEncryptionConfiguration{Rules: []types.ServerSideEncryptionRule{wanted}},
 	})
 	if err != nil {
-		return fmt.Errorf("unable to set bucket default encryption %s: %w", algorithm, err)
+		return kept, fmt.Errorf("unable to set bucket default encryption %s: %w", algorithm, err)
 	}
 	// a storage without support for bucket encryption can take the PUT for another request
 	current, err = getBucketSSE(ctx, client, bucket)
 	if err != nil {
-		return err
+		return kept, err
 	}
 	if got := sseAlgorithm(current); got != algorithm {
-		return fmt.Errorf("storage did not apply bucket default encryption: want %s, got %q", algorithm, got)
+		return kept, fmt.Errorf("storage did not apply bucket default encryption: want %s, got %q", algorithm, got)
 	}
-	return nil
+	return kept, nil
 }
 
 // getBucketSSE returns a rule without an algorithm if the bucket has no default encryption.
@@ -158,6 +165,13 @@ func sseAlgorithm(rule types.ServerSideEncryptionRule) types.ServerSideEncryptio
 		return ""
 	}
 	return rule.ApplyServerSideEncryptionByDefault.SSEAlgorithm
+}
+
+func sseKeyID(rule types.ServerSideEncryptionRule) string {
+	if rule.ApplyServerSideEncryptionByDefault == nil {
+		return ""
+	}
+	return aws.ToString(rule.ApplyServerSideEncryptionByDefault.KMSMasterKeyID)
 }
 
 // probeSSE checks that the bucket accepts encrypted uploads. An aborted multipart upload leaves no object or version.
