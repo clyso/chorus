@@ -96,8 +96,22 @@ func replicationOptions(repl *v1alpha1.Replication) *pb.ReplicationOpts {
 		opts.Lifecycle = options.Lifecycle
 		opts.Policy = options.Policy
 		opts.PreserveAclGrants = options.PreserveACLGrants
+		opts.Sse = sseMode(options.SSE)
 	}
 	return opts
+}
+
+func sseMode(mode v1alpha1.SSEMode) *pb.SSEMode {
+	switch mode {
+	case v1alpha1.SSENone:
+		return pb.SSEMode_SSE_MODE_NONE.Enum()
+	case v1alpha1.SSECopy:
+		return pb.SSEMode_SSE_MODE_COPY.Enum()
+	case v1alpha1.SSEAlways:
+		return pb.SSEMode_SSE_MODE_ALWAYS.Enum()
+	default:
+		return nil
+	}
 }
 
 func isRestoreActive(repl *v1alpha1.Replication) bool {

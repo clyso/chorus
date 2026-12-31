@@ -89,7 +89,7 @@ func newReplication() *Replication {
 			From:     Source{StorageAccess: StorageAccess{Storage: "main-rgw", Credentials: credentials("source")}, Bucket: "photos"},
 			To:       Destination{StorageAccess: StorageAccess{Storage: "backup-s3", Credentials: credentials("backup")}, Bucket: "photos-backup"},
 			Schedule: new(Schedule("0 1 * * *")),
-			Options:  &ReplicationOptions{Versioning: new(true)},
+			Options:  &ReplicationOptions{Versioning: new(true), SSE: SSECopy},
 		},
 	}
 }
@@ -119,6 +119,8 @@ func TestReplication_create(t *testing.T) {
 			*s = ReplicationSpec{Mode: ModeMigration, From: Source{StorageAccess: s.From.StorageAccess}, To: Destination{StorageAccess: s.To.StorageAccess}}
 		}},
 		"restore at creation": {change: func(s *ReplicationSpec) { s.Restore = &Restore{Active: true, Force: true} }},
+
+		"unknown sse": {change: func(s *ReplicationSpec) { s.Options.SSE = "copy" }, wantErr: "spec.options.sse"},
 
 		"no mode":      {change: func(s *ReplicationSpec) { s.Mode = "" }, wantErr: "spec.mode"},
 		"unknown mode": {change: func(s *ReplicationSpec) { s.Mode = "Restore" }, wantErr: "spec.mode"},
@@ -196,7 +198,7 @@ func TestReplication_update(t *testing.T) {
 		"set mutable fields": {change: func(s *ReplicationSpec) {
 			s.Schedule = new(Schedule("0 2 * * *"))
 			s.Paused = true
-			s.Options = &ReplicationOptions{Tagging: new(false)}
+			s.Options = &ReplicationOptions{Tagging: new(false), SSE: SSEAlways}
 			s.Restore = &Restore{Active: true}
 		}},
 		"remove mutable fields": {change: func(s *ReplicationSpec) {
