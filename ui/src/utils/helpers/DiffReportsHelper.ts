@@ -74,15 +74,21 @@ export abstract class DiffReportsHelper {
   }
 
   static parseLocationFromQuery(param: string): DiffReportLocation | null {
-    const [storage, bucket] = param.split(':');
+    const [encodedStorage, ...bucketParts] = param.split(':');
+    const bucket = bucketParts.join(':');
 
-    if (!storage || !bucket) return null;
+    if (!encodedStorage || !bucket) return null;
+
+    const storage = encodedStorage.replace(/%3A/g, ':').replace(/%25/g, '%');
 
     return { storage, bucket };
   }
 
   static formatLocationForQuery(location: DiffReportLocation): string {
-    return `${location.storage}:${location.bucket}`;
+    // The first colon separates the two names, so escape any in the storage.
+    const storage = location.storage.replace(/%/g, '%25').replace(/:/g, '%3A');
+
+    return `${storage}:${location.bucket}`;
   }
 
   static parseQueryParamsToLocations(
