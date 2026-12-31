@@ -40,6 +40,8 @@ const (
 	regionKey     = "minio-region"
 	storageRegion = "test-region-1"
 	user          = "testuser"
+	// kmsKey exists in the MinIO of minioKey and followerKey.
+	kmsKey = "test-key"
 )
 
 var (
@@ -69,8 +71,8 @@ func setup(m *testing.M) int {
 	ctx := context.Background()
 
 	testEnv, err := env.NewTestEnvironment(ctx, map[string]env.ComponentCreationConfig{
-		minioKey:    env.AsMinio(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
-		followerKey: env.AsMinio(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
+		minioKey:    env.AsMinio(env.WithMinioKMS(kmsKey), env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
+		followerKey: env.AsMinio(env.WithMinioKMS(kmsKey), env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
 		regionKey:   env.AsMinio(env.WithRegion(storageRegion), env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()),
 	})
 	if err != nil {
