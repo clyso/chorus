@@ -24,6 +24,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,9 @@ const (
 	dave       = "dave"
 	backupUser = "backup-user"
 	systemUser = env.CCephSystemUserUID
+
+	vault  = "vault"
+	kmsKey = "test-key"
 )
 
 // dave does not exist on the backup storage
@@ -80,8 +84,13 @@ func startRGW(t *testing.T) map[string]map[string]client {
 	t.Helper()
 	r := require.New(t)
 	ctx := t.Context()
-	rgw := env.AsCeph(env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog())
-	environment, err := env.NewTestEnvironment(ctx, map[string]env.ComponentCreationConfig{sourceStorage: rgw, backupStorage: rgw})
+	noStdout, noStderr := env.WithDisabledSTDOutLog(), env.WithDisabledSTDErrLog()
+	environment, err := env.NewTestEnvironment(ctx, map[string]env.ComponentCreationConfig{
+		vault:         env.AsVault(noStdout, noStderr),
+		sourceStorage: env.AsCeph(env.WithRGWVault(vault, kmsKey), noStdout, noStderr),
+		// it accepts a bucket encryption setting that it cannot use
+		backupStorage: env.AsCeph(noStdout, noStderr),
+	})
 	r.NoError(err)
 	t.Cleanup(func() { r.NoError(environment.Terminate(context.WithoutCancel(ctx))) })
 
@@ -129,6 +138,7 @@ type version struct {
 	MTime    time.Time
 	ETag     string
 	Content  string
+	SSE      string
 	Headers  map[string]string
 	Metadata map[string]string
 	Tags     map[string]string
@@ -144,6 +154,7 @@ type bucketState struct {
 	Grants     grants
 	Versioning string
 	Policy     string
+	SSE        *types.ServerSideEncryptionByDefault
 	Lifecycle  []types.LifecycleRule
 	CORS       []cors.Rule
 	// Objects have the oldest version first.
@@ -190,6 +201,14 @@ func (c client) read(t *testing.T, bucket string) bucketState {
 		res.Lifecycle = lifecycle.Rules
 	} else {
 		r.ErrorContains(err, "NoSuchLifecycleConfiguration")
+	}
+
+	encryption, err := c.aws.GetBucketEncryption(ctx, &awss3.GetBucketEncryptionInput{Bucket: &bucket})
+	if err == nil {
+		r.Len(encryption.ServerSideEncryptionConfiguration.Rules, 1)
+		res.SSE = encryption.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault
+	} else {
+		r.ErrorContains(err, "ServerSideEncryptionConfigurationNotFoundError")
 	}
 
 	var objects []minio.ObjectInfo
@@ -241,6 +260,7 @@ func (c client) readVersion(ctx context.Context, bucket string, object minio.Obj
 	}
 	res.ETag = stat.ETag
 	res.Metadata = stat.UserMetadata
+	res.SSE = strings.TrimSpace(stat.Metadata.Get("X-Amz-Server-Side-Encryption") + " " + stat.Metadata.Get("X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id"))
 	res.Headers = map[string]string{}
 	for _, name := range []string{"Content-Type", "Content-Language", "Content-Encoding", "Content-Disposition", "Cache-Control", "Expires"} {
 		res.Headers[name] = stat.Metadata.Get(name)

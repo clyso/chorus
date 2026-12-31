@@ -129,6 +129,8 @@ const (
 	CMinioPassword       = "minioadmin"
 	CMinioS3Port         = 9000
 	CMinioManagementPort = 9001
+	// CMinioKMSKey protects only the test containers.
+	CMinioKMSKey = "IyqsU3kMFloCNup4BsZtf/rmfHVcTgznO2F25CkEH1g="
 
 	CGarageImage             = "dxflrs/garage:v1.0.1"
 	CGarageReplicationFactor = 1
@@ -251,6 +253,35 @@ func WithRegion(name string) ComponentOption {
 	return &region{name: name}
 }
 
+type minioKMS struct {
+	keyID string
+}
+
+func (r *minioKMS) apply(cfg *ComponentCreationConfig) {
+	cfg.MinioKMSKeyID = r.keyID
+}
+
+// WithMinioKMS enables server-side encryption in a MinIO container. Its built-in KMS has only the given key.
+func WithMinioKMS(keyID string) ComponentOption {
+	return &minioKMS{keyID: keyID}
+}
+
+type rgwVault struct {
+	instanceName string
+	keyID        string
+}
+
+func (r *rgwVault) apply(cfg *ComponentCreationConfig) {
+	cfg.Dependencies = append(cfg.Dependencies, r.instanceName)
+	cfg.RGWVault = r
+}
+
+// WithRGWVault enables SSE-KMS in a standalone Ceph container.
+// It creates the key in the Vault instance of the same environment.
+func WithRGWVault(instanceName, keyID string) ComponentOption {
+	return &rgwVault{instanceName: instanceName, keyID: keyID}
+}
+
 type ContainerLogConsumer struct {
 	disabledLogs  map[string]struct{}
 	componentName string
@@ -291,7 +322,9 @@ func (host ContainerHost) LocalAddress(port ContainerPort) string {
 
 type ComponentCreationConfig struct {
 	InstantiateFunc func(context.Context, *TestEnvironment, string, *ComponentCreationConfig) error
+	RGWVault        *rgwVault
 	Region          string
+	MinioKMSKeyID   string
 	Dependencies    []string
 	DisabledLogs    []string
 	HostAccessPorts []int
@@ -1664,6 +1697,9 @@ func startMinioInstance(ctx context.Context, env *TestEnvironment, componentName
 	if componentConfig.Region != "" {
 		minioEnv["MINIO_SITE_REGION"] = componentConfig.Region
 	}
+	if componentConfig.MinioKMSKeyID != "" {
+		minioEnv["MINIO_KMS_SECRET_KEY"] = componentConfig.MinioKMSKeyID + ":" + CMinioKMSKey
+	}
 
 	req := testcontainers.ContainerRequest{
 		Image:      CMinioImage,
@@ -2041,7 +2077,7 @@ func createCephSystemUser(ctx context.Context, instance testcontainers.Container
 }
 
 func startCephInstance(ctx context.Context, env *TestEnvironment, componentName string, componentConfig *ComponentCreationConfig) error {
-	withKeystone := len(componentConfig.Dependencies) != 0
+	withKeystone := len(componentConfig.Dependencies) != 0 && componentConfig.RGWVault == nil
 	if withKeystone {
 		return startCephInstanceWithKeystone(ctx, env, componentName, componentConfig)
 	} else {
@@ -2239,6 +2275,45 @@ func startCephInstanceWithKeystone(ctx context.Context, env *TestEnvironment, co
 	return nil
 }
 
+const cRGWVaultTokenPath = "/etc/rgw-vault-token"
+
+// prepareRGWVault creates the key in Vault and returns the RGW configuration that uses them.
+func prepareRGWVault(ctx context.Context, env *TestEnvironment, vault *rgwVault) (conf string, token testcontainers.ContainerFile, err error) {
+	access, err := env.GetVaultAccessConfig(vault.instanceName)
+	if err != nil {
+		return "", token, err
+	}
+	client, err := access.Client(access.RootToken)
+	if err != nil {
+		return "", token, err
+	}
+
+	const mount = "rgw-kms"
+	if err := client.Sys().MountWithContext(ctx, mount, &vaultapi.MountInput{Type: "transit"}); err != nil {
+		return "", token, fmt.Errorf("unable to mount the Vault transit engine: %w", err)
+	}
+	if _, err := client.Logical().WriteWithContext(ctx, mount+"/keys/"+vault.keyID, nil); err != nil {
+		return "", token, fmt.Errorf("unable to create the Vault key %q: %w", vault.keyID, err)
+	}
+
+	conf = strings.Join([]string{
+		// the containers use plain HTTP, for which RGW rejects encryption by default
+		"rgw crypt require ssl = false",
+		"rgw crypt s3 kms backend = vault",
+		"rgw crypt vault auth = token",
+		"rgw crypt vault token file = " + cRGWVaultTokenPath,
+		"rgw crypt vault addr = https://" + net.JoinHostPort(access.Host.NAT, strconv.Itoa(access.Port.Exposed)),
+		"rgw crypt vault verify ssl = false",
+		"rgw crypt vault secret engine = transit",
+		"rgw crypt vault prefix = /v1/" + mount,
+	}, "\n")
+	return conf, testcontainers.ContainerFile{
+		Reader:            strings.NewReader(access.RootToken),
+		ContainerFilePath: cRGWVaultTokenPath,
+		FileMode:          CVaultFileMode,
+	}, nil
+}
+
 func startStandaloneCephInstance(ctx context.Context, env *TestEnvironment, componentName string, componentConfig *ComponentCreationConfig) error {
 	apiNATPort := fmt.Sprintf(CNATPortTemplate, CCephAPIPort)
 
@@ -2256,6 +2331,28 @@ func startStandaloneCephInstance(ctx context.Context, env *TestEnvironment, comp
 			Opts:      []testcontainers.LogProductionOption{testcontainers.WithLogProductionTimeout(1 * time.Second)},
 			Consumers: []testcontainers.LogConsumer{NewContainerLogConsumer(componentName, componentConfig.DisabledLogs)},
 		},
+	}
+
+	if componentConfig.RGWVault != nil {
+		conf, token, err := prepareRGWVault(ctx, env, componentConfig.RGWVault)
+		if err != nil {
+			return err
+		}
+		req.Env["CEPH_EXTRA_CONF"] += "\n" + conf
+		req.Files = append(req.Files, token)
+		req.LifecycleHooks = append(req.LifecycleHooks, testcontainers.ContainerLifecycleHooks{
+			// RGW runs as ceph and accepts only a token file with mode 0600
+			PostStarts: []testcontainers.ContainerHook{func(ctx context.Context, instance testcontainers.Container) error {
+				code, _, err := instance.Exec(ctx, []string{"chown", "ceph:", cRGWVaultTokenPath})
+				if err == nil && code != 0 {
+					err = fmt.Errorf("chown exited with code %d", code)
+				}
+				if err != nil {
+					return fmt.Errorf("unable to give RGW access to its Vault token: %w", err)
+				}
+				return nil
+			}},
+		})
 	}
 
 	container, err := env.startContainer(ctx, componentName, req)

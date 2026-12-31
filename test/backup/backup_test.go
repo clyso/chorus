@@ -29,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/cors"
+	"github.com/minio/minio-go/v7/pkg/sse"
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -79,7 +80,7 @@ func TestBackupRestore(t *testing.T) {
 	t.Run("user backup with normal users", func(t *testing.T) {
 		s := newScenario(t, rgw, alice, backupUser, false)
 		s.run(t, &pb.ReplicationID{User: chorusUser, FromStorage: sourceStorage, ToStorage: backupStorage}, []testBucket{
-			{source: "versioned", backup: "versioned", isVersioned: true},
+			{source: "versioned", backup: "versioned", isVersioned: true, hasSSE: true},
 			{source: "unversioned", backup: "unversioned"},
 		})
 	})
@@ -124,6 +125,7 @@ type testBucket struct {
 	source      string
 	backup      string
 	isVersioned bool
+	hasSSE      bool
 }
 
 type scenario struct {
@@ -210,6 +212,9 @@ func (s *scenario) run(t *testing.T, id *pb.ReplicationID, buckets []testBucket)
 	}
 	originals, backups := readSource(), readBackup()
 	for _, b := range buckets {
+		if b.hasSSE {
+			r.Equal("aws:kms "+kmsKey, originals[b.source].Objects[headers][0].SSE)
+		}
 		s.checkBackup(t, originals[b.source], backups[b.source])
 	}
 	restart(pb.ReplicationMode_MODE_BACKUP)
@@ -294,6 +299,7 @@ func (s *scenario) add(t *testing.T, id *pb.ReplicationID) {
 		Acl:        on,
 		Lifecycle:  on,
 		Policy:     on,
+		Sse:        pb.SSEMode_SSE_MODE_COPY.Enum(),
 	}
 	if s.encrypted {
 		opts.Versioning = new(false)
@@ -336,6 +342,9 @@ func (s *scenario) seed(t *testing.T, b testBucket) {
 	owner := s.writers[alice]
 	r.NoError(owner.MakeBucket(ctx, b.source, minio.MakeBucketOptions{}))
 	s.setBucketSettings(t, b, "original")
+	if b.hasSSE {
+		r.NoError(owner.SetBucketEncryption(ctx, b.source, sse.NewConfigurationSSEKMS(kmsKey)))
+	}
 
 	const (
 		onlyAlice = `id="alice"`
@@ -566,6 +575,7 @@ func (s *scenario) checkBackup(t *testing.T, original, backup bucketState) {
 	r.Contains(backup.Objects, settingsKey)
 	r.Empty(backup.Policy, "a policy can make the backup public")
 	r.Empty(backup.Lifecycle, "a lifecycle can delete the backup")
+	r.Nil(backup.SSE, "the backup storage has no KMS")
 	r.Equal(s.backup.user, backup.Owner)
 	r.Equal(grants{s.backup.user: {fullControl}}, backup.Grants)
 	r.Equal(original.Versioning, backup.Versioning)
@@ -603,8 +613,9 @@ func (s *scenario) checkBackup(t *testing.T, original, backup bucketState) {
 				r.Equal(want.Tags, got.Tags, msg)
 				continue
 			}
+			r.Empty(got.SSE, msg)
 			// what S3 cannot keep is checked after a restore
-			got.ID, got.MTime, got.Metadata, got.Owner, got.Grants = want.ID, want.MTime, want.Metadata, want.Owner, want.Grants
+			got.ID, got.MTime, got.Metadata, got.Owner, got.Grants, got.SSE = want.ID, want.MTime, want.Metadata, want.Owner, want.Grants, want.SSE
 			r.Equal(want, got, msg)
 		}
 	}
