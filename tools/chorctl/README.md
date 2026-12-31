@@ -62,12 +62,19 @@ chorctl repl add -u <user> -b <bucket> -f <from storage> -t <to storage>
 chorctl repl add -u <user> -b <bucket> -f <from storage> -t <to storage> --tagging --acl=false
 
 # Change options of an existing replication. --unset returns an option to the worker default.
-# Changes to versioning, lifecycle and policy apply only to buckets that start replicating afterwards.
+# Changes to versioning, lifecycle, policy and sse apply to buckets that start replicating afterwards,
+# and to other buckets after repl restart.
 chorctl repl update -u <user> -b <bucket> -f <from storage> -t <to storage> --acl --unset tagging
 
 # Restart a replication every day at 02:00 (cron, worker's local time zone). Also works with repl add.
 # Remove the schedule with --unset schedule.
 chorctl repl update -u <user> -b <bucket> -f <from storage> -t <to storage> --schedule "0 2 * * *"
+
+# Server-side encryption (SSE) of the destination buckets, done by the storage: none, copy or always.
+# copy uses the default encryption of the source bucket if the destination supports it.
+# always enables SSE-S3 on every destination bucket, and fails the bucket if that is not possible.
+# Not set: worker default. Independent of client-side encryption (--encrypt-with-key).
+chorctl repl add -u <user> -b <bucket> -f <from storage> -t <to storage> --sse copy
 
 # Show one replication with its past runs
 chorctl repl status -u <user> -b <bucket> -f <from storage> -t <to storage>

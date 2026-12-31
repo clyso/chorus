@@ -116,6 +116,25 @@ var ReplOptions = []ReplOption{
 	},
 }
 
+const sseModePrefix = "SSE_MODE_"
+
+func SSEModeValues() string {
+	names := make([]string, 0, len(pb.SSEMode_name))
+	for i := range len(pb.SSEMode_name) {
+		names = append(names, sseModeToString(pb.SSEMode(i)))
+	}
+	return strings.Join(names, ", ")
+}
+
+func sseModeToString(mode pb.SSEMode) string {
+	return strings.ToLower(strings.TrimPrefix(mode.String(), sseModePrefix))
+}
+
+func ParseSSEMode(s string) (pb.SSEMode, bool) {
+	mode, ok := pb.SSEMode_value[sseModePrefix+strings.ToUpper(s)]
+	return pb.SSEMode(mode), ok
+}
+
 func replOptsToString(in *pb.Replication) string {
 	var res []string
 	if opts := in.Opts; opts != nil {
@@ -126,6 +145,9 @@ func replOptsToString(in *pb.Replication) string {
 		}
 		if opts.Schedule != nil {
 			res = append(res, fmt.Sprintf("schedule=%q", *opts.Schedule))
+		}
+		if opts.Sse != nil {
+			res = append(res, "sse="+sseModeToString(*opts.Sse))
 		}
 	}
 	switch in.GetEncryptionMode() {

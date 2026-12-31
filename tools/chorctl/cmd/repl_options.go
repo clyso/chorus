@@ -31,6 +31,7 @@ import (
 
 const (
 	scheduleOption        = "schedule"
+	sseOption             = "sse"
 	encryptWithKeyOption  = "encrypt-with-key"
 	decryptWithKeyOption  = "decrypt-with-key"
 	encryptWithSeedOption = "encrypt-with-seed"
@@ -69,6 +70,21 @@ func changedSchedule(cmd *cobra.Command, val string) *string {
 	return &val
 }
 
+func addSSEFlag(cmd *cobra.Command, val *string) {
+	cmd.Flags().StringVar(val, sseOption, "", "server-side encryption (SSE) of destination buckets, S3 only: "+api.SSEModeValues())
+}
+
+func changedSSE(cmd *cobra.Command, val string) (*pb.SSEMode, error) {
+	if !cmd.Flags().Changed(sseOption) {
+		return nil, nil
+	}
+	mode, ok := api.ParseSSEMode(val)
+	if !ok {
+		return nil, fmt.Errorf("invalid --%s %q: must be one of: %s", sseOption, val, api.SSEModeValues())
+	}
+	return &mode, nil
+}
+
 func replOptionByName(name string) (api.ReplOption, bool) {
 	for _, o := range api.ReplOptions {
 		if o.Name == name {
@@ -79,24 +95,24 @@ func replOptionByName(name string) (api.ReplOption, bool) {
 }
 
 func replOptionNames() string {
-	names := make([]string, 0, len(api.ReplOptions)+1)
+	names := make([]string, 0, len(api.ReplOptions)+2)
 	for _, o := range api.ReplOptions {
 		names = append(names, o.Name)
 	}
-	names = append(names, scheduleOption)
+	names = append(names, scheduleOption, sseOption)
 	return strings.Join(names, ", ")
 }
 
-func validateReplOptionsUpdate(set map[string]bool, schedule *string, unset []string) error {
+func validateReplOptionsUpdate(set map[string]bool, schedule *string, sse *pb.SSEMode, unset []string) error {
 	for _, name := range unset {
-		if _, ok := replOptionByName(name); !ok && name != scheduleOption {
+		if _, ok := replOptionByName(name); !ok && name != scheduleOption && name != sseOption {
 			return fmt.Errorf("--unset: unknown option %q, must be one of: %s", name, replOptionNames())
 		}
-		if _, ok := set[name]; ok || (name == scheduleOption && schedule != nil) {
+		if _, ok := set[name]; ok || (name == scheduleOption && schedule != nil) || (name == sseOption && sse != nil) {
 			return fmt.Errorf("option %q is both set with --%s and in --unset", name, name)
 		}
 	}
-	if len(set) == 0 && schedule == nil && len(unset) == 0 {
+	if len(set) == 0 && schedule == nil && sse == nil && len(unset) == 0 {
 		return fmt.Errorf("nothing to update: set at least one option flag or --unset")
 	}
 	return nil
@@ -236,26 +252,26 @@ func setReplicationEncryption(cmd *cobra.Command, req *pb.AddReplicationRequest)
 	return nil
 }
 
-func buildAddReplOpts(set map[string]bool, schedule *string) *pb.ReplicationOpts {
-	if len(set) == 0 && schedule == nil {
+func buildAddReplOpts(set map[string]bool, schedule *string, sse *pb.SSEMode) *pb.ReplicationOpts {
+	if len(set) == 0 && schedule == nil && sse == nil {
 		return nil
 	}
 	opts := &pb.ReplicationOpts{}
-	applyReplOptions(opts, set, schedule, nil)
+	applyReplOptions(opts, set, schedule, sse, nil)
 	return opts
 }
 
 // The update API replaces all options, so options not mentioned must be sent with their current value.
-func mergeReplOptions(current *pb.ReplicationOpts, set map[string]bool, schedule *string, unset []string) *pb.ReplicationOpts {
+func mergeReplOptions(current *pb.ReplicationOpts, set map[string]bool, schedule *string, sse *pb.SSEMode, unset []string) *pb.ReplicationOpts {
 	res := &pb.ReplicationOpts{}
 	if current != nil {
 		res = proto.Clone(current).(*pb.ReplicationOpts)
 	}
-	applyReplOptions(res, set, schedule, unset)
+	applyReplOptions(res, set, schedule, sse, unset)
 	return res
 }
 
-func applyReplOptions(opts *pb.ReplicationOpts, set map[string]bool, schedule *string, unset []string) {
+func applyReplOptions(opts *pb.ReplicationOpts, set map[string]bool, schedule *string, sse *pb.SSEMode, unset []string) {
 	for _, o := range api.ReplOptions {
 		if val, ok := set[o.Name]; ok {
 			*o.Field(opts) = proto.Bool(val)
@@ -269,5 +285,11 @@ func applyReplOptions(opts *pb.ReplicationOpts, set map[string]bool, schedule *s
 	}
 	if slices.Contains(unset, scheduleOption) {
 		opts.Schedule = nil
+	}
+	if sse != nil {
+		opts.Sse = sse
+	}
+	if slices.Contains(unset, sseOption) {
+		opts.Sse = nil
 	}
 }
