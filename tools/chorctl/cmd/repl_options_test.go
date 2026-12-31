@@ -62,6 +62,7 @@ func TestBuildAddReplOpts(t *testing.T) {
 		name     string
 		set      map[string]bool
 		schedule *string
+		sse      *pb.SSEMode
 		want     *pb.ReplicationOpts
 	}{
 		{name: "defaults send no opts", want: nil},
@@ -76,6 +77,11 @@ func TestBuildAddReplOpts(t *testing.T) {
 			want: &pb.ReplicationOpts{Tagging: proto.Bool(false), Lifecycle: proto.Bool(true)},
 		},
 		{
+			name: "sse only",
+			sse:  pb.SSEMode_SSE_MODE_NONE.Enum(),
+			want: &pb.ReplicationOpts{Sse: pb.SSEMode_SSE_MODE_NONE.Enum()},
+		},
+		{
 			name: "dashed option name",
 			set:  map[string]bool{"policy": true, "preserve-acl-grants": false},
 			want: &pb.ReplicationOpts{Policy: proto.Bool(true), PreserveAclGrants: proto.Bool(false)},
@@ -84,7 +90,7 @@ func TestBuildAddReplOpts(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := require.New(t)
-			got := buildAddReplOpts(tt.set, tt.schedule)
+			got := buildAddReplOpts(tt.set, tt.schedule, tt.sse)
 			r.True(proto.Equal(tt.want, got), "want %v, got %v", tt.want, got)
 		})
 	}
@@ -96,6 +102,7 @@ func TestMergeReplOptions(t *testing.T) {
 		current  *pb.ReplicationOpts
 		set      map[string]bool
 		schedule *string
+		sse      *pb.SSEMode
 		unset    []string
 		want     *pb.ReplicationOpts
 	}{
@@ -154,6 +161,12 @@ func TestMergeReplOptions(t *testing.T) {
 			unset:   []string{"schedule"},
 			want:    &pb.ReplicationOpts{Tagging: proto.Bool(true)},
 		},
+		{
+			name:    "unset removes sse",
+			current: &pb.ReplicationOpts{Tagging: proto.Bool(true), Sse: pb.SSEMode_SSE_MODE_COPY.Enum()},
+			unset:   []string{"sse"},
+			want:    &pb.ReplicationOpts{Tagging: proto.Bool(true)},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -162,7 +175,7 @@ func TestMergeReplOptions(t *testing.T) {
 			if tt.current != nil {
 				before = proto.Clone(tt.current).(*pb.ReplicationOpts)
 			}
-			got := mergeReplOptions(tt.current, tt.set, tt.schedule, tt.unset)
+			got := mergeReplOptions(tt.current, tt.set, tt.schedule, tt.sse, tt.unset)
 			r.True(proto.Equal(tt.want, got), "want %v, got %v", tt.want, got)
 			r.True(proto.Equal(before, tt.current), "current opts must not be modified")
 		})
@@ -174,6 +187,7 @@ func TestValidateReplOptionsUpdate(t *testing.T) {
 		name     string
 		set      map[string]bool
 		schedule *string
+		sse      *pb.SSEMode
 		unset    []string
 		wantErr  string
 	}{
@@ -187,11 +201,13 @@ func TestValidateReplOptionsUpdate(t *testing.T) {
 		{name: "schedule only", schedule: proto.String("0 2 * * *")},
 		{name: "unset schedule", unset: []string{"schedule"}},
 		{name: "schedule set and unset", schedule: proto.String("0 2 * * *"), unset: []string{"schedule"}, wantErr: `"schedule" is both set`},
+		{name: "sse only", sse: pb.SSEMode_SSE_MODE_NONE.Enum()},
+		{name: "sse set and unset", sse: pb.SSEMode_SSE_MODE_COPY.Enum(), unset: []string{"sse"}, wantErr: `"sse" is both set`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := require.New(t)
-			err := validateReplOptionsUpdate(tt.set, tt.schedule, tt.unset)
+			err := validateReplOptionsUpdate(tt.set, tt.schedule, tt.sse, tt.unset)
 			if tt.wantErr == "" {
 				r.NoError(err)
 				return

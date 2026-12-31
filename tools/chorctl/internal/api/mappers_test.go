@@ -55,6 +55,12 @@ func TestReplOptsToString(t *testing.T) {
 			in:   &pb.ReplicationOpts{Acl: proto.Bool(true), Schedule: proto.String("0 2 * * 1,3")},
 			want: `acl=true,schedule="0 2 * * 1,3"`,
 		},
+		{name: "sse none differs from not set", in: &pb.ReplicationOpts{Sse: pb.SSEMode_SSE_MODE_NONE.Enum()}, want: "sse=none"},
+		{
+			name: "sse with another option",
+			in:   &pb.ReplicationOpts{Tagging: proto.Bool(true), Sse: pb.SSEMode_SSE_MODE_COPY.Enum()},
+			want: "tagging=true,sse=copy",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -330,6 +330,46 @@ func TestCLIScheduleRequests(t *testing.T) {
 	}
 }
 
+func TestCLISSERequests(t *testing.T) {
+	none, copySource, always := pb.SSEMode_SSE_MODE_NONE.Enum(), pb.SSEMode_SSE_MODE_COPY.Enum(), pb.SSEMode_SSE_MODE_ALWAYS.Enum()
+	acl := proto.Bool(true)
+	cases := []struct {
+		name    string
+		args    []string
+		current *pb.SSEMode
+		want    *pb.ReplicationOpts
+		wantErr string
+	}{
+		{name: "add none", args: []string{"add", "--sse", "none"}, want: &pb.ReplicationOpts{Sse: none}},
+		{name: "add copy", args: []string{"add", "--sse", "copy"}, want: &pb.ReplicationOpts{Sse: copySource}},
+		{name: "add without sse", args: []string{"add", "--acl"}, want: &pb.ReplicationOpts{Acl: acl}},
+		{name: "update changes sse", args: []string{"update", "--sse", "always"}, current: copySource, want: &pb.ReplicationOpts{Sse: always}},
+		{name: "update without sse keeps the value", args: []string{"update", "--acl"}, current: always, want: &pb.ReplicationOpts{Acl: acl, Sse: always}},
+		{name: "update without sse keeps it unset", args: []string{"update", "--acl"}, want: &pb.ReplicationOpts{Acl: acl}},
+		{name: "add unknown", args: []string{"add", "--sse", "off"}, wantErr: `invalid --sse "off": must be one of: none, copy, always`},
+		{name: "update empty", args: []string{"update", "--sse="}, wantErr: `invalid --sse "": must be one of: none, copy, always`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			server, backend := newPolicyTestGateway(t, &policyTestServer{repl: &pb.Replication{Opts: &pb.ReplicationOpts{Sse: tc.current}}})
+			args := append([]string{"repl"}, tc.args...)
+			out, err := runTestChorctl(t, server.URL, append(args, "-f", "one", "-t", "two", "-u", "u1")...)
+			reqs := backend.takeRequests()
+			if tc.wantErr != "" {
+				r.Error(err)
+				r.Contains(out, tc.wantErr)
+				r.Empty(reqs)
+				return
+			}
+			r.NoError(err, out)
+			r.NotEmpty(reqs)
+			got := reqs[len(reqs)-1].(interface{ GetOpts() *pb.ReplicationOpts }).GetOpts()
+			r.True(proto.Equal(tc.want, got), "want %v, got %v", tc.want, got)
+		})
+	}
+}
+
 func TestCLIListsHideInitHistory(t *testing.T) {
 	server, backend := newPolicyTestGateway(t, &policyTestServer{})
 	for _, args := range [][]string{{"repl"}, {"repl", "switch"}} {
