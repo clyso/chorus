@@ -249,7 +249,28 @@ type ReplicationOptions struct {
 	// are copied. Default: false.
 	// +optional
 	PreserveACLGrants *bool `json:"preserveACLGrants,omitempty"`
+	// SSE is the server-side encryption of the destination buckets, done by the
+	// storage. None does not set it. Copy copies the default encryption of the
+	// source bucket, SSE-S3 or SSE-KMS with the same key ID. If the destination
+	// cannot use it, objects are copied without it and the Chorus worker logs a
+	// warning. Always enables SSE-S3 (AES256) on every destination bucket. If the
+	// destination cannot use it, the bucket fails before any object is copied.
+	// Default encryption that a destination bucket already has is never changed.
+	// With Copy and Always, a backup also saves the default encryption of the
+	// source bucket for a restore. A change applies from the next run of a bucket,
+	// and objects that are already copied stay as they are. Default: None.
+	// +optional
+	SSE SSEMode `json:"sse,omitempty"`
 }
+
+// +kubebuilder:validation:Enum=None;Copy;Always
+type SSEMode string
+
+const (
+	SSENone   SSEMode = "None"
+	SSECopy   SSEMode = "Copy"
+	SSEAlways SSEMode = "Always"
+)
 
 type Restore struct {
 	// Active copies the backup back to the source as long as it is true. Setting
@@ -333,10 +354,11 @@ type Run struct {
 	// errors are in the Chorus worker log.
 	// +required
 	ObjectsFailed int64 `json:"objectsFailed"`
-	// ListingsFailed is the number of buckets that could not be created and of
-	// object listings that could not be completed. In mode Restore, also of
-	// buckets whose settings could not be restored. The errors are in the Chorus
-	// worker log.
+	// ListingsFailed is the number of buckets that could not be created or, with
+	// option sse Always, not be set up for server-side encryption, and of object
+	// listings that could not be completed. In mode Restore, also of buckets
+	// whose settings could not be restored. The errors are in the Chorus worker
+	// log.
 	// +required
 	ListingsFailed int64 `json:"listingsFailed"`
 }

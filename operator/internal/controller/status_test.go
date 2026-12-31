@@ -172,6 +172,11 @@ func (f *fakePolicy) PauseReplication(context.Context, *pb.ReplicationID, ...grp
 	return f.call("pause")
 }
 
+func (f *fakePolicy) UpdateReplicationOptions(_ context.Context, req *pb.UpdateReplicationOptionsRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+	f.info.Opts = req.Opts
+	return f.call("update")
+}
+
 // GetReplication fails after the first other call.
 func (f *fakePolicy) GetReplication(context.Context, *pb.ReplicationID, ...grpc.CallOption) (*pb.Replication, error) {
 	if len(f.calls) > 0 {
@@ -196,6 +201,31 @@ func TestSyncReplication_unknown_run_after_restart(t *testing.T) {
 	r.Equal("1", repl.Status.LastHandledRestart, "the run must not be started again")
 	r.Nil(repl.Status.CurrentRun, "the previous run must not look like the new one")
 	r.NotNil(repl.Status.LastSuccessfulBackup)
+}
+
+func TestSyncSettings_sse(t *testing.T) {
+	r := require.New(t)
+	info := doneInfo(5)
+	info.Opts = &pb.ReplicationOpts{}
+	policy := &fakePolicy{info: info}
+	reconciler := &ReplicationReconciler{Policy: policy}
+	repl := &v1alpha1.Replication{Spec: v1alpha1.ReplicationSpec{Options: &v1alpha1.ReplicationOptions{}}}
+	for _, tt := range []struct {
+		mode v1alpha1.SSEMode
+		want *pb.SSEMode
+	}{
+		{v1alpha1.SSENone, pb.SSEMode_SSE_MODE_NONE.Enum()},
+		{v1alpha1.SSECopy, pb.SSEMode_SSE_MODE_COPY.Enum()},
+		{v1alpha1.SSEAlways, pb.SSEMode_SSE_MODE_ALWAYS.Enum()},
+		{"", nil},
+	} {
+		policy.calls = nil
+		repl.Spec.Options.SSE = tt.mode
+		r.NoError(reconciler.syncSettings(t.Context(), repl, info))
+		r.Equal(tt.want, info.Opts.Sse, "sse %q", tt.mode)
+		r.NoError(reconciler.syncSettings(t.Context(), repl, info))
+		r.Equal([]string{"update"}, policy.calls, "sse %q is updated only once", tt.mode)
+	}
 }
 
 func TestApplySpec_run(t *testing.T) {

@@ -52,7 +52,7 @@ func TestReplication_lifecycle(t *testing.T) {
 
 	repl := e.newReplication("account", "photos")
 	repl.Spec.Schedule = new(v1alpha1.Schedule(schedule))
-	repl.Spec.Options = &v1alpha1.ReplicationOptions{Versioning: new(false)}
+	repl.Spec.Options = &v1alpha1.ReplicationOptions{Versioning: new(false), SSE: v1alpha1.SSECopy}
 	id := replicationID(repl)
 	repl.Spec.Paused = true
 	r.NoError(k8sClient.Create(t.Context(), repl))
@@ -71,6 +71,7 @@ func TestReplication_lifecycle(t *testing.T) {
 	r.Equal(schedule, info.Opts.GetSchedule())
 	r.NotNil(info.Opts.Versioning)
 	r.Nil(info.Opts.Tagging)
+	r.Equal(pb.SSEMode_SSE_MODE_COPY, info.Opts.GetSse())
 
 	update(t, repl, func(s *v1alpha1.ReplicationSpec) {
 		s.Options = &v1alpha1.ReplicationOptions{Tagging: new(false)}
@@ -82,6 +83,7 @@ func TestReplication_lifecycle(t *testing.T) {
 	r.Equal(schedule, info.Opts.GetSchedule(), "an update of the options keeps the schedule")
 	r.Nil(info.Opts.Versioning)
 	r.NotNil(info.Opts.Tagging)
+	r.Nil(info.Opts.Sse, "a removed option uses the default of the worker")
 
 	update(t, repl, func(s *v1alpha1.ReplicationSpec) { s.Paused = false })
 	waitReason(t, repl, reasonSynced)
