@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/clyso/chorus/pkg/dom"
 )
 
 func TestGet(t *testing.T) {
@@ -16,6 +18,7 @@ func TestGet(t *testing.T) {
 	r.Equal(9090, conf.Metrics.Port)
 	r.Equal("info", conf.Log.Level)
 	r.False(conf.Log.Json)
+	r.Equal(dom.SSEModeNone, conf.Features.SSE)
 }
 
 func TestOverride(t *testing.T) {
@@ -61,6 +64,22 @@ func TestOverrideEnv(t *testing.T) {
 
 	r.Equal(55, conf.Metrics.Port)
 	r.Equal("secret", conf.Redis.Password)
+}
+
+func TestSSEValidate(t *testing.T) {
+	for value, valid := range map[string]bool{"none": true, "copy": true, "always": true, "off": false, "false": false, "Copy": false, `""`: false} {
+		t.Run(value, func(t *testing.T) {
+			r := require.New(t)
+			var conf Common
+			r.NoError(Get(&conf, Reader(strings.NewReader("features:\n  sse: "+value), "test")))
+			if valid {
+				r.NoError(conf.Validate())
+				r.EqualValues(value, conf.Features.SSE)
+				return
+			}
+			r.ErrorContains(conf.Validate(), "invalid sse")
+		})
+	}
 }
 
 func TestRedisValidate(t *testing.T) {

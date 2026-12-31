@@ -13,6 +13,10 @@ import (
 	"github.com/clyso/chorus/pkg/dom"
 	"github.com/clyso/chorus/pkg/entity"
 	"github.com/clyso/chorus/pkg/features"
+	"github.com/clyso/chorus/pkg/objstore"
+	"github.com/clyso/chorus/pkg/s3"
+	"github.com/clyso/chorus/pkg/swift"
+	"github.com/clyso/chorus/pkg/testutil"
 	pb "github.com/clyso/chorus/proto/gen/go/chorus"
 )
 
@@ -108,6 +112,51 @@ func TestValidateReplicationOpts(t *testing.T) {
 	for _, schedule := range []string{"", "invalid", "0 25 * * *"} {
 		err := validateReplicationOpts(&pb.ReplicationOpts{Schedule: &schedule})
 		r.ErrorIs(err, dom.ErrInvalidArg, "schedule %q", schedule)
+	}
+}
+
+func TestValidateSSE(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	features.Set(&features.Config{SSE: dom.SSEModeAlways})
+	t.Cleanup(func() { features.Set(nil) })
+	creds, err := objstore.NewCredsSvc(ctx, &objstore.Config{
+		Main: "s3-one",
+		Storages: map[string]objstore.Storage{
+			"s3-one":    {CommonConfig: objstore.CommonConfig{Type: dom.S3}, S3: &s3.Storage{}},
+			"s3-two":    {CommonConfig: objstore.CommonConfig{Type: dom.S3}, S3: &s3.Storage{}},
+			"swift-one": {CommonConfig: objstore.CommonConfig{Type: dom.Swift}, Swift: &swift.Storage{}},
+			"swift-two": {CommonConfig: objstore.CommonConfig{Type: dom.Swift}, Swift: &swift.Storage{}},
+		},
+	}, testutil.SetupRedis(t))
+	r.NoError(err)
+	h := policyHandlers{credsSvc: creds}
+	s3ID := entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy("user", "s3-one", "s3-two"))
+	swiftID := entity.UniversalFromUserReplication(entity.NewUserReplicationPolicy("user", "swift-one", "swift-two"))
+	none, always := pb.SSEMode_SSE_MODE_NONE.Enum(), pb.SSEMode_SSE_MODE_ALWAYS.Enum()
+	copySource, unknown := pb.SSEMode_SSE_MODE_COPY.Enum(), pb.SSEMode(99).Enum()
+
+	for _, tt := range []struct {
+		name  string
+		id    entity.UniversalReplicationID
+		valid []*pb.SSEMode
+		wrong []*pb.SSEMode
+	}{
+		{name: "s3", id: s3ID, valid: []*pb.SSEMode{nil, none, copySource, always}, wrong: []*pb.SSEMode{unknown}},
+		{name: "swift", id: swiftID, valid: []*pb.SSEMode{nil, none}, wrong: []*pb.SSEMode{copySource, always, unknown}},
+	} {
+		for _, mode := range tt.valid {
+			opts, err := h.prepareReplicationOptions(ctx, tt.id, entity.ModeMigration, &pb.ReplicationOpts{Sse: mode})
+			r.NoError(err, "%s %v", tt.name, mode)
+			r.Equal(mode, sseModeToPb(opts.SSE), "%s %v", tt.name, mode)
+		}
+		for _, mode := range tt.wrong {
+			in := &pb.ReplicationOpts{Sse: mode}
+			_, err := h.prepareReplicationOptions(ctx, tt.id, entity.ModeMigration, in)
+			r.ErrorIs(err, dom.ErrInvalidArg, "add %s %v", tt.name, mode)
+			_, err = h.UpdateReplicationOptions(ctx, &pb.UpdateReplicationOptionsRequest{Id: replicationIDToPb(tt.id), Opts: in})
+			r.ErrorIs(err, dom.ErrInvalidArg, "update %s %v", tt.name, mode)
+		}
 	}
 }
 

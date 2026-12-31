@@ -253,6 +253,23 @@ enum EncryptionMode {
   ENCRYPTION_MODE_DECRYPT = 2;
 }
 
+// Server-side encryption (SSE) of the destination buckets, done by the storage.
+// Chorus sets the default encryption of a destination bucket before it copies
+// objects, and never changes one that the bucket already has. Objects already
+// in the bucket stay as they are.
+enum SSEMode {
+  // Do not set the default encryption of destination buckets.
+  SSE_MODE_NONE = 0;
+  // Best effort: copy the default encryption of the source bucket, SSE-S3 or
+  // SSE-KMS with the same key ID. If the destination cannot use it, objects
+  // are copied without it and the worker logs a warning.
+  SSE_MODE_COPY = 1;
+  // Strict: enable SSE-S3 (AES256) on every destination bucket, whatever the
+  // source bucket has. If the destination cannot use it, the replication of
+  // the bucket fails before any object is copied.
+  SSE_MODE_ALWAYS = 2;
+}
+
 enum KeyKind {
   // A 32-byte key.
   KEY_KIND_RAW = 0;
@@ -324,6 +341,13 @@ message ReplicationOpts {
   // Encryption only. Replace object names with opaque identifiers. Defaults
   // to false. In MODE_MIGRATION disable lifecycle and bucket policy copying.
   optional bool obfuscate_names = 15;
+
+  // OPTIONAL: server-side encryption of the destination buckets. If not set,
+  // the worker's default from its `features` config is used. For Swift, only
+  // SSE_MODE_NONE is accepted and the worker's default is ignored.
+  // Applied when the bucket replication starts, so a later change affects
+  // buckets replicated afterwards, and other buckets after RestartReplication.
+  optional SSEMode sse = 16;
 
   // TODO: implement for https://github.com/clyso/chorus/issues/141
   // message OriginToMeta {

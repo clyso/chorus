@@ -153,6 +153,35 @@ func replicationOptsToPb(s *entity.ReplicationStatus) *pb.ReplicationOpts {
 		Policy:            s.Policy,
 		PreserveAclGrants: s.PreserveACLGrants,
 		Schedule:          s.Schedule,
+		Sse:               sseModeToPb(s.SSE),
+	}
+}
+
+func sseModeToPb(mode *dom.SSEMode) *pb.SSEMode {
+	if mode == nil {
+		return nil
+	}
+	switch *mode {
+	case dom.SSEModeCopy:
+		return pb.SSEMode_SSE_MODE_COPY.Enum()
+	case dom.SSEModeAlways:
+		return pb.SSEMode_SSE_MODE_ALWAYS.Enum()
+	default:
+		return pb.SSEMode_SSE_MODE_NONE.Enum()
+	}
+}
+
+func pbToSSEMode(mode *pb.SSEMode) *dom.SSEMode {
+	if mode == nil {
+		return nil
+	}
+	switch *mode {
+	case pb.SSEMode_SSE_MODE_COPY:
+		return new(dom.SSEModeCopy)
+	case pb.SSEMode_SSE_MODE_ALWAYS:
+		return new(dom.SSEModeAlways)
+	default:
+		return new(dom.SSEModeNone)
 	}
 }
 
@@ -168,6 +197,7 @@ func pbToReplicationOpts(in *pb.ReplicationOpts) entity.ReplicationOptions {
 		Policy:            in.Policy,
 		PreserveACLGrants: in.PreserveAclGrants,
 		Schedule:          in.Schedule,
+		SSE:               pbToSSEMode(in.Sse),
 	}
 }
 

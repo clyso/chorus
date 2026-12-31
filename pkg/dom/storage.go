@@ -28,3 +28,19 @@ const (
 	EventSourceS3Notification EventSource = "s3_notification"
 	EventSourceWebhook        EventSource = "webhook"
 )
+
+// SSEMode selects the server-side encryption of destination buckets.
+type SSEMode string
+
+const (
+	SSEModeNone SSEMode = "none"
+	// SSEModeCopy copies the default encryption of the source bucket, best effort.
+	SSEModeCopy SSEMode = "copy"
+	// SSEModeAlways requires SSE-S3 on every destination bucket.
+	SSEModeAlways SSEMode = "always"
+)
+
+// MarshalBinary is used by the Redis client, which does not write custom string types.
+func (m SSEMode) MarshalBinary() ([]byte, error) {
+	return []byte(m), nil
+}

@@ -1868,6 +1868,10 @@
         "obfuscateNames": {
           "type": "boolean",
           "description": "Encryption only. Replace object names with opaque identifiers. Defaults\nto false. In MODE_MIGRATION disable lifecycle and bucket policy copying."
+        },
+        "sse": {
+          "$ref": "#/definitions/chorusSSEMode",
+          "description": "OPTIONAL: server-side encryption of the destination buckets. If not set,\nthe worker's default from its `features` config is used. For Swift, only\nSSE_MODE_NONE is accepted and the worker's default is ignored.\nApplied when the bucket replication starts, so a later change affects\nbuckets replicated afterwards, and other buckets after RestartReplication."
         }
       },
       "description": "Additional replication options for bucket and user-level replications."
@@ -2086,6 +2090,16 @@
           "type": "string"
         }
       }
+    },
+    "chorusSSEMode": {
+      "type": "string",
+      "enum": [
+        "SSE_MODE_NONE",
+        "SSE_MODE_COPY",
+        "SSE_MODE_ALWAYS"
+      ],
+      "default": "SSE_MODE_NONE",
+      "description": "Server-side encryption (SSE) of the destination buckets, done by the storage.\nChorus sets the default encryption of a destination bucket before it copies\nobjects, and never changes one that the bucket already has. Objects already\nin the bucket stay as they are.\n\n - SSE_MODE_NONE: Do not set the default encryption of destination buckets.\n - SSE_MODE_COPY: Best effort: copy the default encryption of the source bucket, SSE-S3 or\nSSE-KMS with the same key ID. If the destination cannot use it, objects\nare copied without it and the worker logs a warning.\n - SSE_MODE_ALWAYS: Strict: enable SSE-S3 (AES256) on every destination bucket, whatever the\nsource bucket has. If the destination cannot use it, the replication of\nthe bucket fails before any object is copied."
     },
     "chorusSetUserCredentialsRequest": {
       "type": "object",

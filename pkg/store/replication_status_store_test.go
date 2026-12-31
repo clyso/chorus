@@ -474,6 +474,7 @@ func replicationStatusOptions(s entity.ReplicationStatus) entity.ReplicationStat
 		Lifecycle:         s.Lifecycle,
 		Policy:            s.Policy,
 		PreserveACLGrants: s.PreserveACLGrants,
+		SSE:               s.SSE,
 		Schedule:          s.Schedule,
 	}
 }
@@ -481,7 +482,7 @@ func replicationStatusOptions(s entity.ReplicationStatus) entity.ReplicationStat
 func TestReplicationStatusOptions(t *testing.T) {
 	bucketID := entity.NewBucketReplicationPolicy("u1", "s1", "b1", "s2", "b2")
 	userID := entity.NewUserReplicationPolicy("u1", "s1", "s2")
-	opts := entity.ReplicationStatus{Versioning: nil, Tagging: new(false), ACL: new(true), Policy: new(true), Schedule: new("0 0 * * *")}
+	opts := entity.ReplicationStatus{Versioning: nil, Tagging: new(false), ACL: new(true), Policy: new(true), SSE: new(dom.SSEModeNone), Schedule: new("0 0 * * *")}
 
 	t.Run("bucket status round-trips nil, false and true", func(t *testing.T) {
 		r := require.New(t)
@@ -589,6 +590,7 @@ func TestReplicationStatusOptions(t *testing.T) {
 		r.Equal("0", fields["tagging"])
 		r.Equal("1", fields["acl"])
 		r.Equal("1", fields["policy"])
+		r.Equal("none", fields["sse"], "explicit none is stored")
 	})
 
 	t.Run("status stored before bool options has them not set", func(t *testing.T) {
@@ -614,7 +616,7 @@ func TestReplicationStatusOptions(t *testing.T) {
 		status.DisableProxy = true
 		r.NoError(store.AddOp(ctx, bucketID, status).Get())
 
-		update := entity.ReplicationStatus{Versioning: new(true), Tagging: new(true)}
+		update := entity.ReplicationStatus{Versioning: new(true), Tagging: new(true), SSE: new(dom.SSEModeCopy)}
 		r.NoError(store.UpdateOptionsOp(ctx, bucketID, update).Get())
 		got, err := store.GetOp(ctx, bucketID).Get()
 		r.NoError(err)

@@ -153,6 +153,9 @@ func (c *Common) Validate() error {
 	if c.Features == nil {
 		return fmt.Errorf("app config: empty Features config")
 	}
+	if err := c.Features.Validate(); err != nil {
+		return fmt.Errorf("app config: %w", err)
+	}
 	if c.Log == nil {
 		return fmt.Errorf("app config: empty Log config")
 	}

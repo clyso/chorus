@@ -674,12 +674,12 @@ func TestReplicationOptions_API(t *testing.T) {
 		return repl.Opts
 	}
 
-	created := &pb.ReplicationOpts{Tagging: proto.Bool(true), Acl: proto.Bool(false)}
+	created := &pb.ReplicationOpts{Tagging: proto.Bool(true), Acl: proto.Bool(false), Sse: pb.SSEMode_SSE_MODE_COPY.Enum()}
 	_, err := e.PolicyClient.AddReplication(ctx, &pb.AddReplicationRequest{Id: id, Opts: created})
 	r.NoError(err)
 	r.True(proto.Equal(created, getOpts(t)), "options set on create are returned")
 
-	updated := &pb.ReplicationOpts{Versioning: proto.Bool(false), PreserveAclGrants: proto.Bool(true)}
+	updated := &pb.ReplicationOpts{Versioning: proto.Bool(false), PreserveAclGrants: proto.Bool(true), Sse: pb.SSEMode_SSE_MODE_NONE.Enum()}
 	_, err = e.PolicyClient.UpdateReplicationOptions(ctx, &pb.UpdateReplicationOptionsRequest{Id: id, Opts: updated})
 	r.NoError(err)
 	r.True(proto.Equal(updated, getOpts(t)), "update replaces all options")

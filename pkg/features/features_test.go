@@ -19,6 +19,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/clyso/chorus/pkg/dom"
 )
 
 func TestGetters_ValueSetInCtxElseGlobalConfig(t *testing.T) {
@@ -65,4 +67,12 @@ func TestGetters_ValueSetInCtxElseGlobalConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSSE(t *testing.T) {
+	r := require.New(t)
+	t.Cleanup(func() { Set(nil) })
+	Set(&Config{SSE: dom.SSEModeAlways})
+	r.Equal(dom.SSEModeAlways, SSE(t.Context()))
+	r.Equal(dom.SSEModeNone, SSE(SetSSE(t.Context(), dom.SSEModeNone)), "explicit none overrides the global config")
 }

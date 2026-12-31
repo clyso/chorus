@@ -74,6 +74,7 @@ func Test_replicationOptsMapping(t *testing.T) {
 				Lifecycle:         new(false),
 				Policy:            new(true),
 				PreserveAclGrants: new(false),
+				Sse:               pb.SSEMode_SSE_MODE_ALWAYS.Enum(),
 			},
 			want: entity.ReplicationOptions{
 				Versioning:        new(true),
@@ -82,12 +83,23 @@ func Test_replicationOptsMapping(t *testing.T) {
 				Lifecycle:         new(false),
 				Policy:            new(true),
 				PreserveACLGrants: new(false),
+				SSE:               new(dom.SSEModeAlways),
 			},
 		},
 		{
 			name: "some options",
 			in:   &pb.ReplicationOpts{Tagging: new(true)},
 			want: entity.ReplicationOptions{Tagging: new(true)},
+		},
+		{
+			name: "sse none differs from not set",
+			in:   &pb.ReplicationOpts{Sse: pb.SSEMode_SSE_MODE_NONE.Enum()},
+			want: entity.ReplicationOptions{SSE: new(dom.SSEModeNone)},
+		},
+		{
+			name: "sse copy",
+			in:   &pb.ReplicationOpts{Sse: pb.SSEMode_SSE_MODE_COPY.Enum()},
+			want: entity.ReplicationOptions{SSE: new(dom.SSEModeCopy)},
 		},
 		{
 			name: "schedule",

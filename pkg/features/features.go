@@ -16,15 +16,30 @@
 
 package features
 
-import "context"
+import (
+	"context"
+	"fmt"
+
+	"github.com/clyso/chorus/pkg/dom"
+)
 
 type Config struct {
-	Versioning        bool `yaml:"versioning"`
-	Tagging           bool `yaml:"tagging"`
-	ACL               bool `yaml:"acl"`
-	Lifecycle         bool `yaml:"lifecycle"`
-	Policy            bool `yaml:"policy"`
-	PreserveACLGrants bool `yaml:"preserveACLGrants"`
+	SSE               dom.SSEMode `yaml:"sse"`
+	Versioning        bool        `yaml:"versioning"`
+	Tagging           bool        `yaml:"tagging"`
+	ACL               bool        `yaml:"acl"`
+	Lifecycle         bool        `yaml:"lifecycle"`
+	Policy            bool        `yaml:"policy"`
+	PreserveACLGrants bool        `yaml:"preserveACLGrants"`
+}
+
+func (c *Config) Validate() error {
+	switch c.SSE {
+	case dom.SSEModeNone, dom.SSEModeCopy, dom.SSEModeAlways:
+		return nil
+	default:
+		return fmt.Errorf("features config: invalid sse %q: must be %s, %s or %s", c.SSE, dom.SSEModeNone, dom.SSEModeCopy, dom.SSEModeAlways)
+	}
 }
 
 var val *Config
@@ -42,10 +57,11 @@ const (
 	lifecycleKey
 	policyKey
 	preserveACLGrantsKey
+	sseKey
 )
 
-func get(ctx context.Context, key ctxKey, global bool) bool {
-	if v, ok := ctx.Value(key).(bool); ok {
+func get[T any](ctx context.Context, key ctxKey, global T) T {
+	if v, ok := ctx.Value(key).(T); ok {
 		return v
 	}
 	return global
@@ -97,4 +113,12 @@ func PreserveACLGrants(ctx context.Context) bool {
 
 func SetPreserveACLGrants(ctx context.Context, v bool) context.Context {
 	return context.WithValue(ctx, preserveACLGrantsKey, v)
+}
+
+func SSE(ctx context.Context) dom.SSEMode {
+	return get(ctx, sseKey, val.SSE)
+}
+
+func SetSSE(ctx context.Context, v dom.SSEMode) context.Context {
+	return context.WithValue(ctx, sseKey, v)
 }
